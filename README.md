@@ -4,7 +4,7 @@
 
 - **Canonical repository:** <https://git.exil.es/algo/SubVoxelCrown>
 - **GitHub mirror:** <https://github.com/sub-net/SubVoxelCrown> · **All Sub-Net OSS:** <https://github.com/sub-net>
-- **License:** MIT-NC — see [LICENSE](LICENSE)
+- **License:** MITNC-1.1 — see [LICENSE](LICENSE)
 
 ## Workspace Crates
 
@@ -290,4 +290,4 @@ Measured via `sub-voxelcrown bench --json` in CI on `linux-amd64`:
 
 ## License
 
-MIT-NC. See [LICENSE](LICENSE).
+MITNC-1.1. See [LICENSE](LICENSE).
