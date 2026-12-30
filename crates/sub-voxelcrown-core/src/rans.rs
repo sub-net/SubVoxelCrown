@@ -8,7 +8,7 @@ use crate::error::Error;
 const PROB_BITS: u32 = 12;
 const PROB_SCALE: u32 = 1 << PROB_BITS;
 const PROB_MASK: u32 = PROB_SCALE - 1;
-const RANS_L: u32 = 1 << 16;
+pub(crate) const RANS_L: u32 = 1 << 16;
 
 /// Maximum decompressed byte length accepted by [`decode_rans4`] (64 MiB).
 pub const MAX_RANS_LEN: usize = 64 * 1024 * 1024;
@@ -347,40 +347,94 @@ impl BinaryRansEncoder {
     #[inline(always)]
     pub fn push(&mut self, bit: bool, prob_one: u16) {
         debug_assert!(prob_one >= 1 && prob_one < PROB_SCALE as u16);
-        let packed = (u16::from(bit) << 12) | (prob_one & 0x0FFF);
+        let freq = if bit {
+            prob_one
+        } else {
+            (PROB_SCALE as u16) - prob_one
+        };
+        let packed = (u16::from(bit) << 12) | (freq & 0x0FFF);
         self.ops.push(packed);
     }
 
-    /// Append a batch of pre-packed `(bit << 12) | (prob_one & 0x0FFF)` decisions.
+    /// Append a batch of pre-packed `(bit << 12) | (freq & 0x0FFF)` decisions.
     #[inline(always)]
     pub(crate) fn push_packed_slice(&mut self, packed: &[u16]) {
         self.ops.extend_from_slice(packed);
     }
 
-    /// Finalize and emit `[state: u32 LE][renorm words: u16 LE ...]`.
-    pub fn finish(self) -> Vec<u8> {
+    /// Finalize and append `[state: u32 LE][renorm words: u16 LE ...]` directly into `out`.
+    pub(crate) fn finish_into(self, out: &mut Vec<u8>) {
+        const RECIP_4088: u64 = (1u64 << 44).div_ceil(4088);
+        // Max `x` before 4 consecutive `(bit=0, freq=4088)` steps that guarantees `x < (4088 << 20)`
+        // at every step: `(4088 << 20) / (4096/4088)^4 ≈ 4_253_186_207`.
+        const SAFE_4_4088: u32 = 4_250_000_000;
+
         let mut x = RANS_L;
-        let mut words_rev: Vec<u16> = Vec::with_capacity(self.ops.len() / 16 + 16);
-        for &op in self.ops.iter().rev() {
-            let bit = (op >> 12) != 0;
-            let p = u32::from(op & 0x0FFF);
-            let (start, freq) = if bit {
-                (PROB_SCALE - p, p)
-            } else {
-                (0, PROB_SCALE - p)
-            };
-            if (x >> (32 - PROB_BITS)) >= freq {
-                words_rev.push(x as u16);
-                x >>= 16;
+        let mut words_rev: Vec<u16> = Vec::with_capacity(self.ops.len() / 16 + 64);
+        let mut wbuf = [0u16; 64];
+
+        let mut chunks = self.ops.rchunks_exact(64);
+        for chunk in chunks.by_ref() {
+            let mut wlen = 0usize;
+            for sub in chunk.rchunks_exact(4) {
+                if sub == [4088u16; 4] && x < SAFE_4_4088 {
+                    let q0 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
+                    x += q0 << 3;
+                    let q1 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
+                    x += q1 << 3;
+                    let q2 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
+                    x += q2 << 3;
+                    let q3 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
+                    x += q3 << 3;
+                    continue;
+                }
+                for &op in sub.iter().rev() {
+                    let freq = u32::from(op & 0x0FFF);
+                    let comp = PROB_SCALE - freq;
+                    let start = if (op & 0x1000) != 0 { comp } else { 0 };
+                    if x >= (freq << (32 - PROB_BITS)) {
+                        wbuf[wlen & 63] = x as u16;
+                        wlen += 1;
+                        x >>= 16;
+                    }
+                    let q = rans_div(x, freq);
+                    x = (x + start) + q * comp;
+                }
             }
-            let q = rans_div(x, freq);
-            x = x + q * (PROB_SCALE - freq) + start;
+            if wlen != 0 {
+                words_rev.extend_from_slice(&wbuf[..wlen]);
+            }
         }
-        let mut out = Vec::with_capacity(4 + words_rev.len() * 2);
+        {
+            let mut wlen = 0usize;
+            for &op in chunks.remainder().iter().rev() {
+                let freq = u32::from(op & 0x0FFF);
+                let comp = PROB_SCALE - freq;
+                let start = if (op & 0x1000) != 0 { comp } else { 0 };
+                if x >= (freq << (32 - PROB_BITS)) {
+                    wbuf[wlen & 63] = x as u16;
+                    wlen += 1;
+                    x >>= 16;
+                }
+                let q = rans_div(x, freq);
+                x = (x + start) + q * comp;
+            }
+            if wlen != 0 {
+                words_rev.extend_from_slice(&wbuf[..wlen]);
+            }
+        }
+
+        out.reserve(4 + words_rev.len() * 2);
         out.extend_from_slice(&x.to_le_bytes());
         for &w in words_rev.iter().rev() {
             out.extend_from_slice(&w.to_le_bytes());
         }
+    }
+
+    /// Finalize and emit `[state: u32 LE][renorm words: u16 LE ...]`.
+    pub fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.finish_into(&mut out);
         out
     }
 }
@@ -408,19 +462,28 @@ impl<'a> BinaryRansDecoder<'a> {
         Ok(Self { state, rem })
     }
 
+    #[inline(always)]
+    pub(crate) fn into_parts(self) -> (u32, &'a [u8]) {
+        (self.state, self.rem)
+    }
+
+    #[inline(always)]
+    pub(crate) fn from_parts(state: u32, rem: &'a [u8]) -> Self {
+        Self { state, rem }
+    }
+
     /// Decode the next binary symbol given `prob_one` in `1..=4095`.
     #[inline(always)]
     pub fn decode_bit(&mut self, prob_one: u16) -> Result<bool, Error> {
         let p = u32::from(prob_one);
+        let q = self.state >> PROB_BITS;
         let r = self.state & PROB_MASK;
-        let threshold = PROB_SCALE - p;
-        let bit = r >= threshold;
-        let (start, freq) = if bit {
-            (threshold, p)
-        } else {
-            (0, threshold)
-        };
-        self.state = freq * (self.state >> PROB_BITS) + (r - start);
+        let rp = r + p;
+        let pq = p * q;
+        let bit = rp >= PROB_SCALE;
+        let state0 = self.state.wrapping_sub(pq);
+        let state1 = pq.wrapping_add(rp & PROB_MASK);
+        self.state = if bit { state1 } else { state0 };
         if self.state < RANS_L {
             let &[b0, b1, ref rest @ ..] = self.rem else {
                 return Err(Error::CorruptCompressedStream("brans eof"));
@@ -440,5 +503,69 @@ impl<'a> BinaryRansDecoder<'a> {
             return Err(Error::CorruptCompressedStream("brans final state"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rans_div_matches_exact_division_for_all_valid_freqs() {
+        for freq in 1..=4095u32 {
+            let x_max = (freq << 20) - 1;
+            let samples = [
+                0u32,
+                1,
+                freq - 1,
+                freq,
+                freq + 1,
+                (freq << 10).saturating_sub(1),
+                freq << 10,
+                (freq << 19).saturating_sub(1),
+                x_max.saturating_sub(freq),
+                x_max.saturating_sub(1),
+                x_max,
+            ];
+            for x in samples {
+                assert_eq!(
+                    rans_div(x, freq),
+                    x / freq,
+                    "rans_div mismatch for x={x}, freq={freq}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn binary_rans_roundtrip_across_chunk_boundaries_and_extremes() {
+        for len in [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 513] {
+            let mut enc = BinaryRansEncoder::with_capacity(len);
+            let mut decisions = Vec::with_capacity(len);
+            let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (len as u64);
+            for i in 0..len {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let prob = match i % 7 {
+                    0 => 1u16,
+                    1 => 8,
+                    2 => 160,
+                    3 => 2048,
+                    4 => 4088,
+                    5 => 4095,
+                    _ => 1 + ((rng >> 32) as u16 % 4095),
+                };
+                let bit = ((rng >> 63) & 1) != 0;
+                enc.push(bit, prob);
+                decisions.push((bit, prob));
+            }
+            let stream = enc.finish();
+            let mut dec = BinaryRansDecoder::new(&stream).expect("init decoder");
+            for (bit, prob) in decisions {
+                assert_eq!(dec.decode_bit(prob).expect("decode bit"), bit);
+            }
+            dec.finish().expect("canonical finish");
+        }
     }
 }

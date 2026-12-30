@@ -39,8 +39,9 @@ struct DispatchParams {
 @group(0) @binding(1) var<uniform> dispatch: DispatchParams;
 @group(0) @binding(2) var<storage, read> bricks: array<u32>;
 @group(0) @binding(3) var<storage, read> dense_lut: array<u32>;
-@group(0) @binding(4) var<storage, read> queries: array<vec4<f32>>;
-@group(0) @binding(5) var<storage, read_write> out_svf: array<f32>;
+@group(0) @binding(4) var<storage, read> occ_words: array<u32>;
+@group(0) @binding(5) var<storage, read> queries: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> out_svf: array<f32>;
 
 fn slab_axis(ro: f32, d: f32, bmin: f32, bmax: f32) -> vec3<f32> {
     if (abs(d) > 1e-9) {
@@ -152,9 +153,11 @@ fn ray_any_hit_upward(
         let ry = u32(by - min_b.y);
         let rz = u32(bz - min_b.z);
         let lut_idx = (rz * ny_dim + ry) * nx_dim + rx;
-        let slot = dense_lut[lut_idx];
+        let occ_bit = (occ_words[lut_idx >> 5u] >> (lut_idx & 31u)) & 1u;
 
-        if (slot != EMPTY_BRICK_SLOT) {
+        if (occ_bit != 0u) {
+            let slot = dense_lut[lut_idx];
+            if (slot != EMPTY_BRICK_SLOT) {
             let t_brick_exit = min(min(t_max_bx, t_max_by), min(t_max_bz, t_exit));
 
             var lx: i32;
@@ -235,6 +238,7 @@ fn ray_any_hit_upward(
                         break;
                     }
                 }
+            }
             }
         }
 

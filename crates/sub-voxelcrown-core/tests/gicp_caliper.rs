@@ -561,9 +561,59 @@ fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
     let err_std = (p_std[0] * p_std[0] + p_std[1] * p_std[1] + p_std[2] * p_std[2]).sqrt();
     assert!(
         err_std < 0.001,
-        "benchmark pair trans_err = {:.4} mm (>= 1.0 mm), iters={}",
+        "fork-stem pair trans_err = {:.4} mm (>= 1.0 mm), iters={}",
         err_std * 1000.0,
         tf_std.iterations
+    );
+
+    // 1b. Exact 1,260 vs 1,260 benchmark-shaped stem+collar+stub pair: verify < 0.5 mm error.
+    let gen_bench_stem = |seed: u64, arc_start_rad: f32, arc_span_rad: f32| -> Vec<[f32; 3]> {
+        let noise_m = 0.0025f32;
+        let mut rng = SplitMix64::new(seed);
+        let mut pts = generate_trunk_cloud(&SyntheticTrunkConfig {
+            seed,
+            diameter_m: diam,
+            z_min_m: 0.05,
+            z_max_m: 1.00,
+            center_xy_m: [0.0, 0.0],
+            point_count: 900,
+            range_noise_m: noise_m,
+            arc_start_rad,
+            arc_span_rad,
+            outlier_count: 0,
+        });
+        let r_trunk = 0.5 * diam;
+        for _ in 0..200 {
+            let theta = rng.next_f32() * TAU;
+            let rad = r_trunk + 0.03 + rng.next_f32() * 0.24;
+            let z = rng.next_signed_f32() * noise_m;
+            pts.push([rad * theta.cos(), rad * theta.sin(), z]);
+        }
+        for _ in 0..160 {
+            let s = rng.next_f32() * 0.30;
+            let phi = rng.next_f32() * TAU;
+            let br = 0.025 + rng.next_signed_f32() * noise_m;
+            pts.push([
+                s * 0.75 + br * 0.3 * phi.cos(),
+                s * 0.25 + br * phi.sin(),
+                1.00 + s * 0.61 + br * 0.8 * phi.cos(),
+            ]);
+        }
+        pts
+    };
+    let b_dst = gen_bench_stem(0x4749_4350_0000_0001, 0.0, PI * 1.4);
+    let b_src_a = gen_bench_stem(0x4749_4350_0000_0002, PI * 0.7, PI * 1.4);
+    let b_src: Vec<[f32; 3]> = b_src_a.iter().map(|&p| misalign.transform_point(p)).collect();
+    let tf_bench = align_gicp(&b_src, &b_dst, &GicpConfig::default()).expect("bench pair GICP");
+    assert_valid_so3(&tf_bench.rotation);
+    let p_bench = tf_bench.transform_point(shift);
+    let err_bench =
+        (p_bench[0] * p_bench[0] + p_bench[1] * p_bench[1] + p_bench[2] * p_bench[2]).sqrt();
+    assert!(
+        err_bench < 0.0005,
+        "1260-pt bench pair trans_err = {:.4} mm (>= 0.5 mm), iters={}",
+        err_bench * 1000.0,
+        tf_bench.iterations
     );
 
     // 2. Small epsilon (< 1e-4) exercises f64 covariance inverse fallback path.

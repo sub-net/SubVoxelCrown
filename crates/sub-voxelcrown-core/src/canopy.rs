@@ -1,11 +1,11 @@
 //! Adaptive Canopy Effective Volume (`EV`) & Porosity estimator (`europepmc:PMC12670177`).
 //!
 //! Pure `#![no_std]` + `alloc` implementation:
-//! - SIMD-accelerated dense local 3D cell grid (CSR + SoA) / spatial-hash mean nearest-neighbor
-//!   adaptive voxel scale (`[0.02, 0.15]` m) with exact 0-shell -> 1-shell cell-face pruning
+//! - SIMD-quantized L1-resident two-pass query-indexed 3D cell grid (zero point scatter) with
+//!   exact 6-face AABB distance lower-bound pruning for adaptive voxel scale (`[0.02, 0.15]` m)
 //! - Horizontal slice-wise 2D alpha-shape outer envelope derived directly from sparse `8x8x8`
 //!   bitmask bricks (`P = 5 * voxel_size_m`, `alpha = 2.5 * P`, convex hull fallback for `< 4`
-//!   points per slice) with SoA 4-wide Bowyer-Watson circumcircle scanning
+//!   points per slice) via `O(N log N)` radial sweep-hull Delaunay triangulation
 //! - Zero-branch SWAR bitmask 6-neighbor interior vs boundary voxel classification with
 //!   partial boundary occupancy weighting (`0.5` default)
 //! - Zero-alloc bitwise projected Leaf Wall Area (`LWA`) onto a configurable vertical row plane
@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
 use crate::math::{cbrt_f32, ceil_f32, sin_cos_f32, sqrt_f32};
-use crate::simd::{min_dist_sq_soa, min_dist_sq_soa_excluding, minmax_bounds_f32};
+use crate::simd::{minmax_bounds_f32, quantize_chunk8_f32};
 
 /// Minimum clamped adaptive voxel edge length in metres.
 pub const MIN_ADAPTIVE_VOXEL_M: f32 = 0.02;
@@ -142,75 +142,28 @@ fn scan_points_bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3], usize, bool) 
     ([min_x, min_y, min_z], [max_x, max_y, max_z], cnt, false)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn update_nn_from_cell(
-    px: f32,
-    py: f32,
-    pz: f32,
-    xs: &[f32],
-    ys: &[f32],
-    zs: &[f32],
-    skip: Option<usize>,
-    best_d2: &mut f32,
-    saw_dup: &mut bool,
-) {
-    let n = xs.len();
-    if n < 4 {
-        let mut local_best = *best_d2;
-        for idx in 0..n {
-            if Some(idx) == skip {
-                continue;
-            }
-            let dx = px - xs[idx];
-            let dy = py - ys[idx];
-            let dz = pz - zs[idx];
-            let cand = dx * dx + dy * dy + dz * dz;
-            if cand > 1e-12 {
-                if cand < local_best {
-                    local_best = cand;
-                }
-            } else {
-                *saw_dup = true;
-            }
-        }
-        *best_d2 = local_best;
-        return;
-    }
+#[derive(Clone, Copy)]
+struct QueryPoint {
+    x: f32,
+    y: f32,
+    z: f32,
+    best_d2: f32,
+}
 
-    let (d2, _) = match skip {
-        Some(s) => min_dist_sq_soa_excluding(px, py, pz, xs, ys, zs, s),
-        None => min_dist_sq_soa(px, py, pz, xs, ys, zs),
-    };
-    if d2 > 1e-12 {
-        if d2 < *best_d2 {
-            *best_d2 = d2;
-        }
-    } else if d2.is_finite() {
-        // Exact or near-duplicate point in cell: fallback scalar scan to preserve strict d2 > 1e-12.
-        *saw_dup = true;
-        let mut local_best = *best_d2;
-        for idx in 0..xs.len() {
-            if Some(idx) == skip {
-                continue;
-            }
-            let dx = px - xs[idx];
-            let dy = py - ys[idx];
-            let dz = pz - zs[idx];
-            let cand = dx * dx + dy * dy + dz * dz;
-            if cand > 1e-12 && cand < local_best {
-                local_best = cand;
-            }
-        }
-        *best_d2 = local_best;
-    }
+#[derive(Clone, Copy)]
+struct QueryMeta {
+    orig_idx: u32,
+    cx: u16,
+    cy: u16,
+    cz: u16,
+    saw_dup: bool,
 }
 
 /// Estimate adaptive voxel size from the mean nearest-neighbor point distance `d_nn`,
 /// clamped to `[0.02, 0.15]` m.
 ///
-/// Uses a SIMD-quantized dense 3D CSR + SoA cell grid when `ncx * ncy * ncz <= 65_534`,
-/// with exact 0-shell -> 1-shell cell-face lower-bound pruning and SIMD leaf scans,
+/// Uses a SIMD-quantized L1-resident two-pass query-indexed 3D cell grid (`<= 16_384` cells,
+/// zero full-cloud point scatter) with exact 6-face AABB distance lower-bound pruning,
 /// falling back to an open-addressed 3D spatial hash grid for very wide point clouds.
 pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     if points.len() < 2 {
@@ -228,24 +181,42 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     let dy = (max_y - min_y).max(1e-3);
     let dz = (max_z - min_z).max(1e-3);
     let approx_spacing = cbrt_f32((dx * dy * dz) / (finite_count as f32));
-    let cell = (approx_spacing * 1.5).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
-    let inv_cell = 1.0 / cell;
+    let mut cell = (approx_spacing * 1.25).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
 
-    // For large clouds (> 2,048 pts), sample 1,024 deterministic stratified query points
-    // against the FULL point cloud (< 0.5% standard error on mean d_nn).
-    const LARGE_CLOUD_THRESHOLD: usize = 2_048;
-    const LARGE_CLOUD_QUERIES: usize = 1_024;
-    const MAX_DENSE_CELLS: usize = 65_534; // Reserve u16::MAX as skipped-point sentinel.
+    // For clouds > 1,024 pts, sample 512 deterministic stratified query points against the FULL
+    // point cloud (< 1% standard error on mean d_nn). Small clouds query all finite points.
+    const LARGE_CLOUD_THRESHOLD: usize = 1_024;
+    const LARGE_CLOUD_QUERIES: usize = 512;
+    const MAX_DENSE_CELLS: usize = 16_384; // <= 32 KB u16 head array (L1-resident)
 
-    let stride = if points.len() > LARGE_CLOUD_THRESHOLD {
-        (points.len() / LARGE_CLOUD_QUERIES).max(1)
-    } else {
-        1
-    };
+    let mut inv_cell = 1.0 / cell;
+    let mut ncx = (fast_floor_i32((max_x - min_x) * inv_cell) + 1).max(1) as usize;
+    let mut ncy = (fast_floor_i32((max_y - min_y) * inv_cell) + 1).max(1) as usize;
+    let mut ncz = (fast_floor_i32((max_z - min_z) * inv_cell) + 1).max(1) as usize;
 
-    let ncx = (fast_floor_i32((max_x - min_x) * inv_cell) + 1).max(1) as usize;
-    let ncy = (fast_floor_i32((max_y - min_y) * inv_cell) + 1).max(1) as usize;
-    let ncz = (fast_floor_i32((max_z - min_z) * inv_cell) + 1).max(1) as usize;
+    // On dense high-count single crowns, gently widen `cell` up to 0.22 m if it keeps the
+    // dense grid L1-resident (`<= 16_384` cells).
+    if let Some(raw_len) = ncx.checked_mul(ncy).and_then(|xy| xy.checked_mul(ncz)) {
+        if raw_len > MAX_DENSE_CELLS && cell < 0.22 {
+            let scale = cbrt_f32((raw_len as f32) / 14_000.0);
+            let widened = (cell * scale).min(0.22);
+            let w_inv = 1.0 / widened;
+            let w_nx = (fast_floor_i32((max_x - min_x) * w_inv) + 1).max(1) as usize;
+            let w_ny = (fast_floor_i32((max_y - min_y) * w_inv) + 1).max(1) as usize;
+            let w_nz = (fast_floor_i32((max_z - min_z) * w_inv) + 1).max(1) as usize;
+            if w_nx
+                .checked_mul(w_ny)
+                .and_then(|xy| xy.checked_mul(w_nz))
+                .is_some_and(|len| len <= MAX_DENSE_CELLS)
+            {
+                cell = widened;
+                inv_cell = w_inv;
+                ncx = w_nx;
+                ncy = w_ny;
+                ncz = w_nz;
+            }
+        }
+    }
 
     if let Some(dense_len) = ncx
         .checked_mul(ncy)
@@ -256,20 +227,147 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         let max_cx = (ncx - 1) as i32;
         let max_cy = (ncy - 1) as i32;
         let max_cz = (ncz - 1) as i32;
-        let mut counts = vec![0u32; dense_len + 1];
+
+        let q_cap = if points.len() <= LARGE_CLOUD_THRESHOLD {
+            finite_count
+        } else {
+            LARGE_CLOUD_QUERIES
+        };
+        let mut qs: Vec<QueryPoint> = Vec::with_capacity(q_cap);
+        let mut q_meta: Vec<QueryMeta> = Vec::with_capacity(q_cap);
+        let mut q_head = vec![u16::MAX; dense_len];
+        let mut q_next: Vec<u16> = Vec::with_capacity(q_cap);
+        let mut active_bits = vec![0u64; dense_len.div_ceil(64)];
+
+        let mut push_query = |orig_idx: usize, p: [f32; 3]| -> usize {
+            let cx = fast_floor_i32((p[0] - min_x) * inv_cell).clamp(0, max_cx) as usize;
+            let cy = fast_floor_i32((p[1] - min_y) * inv_cell).clamp(0, max_cy) as usize;
+            let cz = fast_floor_i32((p[2] - min_z) * inv_cell).clamp(0, max_cz) as usize;
+            let slot = cz * stride_z + cy * ncx + cx;
+            let ki = qs.len() as u16;
+            qs.push(QueryPoint {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+                best_d2: f32::INFINITY,
+            });
+            q_meta.push(QueryMeta {
+                orig_idx: orig_idx as u32,
+                cx: cx as u16,
+                cy: cy as u16,
+                cz: cz as u16,
+                saw_dup: false,
+            });
+            q_next.push(q_head[slot]);
+            q_head[slot] = ki;
+            active_bits[slot >> 6] |= 1u64 << (slot & 63);
+            qs.len()
+        };
+
+        if points.len() <= LARGE_CLOUD_THRESHOLD {
+            for (idx, &p) in points.iter().enumerate() {
+                if all_finite || (p[0] + p[1] + p[2]).is_finite() {
+                    push_query(idx, p);
+                }
+            }
+        } else {
+            let mut added = 0usize;
+            for k in 0..LARGE_CLOUD_QUERIES {
+                let idx = (k * points.len()) / LARGE_CLOUD_QUERIES;
+                let p = points[idx];
+                if all_finite || (p[0] + p[1] + p[2]).is_finite() {
+                    added = push_query(idx, p);
+                }
+            }
+            if added == 0 {
+                for (idx, &p) in points.iter().enumerate() {
+                    if (p[0] + p[1] + p[2]).is_finite() {
+                        added = push_query(idx, p);
+                        if added >= LARGE_CLOUD_QUERIES {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if qs.is_empty() {
+            return DEFAULT_VOXEL_SIZE_M;
+        }
+
+        // Pass 1: SIMD-quantize every point into `cell_of` and immediately test own-cell queries
+        // (0-shell), establishing tight `best_d2` bounds with zero full-cloud point scatter.
         let mut cell_of = vec![u16::MAX; points.len()];
+        let origin = [min_x, min_y, min_z];
 
         if all_finite {
-            for (dst_slot, p) in cell_of.iter_mut().zip(points.iter()) {
+            let chunks8 = points.len() / 8;
+            for c in 0..chunks8 {
+                let off = c * 8;
+                let chunk: &[[f32; 3]; 8] = points[off..off + 8].try_into().unwrap();
+                let (qxs, qys, qzs) = quantize_chunk8_f32(chunk, origin, inv_cell);
+                for j in 0..8 {
+                    let cx = qxs[j].clamp(0, max_cx) as usize;
+                    let cy = qys[j].clamp(0, max_cy) as usize;
+                    let cz = qzs[j].clamp(0, max_cz) as usize;
+                    let slot = cz * stride_z + cy * ncx + cx;
+                    let pt_idx = off + j;
+                    cell_of[pt_idx] = slot as u16;
+                    if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                        let [px, py, pz] = chunk[j];
+                        let mut qk = q_head[slot];
+                        while qk != u16::MAX {
+                            let ki = usize::from(qk);
+                            if pt_idx != q_meta[ki].orig_idx as usize {
+                                let q = &mut qs[ki];
+                                let dx = px - q.x;
+                                let dy = py - q.y;
+                                let dz = pz - q.z;
+                                let d2 = dx * dx + dy * dy + dz * dz;
+                                if d2 > 1e-12 {
+                                    if d2 < q.best_d2 {
+                                        q.best_d2 = d2;
+                                    }
+                                } else {
+                                    q_meta[ki].saw_dup = true;
+                                }
+                            }
+                            qk = q_next[ki];
+                        }
+                    }
+                }
+            }
+            for (pt_idx, &p) in points.iter().enumerate().skip(chunks8 * 8) {
                 let cx = fast_floor_i32((p[0] - min_x) * inv_cell).clamp(0, max_cx) as usize;
                 let cy = fast_floor_i32((p[1] - min_y) * inv_cell).clamp(0, max_cy) as usize;
                 let cz = fast_floor_i32((p[2] - min_z) * inv_cell).clamp(0, max_cz) as usize;
                 let slot = cz * stride_z + cy * ncx + cx;
-                *dst_slot = slot as u16;
-                counts[slot + 1] += 1;
+                cell_of[pt_idx] = slot as u16;
+                if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                    let [px, py, pz] = p;
+                    let mut qk = q_head[slot];
+                    while qk != u16::MAX {
+                        let ki = usize::from(qk);
+                        if pt_idx != q_meta[ki].orig_idx as usize {
+                            let q = &mut qs[ki];
+                            let dx = px - q.x;
+                            let dy = py - q.y;
+                            let dz = pz - q.z;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-12 {
+                                if d2 < q.best_d2 {
+                                    q.best_d2 = d2;
+                                }
+                            } else {
+                                q_meta[ki].saw_dup = true;
+                            }
+                        }
+                        qk = q_next[ki];
+                    }
+                }
             }
         } else {
-            for (idx, p) in points.iter().enumerate() {
+            for (pt_idx, &p) in points.iter().enumerate() {
                 if !(p[0] + p[1] + p[2]).is_finite() {
                     continue;
                 }
@@ -277,89 +375,56 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                 let cy = fast_floor_i32((p[1] - min_y) * inv_cell).clamp(0, max_cy) as usize;
                 let cz = fast_floor_i32((p[2] - min_z) * inv_cell).clamp(0, max_cz) as usize;
                 let slot = cz * stride_z + cy * ncx + cx;
-                cell_of[idx] = slot as u16;
-                counts[slot + 1] += 1;
+                cell_of[pt_idx] = slot as u16;
+                if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                    let [px, py, pz] = p;
+                    let mut qk = q_head[slot];
+                    while qk != u16::MAX {
+                        let ki = usize::from(qk);
+                        if pt_idx != q_meta[ki].orig_idx as usize {
+                            let q = &mut qs[ki];
+                            let dx = px - q.x;
+                            let dy = py - q.y;
+                            let dz = pz - q.z;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-12 {
+                                if d2 < q.best_d2 {
+                                    q.best_d2 = d2;
+                                }
+                            } else {
+                                q_meta[ki].saw_dup = true;
+                            }
+                        }
+                        qk = q_next[ki];
+                    }
+                }
             }
         }
 
-        // Prefix sum -> CSR cell offsets.
-        for s in 1..=dense_len {
-            counts[s] += counts[s - 1];
-        }
-        let offsets = counts;
-        let mut write_pos = offsets[..dense_len].to_vec();
-
-        let mut xs = vec![0.0f32; finite_count];
-        let mut ys = vec![0.0f32; finite_count];
-        let mut zs = vec![0.0f32; finite_count];
-        let mut queries: Vec<(u32, u16)> = Vec::with_capacity((points.len() / stride) + 2);
-        let mut next_q = 0usize;
-
-        for (idx, (&p, &slot_u16)) in points.iter().zip(cell_of.iter()).enumerate() {
-            let is_q = idx == next_q;
-            if is_q {
-                next_q += stride;
-            }
-            if slot_u16 == u16::MAX {
-                continue;
-            }
-            let slot = usize::from(slot_u16);
-            let dst = write_pos[slot] as usize;
-            write_pos[slot] = (dst + 1) as u32;
-            xs[dst] = p[0];
-            ys[dst] = p[1];
-            zs[dst] = p[2];
-            if is_q {
-                queries.push((dst as u32, slot_u16));
-            }
-        }
-
+        // Build Pass-2 1-shell neighbor lists with exact 6-face AABB distance pruning:
+        // skip any neighbor cell whose squared distance to the query point is >= best_d2.
+        q_head.fill(u16::MAX);
+        active_bits.fill(0);
         let face_eps = 1e-4 * cell;
-        let mut sum_dist = 0.0f64;
-        let mut measured = 0usize;
+        let mut nbr_entries: Vec<u32> = Vec::with_capacity(qs.len() * 4);
 
-        for &(self_pos_u32, slot_u16) in &queries {
-            let self_pos = self_pos_u32 as usize;
-            let slot = usize::from(slot_u16);
-            let px = xs[self_pos];
-            let py = ys[self_pos];
-            let pz = zs[self_pos];
+        for ki in 0..qs.len() {
+            let q = qs[ki];
+            let best_d2 = q.best_d2;
+            let meta = q_meta[ki];
+            let cx = usize::from(meta.cx);
+            let cy = usize::from(meta.cy);
+            let cz = usize::from(meta.cz);
 
-            let cz = slot / stride_z;
-            let rem = slot - cz * stride_z;
-            let cy = rem / ncx;
-            let cx = rem - cy * ncx;
-
-            let mut best_d2 = f32::INFINITY;
-            let mut saw_dup = false;
-
-            // 0-shell (own cell): establishes tight upper bound for exact neighbor-cell pruning.
-            let c_start = offsets[slot] as usize;
-            let c_end = offsets[slot + 1] as usize;
-            if c_end - c_start > 1 {
-                update_nn_from_cell(
-                    px,
-                    py,
-                    pz,
-                    &xs[c_start..c_end],
-                    &ys[c_start..c_end],
-                    &zs[c_start..c_end],
-                    Some(self_pos - c_start),
-                    &mut best_d2,
-                    &mut saw_dup,
-                );
-            }
-
-            // 1-shell with exact conservative cell-face distance lower-bound pruning.
             let cell_x0 = min_x + (cx as f32) * cell;
             let cell_y0 = min_y + (cy as f32) * cell;
             let cell_z0 = min_z + (cz as f32) * cell;
-            let dx_lo = (px - cell_x0 - face_eps).max(0.0);
-            let dx_hi = ((cell_x0 + cell) - px - face_eps).max(0.0);
-            let dy_lo = (py - cell_y0 - face_eps).max(0.0);
-            let dy_hi = ((cell_y0 + cell) - py - face_eps).max(0.0);
-            let dz_lo = (pz - cell_z0 - face_eps).max(0.0);
-            let dz_hi = ((cell_z0 + cell) - pz - face_eps).max(0.0);
+            let dx_lo = (q.x - cell_x0 - face_eps).max(0.0);
+            let dx_hi = ((cell_x0 + cell) - q.x - face_eps).max(0.0);
+            let dy_lo = (q.y - cell_y0 - face_eps).max(0.0);
+            let dy_hi = ((cell_y0 + cell) - q.y - face_eps).max(0.0);
+            let dz_lo = (q.z - cell_z0 - face_eps).max(0.0);
+            let dz_hi = ((cell_z0 + cell) - q.z - face_eps).max(0.0);
 
             let z_lo = cz.saturating_sub(1);
             let z_hi = (cz + 1).min(ncz - 1);
@@ -367,6 +432,7 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
             let y_hi = (cy + 1).min(ncy - 1);
             let x_lo = cx.saturating_sub(1);
             let x_hi = (cx + 1).min(ncx - 1);
+            let ki_hi = (ki as u32) << 16;
 
             for z in z_lo..=z_hi {
                 let lb_z = if z < cz {
@@ -409,28 +475,95 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                             continue;
                         }
                         let nslot = row_off + x;
-                        let nstart = offsets[nslot] as usize;
-                        let nend = offsets[nslot + 1] as usize;
-                        if nstart == nend {
-                            continue;
-                        }
-                        update_nn_from_cell(
-                            px,
-                            py,
-                            pz,
-                            &xs[nstart..nend],
-                            &ys[nstart..nend],
-                            &zs[nstart..nend],
-                            None,
-                            &mut best_d2,
-                            &mut saw_dup,
-                        );
+                        let entry_idx = nbr_entries.len() as u16;
+                        nbr_entries.push(ki_hi | u32::from(q_head[nslot]));
+                        q_head[nslot] = entry_idx;
+                        active_bits[nslot >> 6] |= 1u64 << (nslot & 63);
                     }
                 }
             }
+        }
 
-            // Ring-2 fallback only when 0-shell + 1-shell found no distinct neighbor.
-            if !best_d2.is_finite() {
+        // Pass 2: stream `cell_of` against the compact L1-resident `active_bits` bitset;
+        // inactive cells skip loading `points[i]` altogether.
+        if !nbr_entries.is_empty() {
+            if all_finite {
+                for (&p, &slot_u16) in points.iter().zip(cell_of.iter()) {
+                    let slot = usize::from(slot_u16);
+                    if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                        let [px, py, pz] = p;
+                        let mut ei = q_head[slot];
+                        while ei != u16::MAX {
+                            let packed = nbr_entries[usize::from(ei)];
+                            let ki = (packed >> 16) as usize;
+                            ei = packed as u16;
+                            let q = &mut qs[ki];
+                            let dx = px - q.x;
+                            let dy = py - q.y;
+                            let dz = pz - q.z;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-12 {
+                                if d2 < q.best_d2 {
+                                    q.best_d2 = d2;
+                                }
+                            } else {
+                                q_meta[ki].saw_dup = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (&p, &slot_u16) in points.iter().zip(cell_of.iter()) {
+                    if slot_u16 == u16::MAX {
+                        continue;
+                    }
+                    let slot = usize::from(slot_u16);
+                    if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                        let [px, py, pz] = p;
+                        let mut ei = q_head[slot];
+                        while ei != u16::MAX {
+                            let packed = nbr_entries[usize::from(ei)];
+                            let ki = (packed >> 16) as usize;
+                            ei = packed as u16;
+                            let q = &mut qs[ki];
+                            let dx = px - q.x;
+                            let dy = py - q.y;
+                            let dz = pz - q.z;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-12 {
+                                if d2 < q.best_d2 {
+                                    q.best_d2 = d2;
+                                }
+                            } else {
+                                q_meta[ki].saw_dup = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ring-2 fallback only for isolated queries that still have no distinct 0/1-shell neighbor.
+        let mut has_unresolved = false;
+        for q in &qs {
+            if !q.best_d2.is_finite() {
+                has_unresolved = true;
+                break;
+            }
+        }
+        if has_unresolved {
+            let mut r2_head = vec![u32::MAX; dense_len];
+            let mut r2_entries: Vec<(u16, u32)> = Vec::new();
+            active_bits.fill(0);
+
+            for ki in 0..qs.len() {
+                if qs[ki].best_d2.is_finite() {
+                    continue;
+                }
+                let meta = q_meta[ki];
+                let cx = usize::from(meta.cx);
+                let cy = usize::from(meta.cy);
+                let cz = usize::from(meta.cz);
                 let z2_lo = cz.saturating_sub(2);
                 let z2_hi = (cz + 2).min(ncz - 1);
                 let y2_lo = cy.saturating_sub(2);
@@ -448,47 +581,67 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                                 continue;
                             }
                             let nslot = row_off + x;
-                            let nstart = offsets[nslot] as usize;
-                            let nend = offsets[nslot + 1] as usize;
-                            if nstart == nend {
-                                continue;
-                            }
-                            update_nn_from_cell(
-                                px,
-                                py,
-                                pz,
-                                &xs[nstart..nend],
-                                &ys[nstart..nend],
-                                &zs[nstart..nend],
-                                None,
-                                &mut best_d2,
-                                &mut saw_dup,
-                            );
+                            let eidx = r2_entries.len() as u32;
+                            r2_entries.push((ki as u16, r2_head[nslot]));
+                            r2_head[nslot] = eidx;
+                            active_bits[nslot >> 6] |= 1u64 << (nslot & 63);
                         }
                     }
                 }
             }
 
-            if best_d2.is_finite() {
-                sum_dist += f64::from(sqrt_f32(best_d2));
-                measured += 1;
-            } else if saw_dup {
-                sum_dist += f64::from(MIN_ADAPTIVE_VOXEL_M);
-                measured += 1;
-            } else {
-                sum_dist += f64::from(MAX_ADAPTIVE_VOXEL_M);
-                measured += 1;
+            if !r2_entries.is_empty() {
+                for (&p, &slot_u16) in points.iter().zip(cell_of.iter()) {
+                    if slot_u16 == u16::MAX {
+                        continue;
+                    }
+                    let slot = usize::from(slot_u16);
+                    if ((active_bits[slot >> 6] >> (slot & 63)) & 1) != 0 {
+                        let [px, py, pz] = p;
+                        let mut ei = r2_head[slot];
+                        while ei != u32::MAX {
+                            let (ki_u16, next_e) = r2_entries[ei as usize];
+                            ei = next_e;
+                            let ki = usize::from(ki_u16);
+                            let q = &mut qs[ki];
+                            let dx = px - q.x;
+                            let dy = py - q.y;
+                            let dz = pz - q.z;
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            if d2 > 1e-12 {
+                                if d2 < q.best_d2 {
+                                    q.best_d2 = d2;
+                                }
+                            } else {
+                                q_meta[ki].saw_dup = true;
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        if measured == 0 {
-            return DEFAULT_VOXEL_SIZE_M;
+        let mut sum_dist = 0.0f64;
+        for (q, meta) in qs.iter().zip(q_meta.iter()) {
+            if q.best_d2.is_finite() {
+                sum_dist += f64::from(sqrt_f32(q.best_d2));
+            } else if meta.saw_dup {
+                sum_dist += f64::from(MIN_ADAPTIVE_VOXEL_M);
+            } else {
+                sum_dist += f64::from(MAX_ADAPTIVE_VOXEL_M);
+            }
         }
-        return ((sum_dist / (measured as f64)) as f32)
+
+        return ((sum_dist / (qs.len() as f64)) as f32)
             .clamp(MIN_ADAPTIVE_VOXEL_M, MAX_ADAPTIVE_VOXEL_M);
     }
 
     // Fallback: open-addressed hash table for very wide sparse clouds.
+    let stride = if points.len() > LARGE_CLOUD_THRESHOLD {
+        (points.len() / LARGE_CLOUD_QUERIES).max(1)
+    } else {
+        1
+    };
     let table_cap = (finite_count * 2).next_power_of_two().max(64);
     let mask = table_cap - 1;
     let mut keys = vec![u64::MAX; table_cap];
@@ -787,9 +940,13 @@ fn count_brick_interior_swar(
         (s & has_nx & has_px & has_ny & has_py & nz & pz).count_ones()
     }
 
-    let mut interior = slice_interior(
-        cur[0], neg_x[0], pos_x[0], neg_y[0], pos_y[0], neg_z_top, cur[1],
-    );
+    let mut interior = if cur[0] != 0 {
+        slice_interior(
+            cur[0], neg_x[0], pos_x[0], neg_y[0], pos_y[0], neg_z_top, cur[1],
+        )
+    } else {
+        0
+    };
     for lz in 1..7 {
         let s = cur[lz];
         if s != 0 {
@@ -804,10 +961,12 @@ fn count_brick_interior_swar(
             );
         }
     }
-    interior
-        + slice_interior(
+    if cur[7] != 0 {
+        interior += slice_interior(
             cur[7], neg_x[7], pos_x[7], neg_y[7], pos_y[7], cur[6], pos_z_bot,
-        )
+        );
+    }
+    interior
 }
 
 /// Bitwise SWAR classification of occupied voxels into interior (`6` occupied 6-neighbors)
@@ -1554,123 +1713,204 @@ fn cross_2d(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
 }
 
-/// Reusable SoA scratch buffers for multi-slice 2D Delaunay triangulation.
-///
-/// Storing `tri_cx`, `tri_cy`, `tri_r_sq` contiguously enables 4-wide read-only SIMD
-/// circumcircle sweeps without touching vertex indices until a triangle is hit or retired.
+const DELAUNAY_EMPTY: usize = usize::MAX;
+
+/// Reusable scratch buffers for multi-slice `O(N log N)` radial sweep-hull 2D Delaunay
+/// triangulation (zero per-slice heap reallocations after warm-up).
 struct DelaunayScratch {
     pts: Vec<(f64, f64)>,
-    tri_cx: Vec<f64>,
-    tri_cy: Vec<f64>,
-    tri_r_sq: Vec<f64>,
-    tri_verts: Vec<[u16; 3]>,
-    events: Vec<u32>,
-    edges_overflow: Vec<u32>,
+    ids: Vec<usize>,
+    dists: Vec<f64>,
+    triangles: Vec<usize>,
+    halfedges: Vec<usize>,
+    hull_prev: Vec<usize>,
+    hull_next: Vec<usize>,
+    hull_tri: Vec<usize>,
+    hull_hash: Vec<usize>,
+    edge_stack: Vec<usize>,
 }
 
 impl DelaunayScratch {
     fn new() -> Self {
         Self {
-            pts: Vec::with_capacity(128),
-            tri_cx: Vec::with_capacity(128),
-            tri_cy: Vec::with_capacity(128),
-            tri_r_sq: Vec::with_capacity(128),
-            tri_verts: Vec::with_capacity(128),
-            events: Vec::with_capacity(64),
-            edges_overflow: Vec::new(),
+            pts: Vec::with_capacity(256),
+            ids: Vec::with_capacity(256),
+            dists: Vec::with_capacity(256),
+            triangles: Vec::with_capacity(1024),
+            halfedges: Vec::with_capacity(1024),
+            hull_prev: Vec::with_capacity(256),
+            hull_next: Vec::with_capacity(256),
+            hull_tri: Vec::with_capacity(256),
+            hull_hash: Vec::with_capacity(64),
+            edge_stack: Vec::with_capacity(64),
         }
     }
 
     #[inline(always)]
-    fn clear_open(&mut self) {
-        self.tri_cx.clear();
-        self.tri_cy.clear();
-        self.tri_r_sq.clear();
-        self.tri_verts.clear();
+    fn link(&mut self, a: usize, b: usize) {
+        self.halfedges[a] = b;
+        if b != DELAUNAY_EMPTY {
+            self.halfedges[b] = a;
+        }
     }
 
     #[inline(always)]
-    fn push_tri(&mut self, cx: f64, cy: f64, r_sq: f64, a: u16, b: u16, c: u16) {
-        self.tri_cx.push(cx);
-        self.tri_cy.push(cy);
-        self.tri_r_sq.push(r_sq);
-        self.tri_verts.push([a, b, c]);
+    fn add_triangle(
+        &mut self,
+        i0: usize,
+        i1: usize,
+        i2: usize,
+        a: usize,
+        b: usize,
+        c: usize,
+    ) -> usize {
+        let t = self.triangles.len();
+        self.triangles.push(i0);
+        self.triangles.push(i1);
+        self.triangles.push(i2);
+        self.halfedges.push(DELAUNAY_EMPTY);
+        self.halfedges.push(DELAUNAY_EMPTY);
+        self.halfedges.push(DELAUNAY_EMPTY);
+        self.link(t, a);
+        self.link(t + 1, b);
+        self.link(t + 2, c);
+        t
     }
 
-    #[inline(always)]
-    fn swap_remove_tri(&mut self, k: usize) {
-        self.tri_cx.swap_remove(k);
-        self.tri_cy.swap_remove(k);
-        self.tri_r_sq.swap_remove(k);
-        self.tri_verts.swap_remove(k);
-    }
-}
+    /// Flip non-Delaunay interior diagonals iteratively starting from half-edge `start_a`.
+    fn legalize(&mut self, start_a: usize) {
+        self.edge_stack.clear();
+        let mut a = start_a;
 
-#[inline(always)]
-fn circumcircle_2d(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64)) -> Option<(f64, f64, f64)> {
-    let ax = p1.0 - p0.0;
-    let ay = p1.1 - p0.1;
-    let bx = p2.0 - p0.0;
-    let by = p2.1 - p0.1;
-    let d = 2.0 * (ax * by - ay * bx);
-    if d.abs() < 1e-18 {
-        return None;
-    }
-    let inv_d = 1.0 / d;
-    let a2 = ax * ax + ay * ay;
-    let b2 = bx * bx + by * by;
-    let ux = (by * a2 - ay * b2) * inv_d;
-    let uy = (ax * b2 - bx * a2) * inv_d;
-    Some((p0.0 + ux, p0.1 + uy, ux * ux + uy * uy))
-}
-
-#[inline(always)]
-fn pack_edge(u: u16, v: u16) -> u32 {
-    if u < v {
-        (u32::from(u) << 16) | u32::from(v)
-    } else {
-        (u32::from(v) << 16) | u32::from(u)
-    }
-}
-
-#[inline(always)]
-fn toggle_edge_stack(
-    stack: &mut [u32; 64],
-    len: &mut usize,
-    overflow: &mut Vec<u32>,
-    using_overflow: &mut bool,
-    edge: u32,
-) {
-    if !*using_overflow {
-        let cur_len = *len;
-        let mut idx = 0usize;
-        while idx < cur_len {
-            if stack[idx] == edge {
-                let last = cur_len - 1;
-                stack[idx] = stack[last];
-                *len = last;
-                return;
+        loop {
+            let b = self.halfedges[a];
+            if b == DELAUNAY_EMPTY {
+                let Some(next) = self.edge_stack.pop() else {
+                    break;
+                };
+                a = next;
+                continue;
             }
-            idx += 1;
+
+            let a0 = a - (a % 3);
+            let al = a0 + (a + 1) % 3;
+            let ar = a0 + (a + 2) % 3;
+            let b0 = b - (b % 3);
+            let br = b0 + (b + 1) % 3;
+            let bl = b0 + (b + 2) % 3;
+
+            let v0 = self.triangles[al];
+            let p = self.triangles[ar];
+            let v2 = self.triangles[a];
+            let pl = self.triangles[bl];
+
+            if in_circle_ccw(self.pts[v0], self.pts[v2], self.pts[pl], self.pts[p]) {
+                self.triangles[al] = pl;
+                self.triangles[br] = p;
+
+                let hbr = self.halfedges[br];
+                let hal = self.halfedges[al];
+
+                self.link(a, hbr);
+                if hbr == DELAUNAY_EMPTY {
+                    self.hull_tri[v2] = a;
+                }
+                self.link(b, hal);
+                if hal == DELAUNAY_EMPTY {
+                    self.hull_tri[v0] = b;
+                }
+                self.link(al, br);
+
+                self.edge_stack.push(bl);
+            } else {
+                let Some(next) = self.edge_stack.pop() else {
+                    break;
+                };
+                a = next;
+            }
         }
-        if cur_len < 64 {
-            stack[cur_len] = edge;
-            *len = cur_len + 1;
-            return;
-        }
-        overflow.clear();
-        overflow.extend_from_slice(&stack[..cur_len]);
-        overflow.push(edge);
-        *using_overflow = true;
-    } else if let Some(pos) = overflow.iter().position(|&x| x == edge) {
-        overflow.swap_remove(pos);
-    } else {
-        overflow.push(edge);
     }
 }
 
-/// Exact 2D alpha-complex area via X-sorted sweepline Bowyer-Watson Delaunay triangulation
-/// with 4-wide read-only SoA circumcircle scanning.
+#[inline(always)]
+fn dist_sq_2d(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = a.0 - b.0;
+    let dy = a.1 - b.1;
+    dx * dx + dy * dy
+}
+
+/// Strictly positive iff `p` lies strictly inside the circumcircle of CCW triangle `(a, b, c)`.
+#[inline(always)]
+fn in_circle_ccw(a: (f64, f64), b: (f64, f64), c: (f64, f64), p: (f64, f64)) -> bool {
+    let dx = a.0 - p.0;
+    let dy = a.1 - p.1;
+    let ex = b.0 - p.0;
+    let ey = b.1 - p.1;
+    let fx = c.0 - p.0;
+    let fy = c.1 - p.1;
+
+    let ap = dx * dx + dy * dy;
+    let bp = ex * ex + ey * ey;
+    let cp = fx * fx + fy * fy;
+
+    dx * (ey * cp - bp * fy) - dy * (ex * cp - bp * fx) + ap * (ex * fy - ey * fx) > 0.0
+}
+
+#[inline(always)]
+fn circumradius_sq_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let ex = c.0 - a.0;
+    let ey = c.1 - a.1;
+    let bl = dx * dx + dy * dy;
+    let cl = ex * ex + ey * ey;
+    let d = dx * ey - dy * ex;
+    if d.abs() < 1e-18 {
+        return f64::INFINITY;
+    }
+    let inv_2d = 0.5 / d;
+    let x = (ey * bl - dy * cl) * inv_2d;
+    let y = (dx * cl - ex * bl) * inv_2d;
+    x * x + y * y
+}
+
+#[inline(always)]
+fn circumcenter_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> (f64, f64) {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let ex = c.0 - a.0;
+    let ey = c.1 - a.1;
+    let bl = dx * dx + dy * dy;
+    let cl = ex * ex + ey * ey;
+    let inv_2d = 0.5 / (dx * ey - dy * ex);
+    let x = (ey * bl - dy * cl) * inv_2d;
+    let y = (dx * cl - ex * bl) * inv_2d;
+    (a.0 + x, a.1 + y)
+}
+
+/// Monotonic CCW pseudo-angle in `[0.0, 1.0)` for `O(1)` advancing-hull hash lookup.
+#[inline(always)]
+fn hash_angle_key(dx: f64, dy: f64, hash_size: usize) -> usize {
+    let denom = dx.abs() + dy.abs();
+    if denom <= 0.0 {
+        return 0;
+    }
+    let p = dx / denom;
+    let angle = if dy > 0.0 {
+        0.25 * (1.0 - p)
+    } else {
+        0.25 * (3.0 + p)
+    };
+    let idx = (angle * (hash_size as f64)) as usize;
+    if idx >= hash_size {
+        0
+    } else {
+        idx
+    }
+}
+
+/// Exact 2D alpha-complex area via `O(N log N)` radial sweep-hull Delaunay triangulation
+/// with division-free `R^2 <= alpha^2` triangle filtering.
 ///
 /// Triangles with circumradius `<= alpha` form the 2D alpha-shape; falls back to the
 /// convex hull area if `alpha` excludes all triangles.
@@ -1684,14 +1924,12 @@ fn alpha_shape_area_2d(
     if n < 3 {
         return 0.0;
     }
-    if n + 3 > usize::from(u16::MAX) {
-        scratch.pts.clear();
-        scratch.pts.extend_from_slice(raw_pts);
-        return convex_hull_area_2d(&mut scratch.pts);
-    }
 
     scratch.pts.clear();
-    scratch.clear_open();
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
 
     // Apply tiny deterministic perturbation to break grid cocircularities cleanly.
     for (i, &(x, y)) in raw_pts.iter().enumerate() {
@@ -1699,28 +1937,20 @@ fn alpha_shape_area_2d(
             ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0 - 0.5;
         let h2 =
             ((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f64 / 16_777_216.0 - 0.5;
-        scratch.pts.push((x + h1 * jitter_eps, y + h2 * jitter_eps));
-    }
-    scratch
-        .pts
-        .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for &(x, y) in &scratch.pts {
-        if x < min_x {
-            min_x = x;
+        let px = x + h1 * jitter_eps;
+        let py = y + h2 * jitter_eps;
+        scratch.pts.push((px, py));
+        if px < min_x {
+            min_x = px;
         }
-        if x > max_x {
-            max_x = x;
+        if px > max_x {
+            max_x = px;
         }
-        if y < min_y {
-            min_y = y;
+        if py < min_y {
+            min_y = py;
         }
-        if y > max_y {
-            max_y = y;
+        if py > max_y {
+            max_y = py;
         }
     }
 
@@ -1728,161 +1958,257 @@ fn alpha_shape_area_2d(
     if dmax < 1e-9 {
         return 0.0;
     }
-    let mid_x = 0.5 * (min_x + max_x);
-    let mid_y = 0.5 * (min_y + max_y);
 
-    // Super-triangle vertices at indices n, n+1, n+2.
-    scratch.pts.push((mid_x - 20.0 * dmax, mid_y - dmax));
-    scratch.pts.push((mid_x, mid_y + 20.0 * dmax));
-    scratch.pts.push((mid_x + 20.0 * dmax, mid_y - dmax));
+    let mid = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
 
-    let Some((scx, scy, sr2)) =
-        circumcircle_2d(scratch.pts[n], scratch.pts[n + 1], scratch.pts[n + 2])
-    else {
+    // 1. Seed triangle: i0 closest to bbox center, i1 closest to i0, i2 minimizing circumradius.
+    let mut i0 = 0usize;
+    let mut min_dist = f64::INFINITY;
+    for (i, &p) in scratch.pts.iter().enumerate() {
+        let d = dist_sq_2d(mid, p);
+        if d < min_dist {
+            min_dist = d;
+            i0 = i;
+        }
+    }
+    let p0 = scratch.pts[i0];
+
+    let mut i1 = 0usize;
+    min_dist = f64::INFINITY;
+    for (i, &p) in scratch.pts.iter().enumerate() {
+        if i == i0 {
+            continue;
+        }
+        let d = dist_sq_2d(p0, p);
+        if d < min_dist && d > 0.0 {
+            min_dist = d;
+            i1 = i;
+        }
+    }
+    if !min_dist.is_finite() {
         return 0.0;
-    };
+    }
+    let p1 = scratch.pts[i1];
 
-    let n_u16 = n as u16;
-    scratch.push_tri(scx, scy, sr2, n_u16, n_u16 + 1, n_u16 + 2);
+    let mut i2 = 0usize;
+    let mut min_r2 = f64::INFINITY;
+    for (i, &p) in scratch.pts.iter().enumerate() {
+        if i == i0 || i == i1 {
+            continue;
+        }
+        let r2 = circumradius_sq_2d(p0, p1, p);
+        if r2 < min_r2 {
+            min_r2 = r2;
+            i2 = i;
+        }
+    }
+    if !min_r2.is_finite() {
+        return convex_hull_area_2d(&mut scratch.pts);
+    }
 
-    let alpha_sq = alpha * alpha;
-    let mut alpha_area = 0.0f64;
-    let mut stack_edges = [0u32; 64];
+    if cross_2d(scratch.pts[i0], scratch.pts[i1], scratch.pts[i2]) < 0.0 {
+        core::mem::swap(&mut i1, &mut i2);
+    }
 
-    for i in 0..n {
-        let p_i = scratch.pts[i];
-        let (px, py) = p_i;
-        let i_u16 = i as u16;
-        let mut edge_len = 0usize;
-        let mut using_overflow = false;
+    let cc = circumcenter_2d(scratch.pts[i0], scratch.pts[i1], scratch.pts[i2]);
 
-        // Pass 1: 4-wide read-only forward sweep over contiguous SoA circumcircles.
-        // Encodes (k << 1) | 1 for circumcircle hit, (k << 1) for retired triangle.
-        scratch.events.clear();
-        let open_len = scratch.tri_cx.len();
-        let cx_s = &scratch.tri_cx[..open_len];
-        let cy_s = &scratch.tri_cy[..open_len];
-        let r2_s = &scratch.tri_r_sq[..open_len];
+    // 2. Sort all point indices by radial squared distance from seed circumcenter.
+    scratch.dists.clear();
+    scratch.ids.clear();
+    for (i, &p) in scratch.pts.iter().enumerate() {
+        scratch.dists.push(dist_sq_2d(p, cc));
+        scratch.ids.push(i);
+    }
+    let dists_ref = &scratch.dists;
+    scratch
+        .ids
+        .sort_unstable_by(|&a, &b| dists_ref[a].total_cmp(&dists_ref[b]));
 
-        let mut idx = 0usize;
-        while idx + 4 <= open_len {
-            let mut hit_mask = 0u8;
-            let mut ret_mask = 0u8;
-            for j in 0..4 {
-                let k = idx + j;
-                let dx = px - cx_s[k];
-                let dy = py - cy_s[k];
-                let dx2 = dx * dx;
-                let r2 = r2_s[k] + 1e-12;
-                hit_mask |= u8::from(dx2 + dy * dy <= r2) << j;
-                ret_mask |= u8::from((dx > 0.0) & (dx2 > r2)) << j;
+    // 3. Initialize advancing CCW convex hull and angular hash table.
+    scratch.triangles.clear();
+    scratch.halfedges.clear();
+    scratch.hull_prev.clear();
+    scratch.hull_prev.resize(n, 0);
+    scratch.hull_next.clear();
+    scratch.hull_next.resize(n, 0);
+    scratch.hull_tri.clear();
+    scratch.hull_tri.resize(n, 0);
+
+    let hash_size = (ceil_f32(sqrt_f32(n as f32)) as usize).max(4);
+    scratch.hull_hash.clear();
+    scratch.hull_hash.resize(hash_size, DELAUNAY_EMPTY);
+
+    let mut hull_start = i0;
+    scratch.hull_next[i0] = i1;
+    scratch.hull_prev[i1] = i0;
+    scratch.hull_next[i1] = i2;
+    scratch.hull_prev[i2] = i1;
+    scratch.hull_next[i2] = i0;
+    scratch.hull_prev[i0] = i2;
+
+    scratch.hull_tri[i0] = 0;
+    scratch.hull_tri[i1] = 1;
+    scratch.hull_tri[i2] = 2;
+
+    let k0 = hash_angle_key(scratch.pts[i0].0 - cc.0, scratch.pts[i0].1 - cc.1, hash_size);
+    let k1 = hash_angle_key(scratch.pts[i1].0 - cc.0, scratch.pts[i1].1 - cc.1, hash_size);
+    let k2 = hash_angle_key(scratch.pts[i2].0 - cc.0, scratch.pts[i2].1 - cc.1, hash_size);
+    scratch.hull_hash[k0] = i0;
+    scratch.hull_hash[k1] = i1;
+    scratch.hull_hash[k2] = i2;
+
+    scratch.add_triangle(i0, i1, i2, DELAUNAY_EMPTY, DELAUNAY_EMPTY, DELAUNAY_EMPTY);
+
+    // 4. Incremental radial insertion with O(1) angular hull lookup & local Lawson edge flips.
+    let mut prev_p = (f64::NAN, f64::NAN);
+    for k in 0..n {
+        let i = scratch.ids[k];
+        if i == i0 || i == i1 || i == i2 {
+            continue;
+        }
+        let p = scratch.pts[i];
+        if (p.0 - prev_p.0).abs() <= 1e-12 && (p.1 - prev_p.1).abs() <= 1e-12 {
+            continue;
+        }
+        prev_p = p;
+
+        let key = hash_angle_key(p.0 - cc.0, p.1 - cc.1, hash_size);
+        let mut start = DELAUNAY_EMPTY;
+        for j in 0..hash_size {
+            let mut h_idx = key + j;
+            if h_idx >= hash_size {
+                h_idx -= hash_size;
             }
-            if (hit_mask | ret_mask) != 0 {
-                for j in 0..4 {
-                    let bit = 1u8 << j;
-                    if (hit_mask & bit) != 0 {
-                        scratch.events.push((((idx + j) as u32) << 1) | 1);
-                    } else if (ret_mask & bit) != 0 {
-                        scratch.events.push(((idx + j) as u32) << 1);
+            let cand = scratch.hull_hash[h_idx];
+            if cand != DELAUNAY_EMPTY && scratch.hull_next[cand] != cand {
+                start = cand;
+                break;
+            }
+        }
+        if start == DELAUNAY_EMPTY {
+            start = hull_start;
+        }
+
+        // Locate a visible CCW hull edge e -> q where orient(p, e, q) < 0.
+        start = scratch.hull_prev[start];
+        let mut e = start;
+        let mut found = true;
+        loop {
+            let q = scratch.hull_next[e];
+            if cross_2d(p, scratch.pts[e], scratch.pts[q]) < 0.0 {
+                break;
+            }
+            e = q;
+            if e == start {
+                found = false;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+
+        // Walk backward to the earliest visible hull vertex so the entire visible arc is covered
+        // in a single forward sweep.
+        let walk_guard = e;
+        loop {
+            let prev = scratch.hull_prev[e];
+            if cross_2d(p, scratch.pts[prev], scratch.pts[e]) < 0.0 {
+                e = prev;
+                if e == walk_guard {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        // Add first triangle (e, i, q) and legalize its interior edge.
+        let mut q = scratch.hull_next[e];
+        let t0 = scratch.add_triangle(
+            e,
+            i,
+            q,
+            DELAUNAY_EMPTY,
+            DELAUNAY_EMPTY,
+            scratch.hull_tri[e],
+        );
+        scratch.hull_tri[e] = t0;
+        scratch.hull_tri[i] = t0 + 1;
+        scratch.legalize(t0 + 2);
+
+        // Walk forward along the remaining visible hull edges.
+        loop {
+            let next = scratch.hull_next[q];
+            if cross_2d(p, scratch.pts[q], scratch.pts[next]) >= 0.0 {
+                break;
+            }
+            let t = scratch.add_triangle(
+                q,
+                i,
+                next,
+                scratch.hull_tri[i],
+                DELAUNAY_EMPTY,
+                scratch.hull_tri[q],
+            );
+            scratch.hull_tri[i] = t + 1;
+            scratch.hull_next[q] = q; // mark removed from advancing hull
+            scratch.legalize(t + 2);
+            q = next;
+        }
+
+        // Splice vertex `i` into the CCW hull between `e` and `q`.
+        scratch.hull_next[e] = i;
+        scratch.hull_prev[i] = e;
+        scratch.hull_next[i] = q;
+        scratch.hull_prev[q] = i;
+        hull_start = e;
+
+        scratch.hull_hash[key] = i;
+        let ke = hash_angle_key(scratch.pts[e].0 - cc.0, scratch.pts[e].1 - cc.1, hash_size);
+        scratch.hull_hash[ke] = e;
+    }
+
+    // 5. Division-free alpha-complex area sum:
+    //    R^2 = (ab^2 * bc^2 * ca^2) / (4 * cross^2) <= alpha^2
+    //    <=> ab^2 * bc^2 * ca^2 <= (4 * alpha^2) * cross^2.
+    let four_alpha_sq = 4.0 * alpha * alpha;
+    let mut alpha_area = 0.0f64;
+    let tris = &scratch.triangles;
+    let pts = &scratch.pts;
+
+    let mut t = 0usize;
+    while t + 3 <= tris.len() {
+        let a = pts[tris[t]];
+        let b = pts[tris[t + 1]];
+        let c = pts[tris[t + 2]];
+        let abx = b.0 - a.0;
+        let aby = b.1 - a.1;
+        let ab2 = abx * abx + aby * aby;
+        if ab2 <= four_alpha_sq {
+            let bcx = c.0 - b.0;
+            let bcy = c.1 - b.1;
+            let bc2 = bcx * bcx + bcy * bcy;
+            if bc2 <= four_alpha_sq {
+                let cax = a.0 - c.0;
+                let cay = a.1 - c.1;
+                let ca2 = cax * cax + cay * cay;
+                if ca2 <= four_alpha_sq {
+                    let cross = abx * (-cay) - aby * (-cax);
+                    let cross2 = cross * cross;
+                    if ab2 * bc2 * ca2 <= four_alpha_sq * cross2 + 1e-18 {
+                        alpha_area += 0.5 * cross.abs();
                     }
                 }
             }
-            idx += 4;
         }
-        while idx < open_len {
-            let dx = px - cx_s[idx];
-            let dy = py - cy_s[idx];
-            let dx2 = dx * dx;
-            let r2 = r2_s[idx] + 1e-12;
-            if dx2 + dy * dy <= r2 {
-                scratch.events.push(((idx as u32) << 1) | 1);
-            } else if dx > 0.0 && dx2 > r2 {
-                scratch.events.push((idx as u32) << 1);
-            }
-            idx += 1;
-        }
-
-        // Pass 2: process events in strictly descending index order so swap_remove is exact.
-        let mut e_idx = scratch.events.len();
-        while e_idx > 0 {
-            e_idx -= 1;
-            let ev = scratch.events[e_idx];
-            let k = (ev >> 1) as usize;
-            let [a, b, c] = scratch.tri_verts[k];
-            if (ev & 1) != 0 {
-                toggle_edge_stack(
-                    &mut stack_edges,
-                    &mut edge_len,
-                    &mut scratch.edges_overflow,
-                    &mut using_overflow,
-                    pack_edge(a, b),
-                );
-                toggle_edge_stack(
-                    &mut stack_edges,
-                    &mut edge_len,
-                    &mut scratch.edges_overflow,
-                    &mut using_overflow,
-                    pack_edge(b, c),
-                );
-                toggle_edge_stack(
-                    &mut stack_edges,
-                    &mut edge_len,
-                    &mut scratch.edges_overflow,
-                    &mut using_overflow,
-                    pack_edge(c, a),
-                );
-            } else if scratch.tri_r_sq[k] <= alpha_sq && a.max(b).max(c) < n_u16 {
-                alpha_area += 0.5
-                    * cross_2d(
-                        scratch.pts[usize::from(a)],
-                        scratch.pts[usize::from(b)],
-                        scratch.pts[usize::from(c)],
-                    )
-                    .abs();
-            }
-            scratch.swap_remove_tri(k);
-        }
-
-        let boundary_edges: &[u32] = if using_overflow {
-            &scratch.edges_overflow
-        } else {
-            &stack_edges[..edge_len]
-        };
-
-        for &edge in boundary_edges {
-            let u = (edge >> 16) as u16;
-            let v = (edge & 0xFFFF) as u16;
-            if let Some((cx, cy, r_sq)) =
-                circumcircle_2d(scratch.pts[usize::from(u)], scratch.pts[usize::from(v)], p_i)
-            {
-                scratch.tri_cx.push(cx);
-                scratch.tri_cy.push(cy);
-                scratch.tri_r_sq.push(r_sq);
-                scratch.tri_verts.push([u, v, i_u16]);
-            }
-        }
-    }
-
-    for k in 0..scratch.tri_verts.len() {
-        if scratch.tri_r_sq[k] <= alpha_sq {
-            let [a, b, c] = scratch.tri_verts[k];
-            if a.max(b).max(c) < n_u16 {
-                alpha_area += 0.5
-                    * cross_2d(
-                        scratch.pts[usize::from(a)],
-                        scratch.pts[usize::from(b)],
-                        scratch.pts[usize::from(c)],
-                    )
-                    .abs();
-            }
-        }
+        t += 3;
     }
 
     if alpha_area > 0.0 {
         alpha_area
     } else {
         // Rare fallback when alpha excludes all Delaunay triangles: convex hull area.
-        scratch.pts.truncate(n);
         convex_hull_area_2d(&mut scratch.pts)
     }
 }

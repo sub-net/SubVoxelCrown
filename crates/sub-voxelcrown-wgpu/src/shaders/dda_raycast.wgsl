@@ -1,7 +1,7 @@
 // Portable baseline WGSL compute shader: two-level Amanatides-Woo 3D bitmask DDA raycaster.
 //
 // Validates under `naga::valid::Capabilities::empty()` (no subgroups, no 64-bit integer
-// extensions, <= 4 storage buffers, bounded loops).
+// extensions, <= 5 storage buffers, bounded loops).
 //
 // Brick64 memory layout (64 bytes = 16 little-endian u32 words per brick):
 //   slice lz (0..8) occupies words `brick_idx * 16u + lz * 2u` (low 32 bits, ly = 0..3)
@@ -65,8 +65,9 @@ struct GpuRayHit {
 @group(0) @binding(1) var<uniform> dispatch: DispatchParams;
 @group(0) @binding(2) var<storage, read> bricks: array<u32>;
 @group(0) @binding(3) var<storage, read> dense_lut: array<u32>;
-@group(0) @binding(4) var<storage, read> rays: array<GpuRay>;
-@group(0) @binding(5) var<storage, read_write> hits: array<GpuRayHit>;
+@group(0) @binding(4) var<storage, read> occ_words: array<u32>;
+@group(0) @binding(5) var<storage, read> rays: array<GpuRay>;
+@group(0) @binding(6) var<storage, read_write> hits: array<GpuRayHit>;
 
 fn write_miss(idx: u32) {
     hits[idx] = GpuRayHit(0u, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0, 0, 0u);
@@ -247,9 +248,11 @@ fn dda_raycast(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ry = u32(by - min_by);
         let rz = u32(bz - min_bz);
         let lut_idx = (rz * ny_dim + ry) * nx_dim + rx;
-        let slot = dense_lut[lut_idx];
+        let occ_bit = (occ_words[lut_idx >> 5u] >> (lut_idx & 31u)) & 1u;
 
-        if (slot != EMPTY_BRICK_SLOT) {
+        if (occ_bit != 0u) {
+            let slot = dense_lut[lut_idx];
+            if (slot != EMPTY_BRICK_SLOT) {
             let t_brick_exit = min(min(t_max_bx, t_max_by), min(t_max_bz, t_exit));
 
             var lx: i32;
@@ -375,6 +378,7 @@ fn dda_raycast(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                     fine_axis = 2;
                 }
+            }
             }
         }
 

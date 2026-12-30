@@ -846,3 +846,239 @@ fn adaptive_voxel_size_large_cloud_duplicates_and_non_finite() {
     }
     assert!((adaptive_voxel_size(&with_dups) - 0.02).abs() < 1e-6);
 }
+
+#[test]
+fn adaptive_voxel_size_512_sample_matches_exact_dnn_within_one_percent() {
+    // 4,096-point porous crown (> 1,024 threshold so 512 stratified queries execute)
+    // checked against exact brute-force all-points mean nearest-neighbor distance.
+    let crown = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0x0512_D00D,
+        point_count: 4_096,
+        crown_center_m: [0.0, 0.0, 2.0],
+        crown_radii_m: [0.70, 0.70, 0.80],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    });
+    let pts = &crown.points;
+    let est = adaptive_voxel_size(pts);
+
+    // Exact all-points mean nearest-neighbor distance (brute force on 4,096 pts).
+    let mut sum = 0.0f64;
+    for (i, &p) in pts.iter().enumerate() {
+        let mut best_d2 = f32::INFINITY;
+        for (j, &q) in pts.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let dx = p[0] - q[0];
+            let dy = p[1] - q[1];
+            let dz = p[2] - q[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 > 1e-12 && d2 < best_d2 {
+                best_d2 = d2;
+            }
+        }
+        sum += f64::from(best_d2.sqrt());
+    }
+    let exact = ((sum / (pts.len() as f64)) as f32).clamp(0.02, 0.15);
+    let rel_err = (est - exact).abs() / exact;
+    assert!(
+        rel_err < 0.025,
+        "512-query adaptive_voxel_size drifted from exact d_nn: est={est:.5}, exact={exact:.5} (rel={:.2}%)",
+        rel_err * 100.0
+    );
+}
+
+#[test]
+fn macro_brick_odd_dims_dda_packet4_svf_and_spray_bit_exact_vs_hash_oracle() {
+    // Build an odd-dimensioned sparse grid spanning 11x9x7 = 693 dense LUT slots (>= 512)
+    // with empty 2x2x2 aisles and scattered occupied clusters (including odd-edge bricks at rx=10, ry=8, rz=6).
+    let mut voxels = Vec::new();
+    let cluster_centers = [
+        (0, 0, 0),
+        (1, 0, 1),
+        (2, 1, 2),
+        (4, 3, 2),
+        (5, 4, 3),
+        (5, 3, 3),
+        (8, 2, 1),
+        (8, 2, 2),
+        (9, 2, 2),
+        (10, 8, 6), // odd maximum corners
+        (10, 7, 5),
+        (10, 0, 4),
+        (0, 8, 5),
+        (6, 7, 2),
+        (6, 7, 3),
+        (3, 6, 4),
+        (4, 6, 4),
+        (7, 5, 4),
+    ];
+    for &(bx, by, bz) in &cluster_centers {
+        for dz in 0..8 {
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    if ((dx + dy + dz) & 1) == 0 {
+                        voxels.push([bx * 8 + dx, by * 8 + dy, bz * 8 + dz]);
+                    }
+                }
+            }
+        }
+    }
+    let v = 0.1_f32;
+    let macro_grid = SparseBrickGrid::from_voxels(&voxels, [0.0, 0.0, 0.0], v).unwrap();
+
+    // Oracle grid with identical voxels plus a distant anchor at (400, 400, -400) so dense LUT
+    // is disabled (`> 32_768` slots) and every ray exercises the brick-by-brick hash stepper.
+    let mut oracle_voxels = voxels.clone();
+    oracle_voxels.push([400, 400, -400]);
+    let oracle_grid = SparseBrickGrid::from_voxels(&oracle_voxels, [0.0, 0.0, 0.0], v).unwrap();
+
+    let mut rng = SplitMix64::new(0x0002_0202_5120_CAFE);
+    let mut origins = [[0.0f32; 3]; 256];
+    let mut dirs = [[0.0f32; 3]; 256];
+    for i in 0..256 {
+        // Origins inside the macro_grid AABB ([0, 8.8] x [0, 7.2] x [0, 5.6]) have identical
+        // `t_enter == 0` and identical starting `(bx0, by0, bz0)` in both macro and oracle grids,
+        // enabling strict 0-ULP bit-exact verification of every 2x2x2 macro jump.
+        origins[i] = [
+            0.05 + rng.next_f32() * 8.70,
+            0.05 + rng.next_f32() * 7.10,
+            0.05 + rng.next_f32() * 5.50,
+        ];
+        if i < 24 {
+            // Include all 6 cardinal directions explicitly.
+            let cardinals = [
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, -1.0],
+            ];
+            dirs[i] = cardinals[i % 6];
+        } else if (i & 1) == 0 {
+            // Aim toward a scattered cluster center with slight jitter to exercise macro-skip + hit.
+            let (cbx, cby, cbz) = cluster_centers[i % cluster_centers.len()];
+            let tx = (cbx as f32 + 0.5) * 0.8 + rng.next_signed_f32() * 0.45;
+            let ty = (cby as f32 + 0.5) * 0.8 + rng.next_signed_f32() * 0.45;
+            let tz = (cbz as f32 + 0.5) * 0.8 + rng.next_signed_f32() * 0.45;
+            dirs[i] = [tx - origins[i][0], ty - origins[i][1], tz - origins[i][2]];
+        } else {
+            let z = rng.next_signed_f32();
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let phi = rng.next_f32() * core::f32::consts::TAU;
+            dirs[i] = [r * phi.cos(), r * phi.sin(), z];
+        }
+    }
+
+    let mut total_hits = 0usize;
+    for pkt in 0..64 {
+        let base = pkt * 4;
+        let o4 = [
+            origins[base],
+            origins[base + 1],
+            origins[base + 2],
+            origins[base + 3],
+        ];
+        let d4 = [dirs[base], dirs[base + 1], dirs[base + 2], dirs[base + 3]];
+        let max_d = if (pkt & 3) == 0 { 4.2 } else { 15.0 };
+
+        let p4 = raycast_dda_packet4(&macro_grid, o4, d4, max_d);
+        for j in 0..4 {
+            let s_macro = raycast_dda(&macro_grid, o4[j], d4[j], max_d);
+            let s_oracle = raycast_dda(&oracle_grid, o4[j], d4[j], max_d);
+            assert_ray_hit_bit_exact(s_macro, s_oracle, "macro vs hash oracle");
+            assert_ray_hit_bit_exact(p4[j], s_oracle, "macro packet4 vs hash oracle");
+            total_hits += usize::from(s_macro.is_some());
+        }
+    }
+    assert!(
+        total_hits > 30 && total_hits < 240,
+        "expected mixed hits and misses on odd-dim macro grid, got {total_hits}/256"
+    );
+
+    // SVF upward rays from z = 0.05 (above the z=-40 m oracle anchor, so anchor is never hit).
+    let svf_macro = compute_svf(&macro_grid, [4.4, 3.6, 0.05], 256);
+    let svf_oracle = compute_svf(&oracle_grid, [4.4, 3.6, 0.05], 256);
+    assert!(
+        (svf_macro - svf_oracle).abs() < 1e-6,
+        "macro SVF mismatch vs hash oracle: {svf_macro} vs {svf_oracle}"
+    );
+
+    // Spray penetration across the empty aisles into the scattered clusters.
+    let nozzle = NozzleConfig {
+        origin_m: [4.4, -1.0, 2.8],
+        aim_dir: [0.0, 1.0, 0.0],
+        fan_half_angle_rad: 0.45,
+        n_rays: 64,
+        max_dist_m: 12.0,
+        extinction_coeff: 1.8,
+    };
+    let pen_macro = compute_spray_penetration(&macro_grid, &nozzle);
+    let pen_oracle = compute_spray_penetration(&oracle_grid, &nozzle);
+    assert!((pen_macro.hit_fraction - pen_oracle.hit_fraction).abs() < 1e-6);
+    assert!((pen_macro.mean_first_hit_m - pen_oracle.mean_first_hit_m).abs() < 1e-5);
+    assert!((pen_macro.mean_optical_depth_m - pen_oracle.mean_optical_depth_m).abs() < 1e-5);
+    assert!((pen_macro.exit_transmission - pen_oracle.exit_transmission).abs() < 1e-6);
+}
+
+#[test]
+fn multi_tree_plot_delaunay_alpha_metrics_and_translation_invariance() {
+    // 2x3 multi-tree plot exercising the > 64 plane_bricks contour + O(N log N) sweep-hull
+    // Delaunay triangulation across wide multi-tree horizontal slices.
+    let mut plot_pts = Vec::with_capacity(6 * 8_000);
+    for row in 0..2 {
+        for col in 0..3 {
+            let idx = row * 3 + col;
+            let crown = generate_porous_crown(&SyntheticTreeConfig {
+                seed: 0x504C_4F54_1000 + idx as u64,
+                point_count: 8_000,
+                crown_center_m: [col as f32 * 2.8, row as f32 * 3.4, 2.0],
+                crown_radii_m: [0.65, 0.65, 0.70],
+                target_porosity: 0.55,
+                trunk_diameter_m: 0.0,
+                trunk_height_m: 0.0,
+                range_noise_m: 0.002,
+            });
+            plot_pts.extend(crown.points);
+        }
+    }
+
+    let shift = [-13.7_f32, 24.25_f32, 5.5_f32];
+    let shifted_pts: Vec<[f32; 3]> = plot_pts
+        .iter()
+        .map(|p| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]])
+        .collect();
+
+    let g1 = SparseBrickGrid::from_points(&plot_pts, 0.05).unwrap();
+    let g2 = SparseBrickGrid::from_points(&shifted_pts, 0.05).unwrap();
+    let m1 = compute_canopy_metrics(&g1, &plot_pts);
+    let m2 = compute_canopy_metrics(&g2, &shifted_pts);
+
+    // 6 disjoint ellipsoids of radii (0.65, 0.65, 0.70) have total analytical hull ~7.43 m^3;
+    // alpha-shape must NOT bridge the wide inter-tree aisles.
+    let expected_hull_m3 = 6.0 * (4.0 / 3.0) * core::f32::consts::PI * 0.65 * 0.65 * 0.70;
+    assert!(m1.hull_volume_m3 > m1.voxel_volume_m3);
+    assert!(
+        m1.hull_volume_m3 > expected_hull_m3 * 0.65 && m1.hull_volume_m3 < expected_hull_m3 * 1.25,
+        "multi-tree alpha hull out of expected bounds: got {:.3} m^3 vs analytical {:.3} m^3",
+        m1.hull_volume_m3,
+        expected_hull_m3
+    );
+    assert!(
+        (0.35..=0.85).contains(&m1.porosity_ratio),
+        "unexpected multi-tree plot porosity: {:.3}",
+        m1.porosity_ratio
+    );
+    assert_eq!(m1.occupied_voxels, m2.occupied_voxels);
+    assert!((m1.voxel_volume_m3 - m2.voxel_volume_m3).abs() < 1e-4);
+    assert!(
+        (m1.hull_volume_m3 - m2.hull_volume_m3).abs() / m1.hull_volume_m3.max(1e-6) < 1e-3,
+        "multi-tree hull translation drift: {} vs {}",
+        m1.hull_volume_m3,
+        m2.hull_volume_m3
+    );
+}

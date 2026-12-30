@@ -1,21 +1,24 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use sub_voxelcrown_core::synth::{generate_porous_crown, SplitMix64, SyntheticTreeConfig};
 use sub_voxelcrown_core::{
-    compute_svf, raycast_dda, Brick64, BrickCoord, SparseBrickGrid,
+    compute_spray_penetration, compute_svf, raycast_dda, Brick64, BrickCoord, NozzleConfig,
+    SparseBrickGrid,
 };
 use sub_voxelcrown_wgpu::{
-    voxelize_points_gpu, GpuBrickGrid, GpuContext, GpuRay, CANOPY_NEIGHBORS_WGSL,
-    DDA_RAYCAST_WGSL, SHADER_MODULES, SVF_HEMISPHERE_WGSL, VOXELIZE_WGSL,
+    voxelize_points_gpu, voxelize_points_with, GpuBrickGrid, GpuContext, GpuRay, GpuWorkspace,
+    CANOPY_NEIGHBORS_WGSL, DDA_RAYCAST_WGSL, SHADER_MODULES, SPRAY_PENETRATION_WGSL,
+    SVF_HEMISPHERE_WGSL, VOXELIZE_WGSL,
 };
 
 #[test]
 fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
-    assert_eq!(SHADER_MODULES.len(), 4);
+    assert_eq!(SHADER_MODULES.len(), 5);
     for &(expected_name, expected_src) in &[
         ("dda_raycast.wgsl", DDA_RAYCAST_WGSL),
         ("svf_hemisphere.wgsl", SVF_HEMISPHERE_WGSL),
         ("voxelize.wgsl", VOXELIZE_WGSL),
         ("canopy_neighbors.wgsl", CANOPY_NEIGHBORS_WGSL),
+        ("spray_penetration.wgsl", SPRAY_PENETRATION_WGSL),
     ] {
         assert!(
             SHADER_MODULES
@@ -39,6 +42,15 @@ fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
         assert!(
             !module.entry_points.is_empty(),
             "{name} must define at least one compute entry point"
+        );
+        let storage_bindings = module
+            .global_variables
+            .iter()
+            .filter(|(_, gv)| matches!(gv.space, naga::AddressSpace::Storage { .. }))
+            .count();
+        assert!(
+            storage_bindings <= 6,
+            "{name} uses {storage_bindings} storage buffers (must be <= 6 for baseline WebGPU)"
         );
         for (idx, ep) in module.entry_points.iter().enumerate() {
             assert_eq!(
@@ -379,4 +391,383 @@ fn gpu_canopy_neighbors_matches_cpu_exact() {
     assert_eq!(gpu_stats.interior, cpu_intr);
     assert_eq!(gpu_stats.boundary, cpu_bnd);
     assert_eq!(gpu_stats.occupied, gpu_stats.interior + gpu_stats.boundary);
+}
+
+#[test]
+fn gpu_spray_penetration_matches_cpu() {
+    let Some(ctx) = try_gpu_context("gpu_spray_penetration_matches_cpu") else {
+        return;
+    };
+
+    // 1. Empty grid -> unobstructed exit_transmission == 1.0, interception == 0.0
+    let empty_grid = SparseBrickGrid::empty([0.0, 0.0, 0.0], 0.1).unwrap();
+    let gpu_empty = GpuBrickGrid::upload(&ctx, &empty_grid).unwrap();
+    let empty_cfg = NozzleConfig::default();
+    let cpu_empty = compute_spray_penetration(&empty_grid, &empty_cfg);
+    let gpu_empty_res = gpu_empty
+        .compute_spray_penetration(&ctx, &empty_cfg)
+        .unwrap();
+    assert_eq!(gpu_empty_res.rays_cast, cpu_empty.rays_cast);
+    assert!((gpu_empty_res.hit_fraction - cpu_empty.hit_fraction).abs() < 1e-6);
+    assert!((gpu_empty_res.exit_transmission - 1.0).abs() < 1e-6);
+    assert!(gpu_empty_res.interception_ratio.abs() < 1e-6);
+
+    // 2. Solid vertical canopy wall slab across multiple bricks
+    let vs = 0.1_f32;
+    let mut slab_pts = Vec::new();
+    for ix in -8..8 {
+        for iy in 2..6 {
+            for iz in 2..22 {
+                slab_pts.push([
+                    (ix as f32 + 0.5) * vs,
+                    (iy as f32 + 0.5) * vs,
+                    (iz as f32 + 0.5) * vs,
+                ]);
+            }
+        }
+    }
+    let slab_grid =
+        SparseBrickGrid::from_points_with_origin(&slab_pts, [0.0, 0.0, 0.0], vs).unwrap();
+    let gpu_slab = GpuBrickGrid::upload(&ctx, &slab_grid).unwrap();
+
+    for cfg in [
+        NozzleConfig {
+            origin_m: [0.0, -1.0, 1.2],
+            aim_dir: [0.0, 1.0, 0.0],
+            fan_half_angle_rad: std::f32::consts::FRAC_PI_6,
+            n_rays: 1,
+            max_dist_m: 4.0,
+            extinction_coeff: 2.0,
+        },
+        NozzleConfig {
+            origin_m: [0.0, -1.0, 1.2],
+            aim_dir: [0.0, 1.0, 0.0],
+            fan_half_angle_rad: std::f32::consts::FRAC_PI_4,
+            n_rays: 129,
+            max_dist_m: 4.0,
+            extinction_coeff: 1.8,
+        },
+        // Aim nearly vertically (+Z) to exercise the alternate ref_up = [1, 0, 0] basis path
+        NozzleConfig {
+            origin_m: [0.0, 0.35, -0.5],
+            aim_dir: [0.0, 0.0, 1.0],
+            fan_half_angle_rad: 0.35,
+            n_rays: 64,
+            max_dist_m: 4.0,
+            extinction_coeff: 1.2,
+        },
+    ] {
+        let cpu = compute_spray_penetration(&slab_grid, &cfg);
+        let gpu = gpu_slab.compute_spray_penetration(&ctx, &cfg).unwrap();
+        assert_eq!(gpu.rays_cast, cpu.rays_cast);
+        assert!(
+            (gpu.hit_fraction - cpu.hit_fraction).abs() < 1e-4,
+            "slab hit_fraction mismatch: gpu={}, cpu={}",
+            gpu.hit_fraction,
+            cpu.hit_fraction
+        );
+        assert!(
+            (gpu.mean_first_hit_m - cpu.mean_first_hit_m).abs() < 1e-3,
+            "slab mean_first_hit_m mismatch: gpu={}, cpu={}",
+            gpu.mean_first_hit_m,
+            cpu.mean_first_hit_m
+        );
+        assert!(
+            (gpu.mean_optical_depth_m - cpu.mean_optical_depth_m).abs() < 1e-3,
+            "slab mean_optical_depth_m mismatch: gpu={}, cpu={}",
+            gpu.mean_optical_depth_m,
+            cpu.mean_optical_depth_m
+        );
+        assert!(
+            (gpu.exit_transmission - cpu.exit_transmission).abs() < 1e-3,
+            "slab exit_transmission mismatch: gpu={}, cpu={}",
+            gpu.exit_transmission,
+            cpu.exit_transmission
+        );
+        assert!(
+            (gpu.interception_ratio - cpu.interception_ratio).abs() < 1e-3,
+            "slab interception_ratio mismatch: gpu={}, cpu={}",
+            gpu.interception_ratio,
+            cpu.interception_ratio
+        );
+    }
+
+    // 3. Synthetic porous crown (exercises sparse gaps, 1-bit occ_words skips, and multi-brick depth)
+    let crown = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0x5350_5241_5900_0001,
+        point_count: 14_000,
+        ..SyntheticTreeConfig::default()
+    });
+    let crown_grid = SparseBrickGrid::from_points(&crown.points, 0.05).unwrap();
+    let gpu_crown = GpuBrickGrid::upload(&ctx, &crown_grid).unwrap();
+
+    for cfg in [
+        NozzleConfig {
+            origin_m: [0.0, -1.6, 1.4],
+            aim_dir: [0.0, 1.0, 0.0],
+            fan_half_angle_rad: std::f32::consts::FRAC_PI_6,
+            n_rays: 128,
+            max_dist_m: 4.5,
+            extinction_coeff: 1.8,
+        },
+        NozzleConfig {
+            origin_m: [1.5, 0.2, 1.6],
+            aim_dir: [-1.0, -0.1, 0.05],
+            fan_half_angle_rad: 0.6,
+            n_rays: 256,
+            max_dist_m: 5.0,
+            extinction_coeff: 2.4,
+        },
+    ] {
+        let cpu = compute_spray_penetration(&crown_grid, &cfg);
+        let gpu = gpu_crown.compute_spray_penetration(&ctx, &cfg).unwrap();
+        assert_eq!(gpu.rays_cast, cpu.rays_cast);
+        assert!(
+            (gpu.hit_fraction - cpu.hit_fraction).abs() < 1e-2,
+            "crown hit_fraction mismatch: gpu={}, cpu={}",
+            gpu.hit_fraction,
+            cpu.hit_fraction
+        );
+        assert!(
+            (gpu.mean_first_hit_m - cpu.mean_first_hit_m).abs() < 2e-2,
+            "crown mean_first_hit_m mismatch: gpu={}, cpu={}",
+            gpu.mean_first_hit_m,
+            cpu.mean_first_hit_m
+        );
+        assert!(
+            (gpu.mean_optical_depth_m - cpu.mean_optical_depth_m).abs() < 2e-2,
+            "crown mean_optical_depth_m mismatch: gpu={}, cpu={}",
+            gpu.mean_optical_depth_m,
+            cpu.mean_optical_depth_m
+        );
+        assert!(
+            (gpu.exit_transmission - cpu.exit_transmission).abs() < 1e-2,
+            "crown exit_transmission mismatch: gpu={}, cpu={}",
+            gpu.exit_transmission,
+            cpu.exit_transmission
+        );
+        assert!(
+            (gpu.interception_ratio - cpu.interception_ratio).abs() < 1e-2,
+            "crown interception_ratio mismatch: gpu={}, cpu={}",
+            gpu.interception_ratio,
+            cpu.interception_ratio
+        );
+        assert!(cpu.hit_fraction > 0.1, "expected crown hits");
+    }
+}
+
+#[test]
+fn gpu_workspace_reuse_across_sizes_matches_cpu() {
+    let Some(ctx) = try_gpu_context("gpu_workspace_reuse_across_sizes_matches_cpu") else {
+        return;
+    };
+
+    let crown_a = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0x5753_5F41_0000_0001,
+        point_count: 8_000,
+        ..SyntheticTreeConfig::default()
+    });
+    let grid_a = SparseBrickGrid::from_points(&crown_a.points, 0.05).unwrap();
+    let gpu_a = GpuBrickGrid::upload(&ctx, &grid_a).unwrap();
+
+    let crown_b = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0x5753_5F42_0000_0002,
+        point_count: 6_000,
+        ..SyntheticTreeConfig::default()
+    });
+    let grid_b = SparseBrickGrid::from_points(&crown_b.points, 0.05).unwrap();
+    let gpu_b = GpuBrickGrid::upload(&ctx, &grid_b).unwrap();
+
+    let mut ws = GpuWorkspace::new();
+
+    // 1. DDA raycast: small -> grow -> shrink (zero realloc & zero bind-group rebuild!) -> switch grid.
+    let make_rays = |seed: u64, n: usize| -> Vec<GpuRay> {
+        let mut rng = SplitMix64::new(seed);
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let ox = rng.next_signed_f32() * 1.4;
+            let oy = rng.next_signed_f32() * 1.4;
+            let oz = 0.4 + rng.next_f32() * 2.2;
+            let dx = rng.next_signed_f32();
+            let dy = rng.next_signed_f32();
+            let dz = rng.next_signed_f32();
+            if dx * dx + dy * dy + dz * dz > 1e-4 {
+                out.push(GpuRay::new([ox, oy, oz], [dx, dy, dz], 5.0));
+            }
+        }
+        out
+    };
+
+    let rays_small = make_rays(0x11, 16);
+    let rays_large = make_rays(0x22, 200);
+    let rays_shrunk = make_rays(0x33, 12);
+
+    let hits_small = gpu_a.raycast_batch_with(&ctx, &rays_small, &mut ws).unwrap();
+    assert_eq!(hits_small.len(), rays_small.len());
+    let cap_small = ws.raycast_capacity();
+    assert!(cap_small >= rays_small.len());
+
+    let hits_large = gpu_a.raycast_batch_with(&ctx, &rays_large, &mut ws).unwrap();
+    assert_eq!(hits_large.len(), rays_large.len());
+    let cap_large = ws.raycast_capacity();
+    assert!(cap_large >= rays_large.len());
+    let allocs_after_large = ws.allocation_count();
+    let bgs_after_large = ws.bind_group_rebuilds();
+
+    // Shrinking batch on same grid must NOT reallocate buffers or rebuild bind group!
+    let hits_shrunk = gpu_a
+        .raycast_batch_with(&ctx, &rays_shrunk, &mut ws)
+        .unwrap();
+    assert_eq!(hits_shrunk.len(), rays_shrunk.len());
+    assert_eq!(ws.allocation_count(), allocs_after_large);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_after_large);
+
+    for (i, (ray, ghit)) in rays_shrunk.iter().zip(hits_shrunk.iter()).enumerate() {
+        let chit = raycast_dda(&grid_a, ray.origin, ray.dir, ray.max_dist_m);
+        match (chit, ghit.to_ray_hit()) {
+            (None, None) => {}
+            (Some(c), Some(g)) => {
+                assert_eq!(g.voxel, c.voxel, "shrunk ray {i} voxel mismatch");
+                assert_eq!(g.normal, c.normal, "shrunk ray {i} normal mismatch");
+                assert!((g.distance_m - c.distance_m).abs() < 1e-5);
+            }
+            (c, g) => panic!("shrunk ray {i} hit/miss mismatch: cpu={c:?}, gpu={g:?}"),
+        }
+    }
+
+    // Switching to grid_b reuses buffers (0 buffer allocations) and rebuilds bind group once.
+    let hits_b = gpu_b
+        .raycast_batch_with(&ctx, &rays_shrunk, &mut ws)
+        .unwrap();
+    assert_eq!(ws.allocation_count(), allocs_after_large);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_after_large + 1);
+    for (i, (ray, ghit)) in rays_shrunk.iter().zip(hits_b.iter()).enumerate() {
+        let chit = raycast_dda(&grid_b, ray.origin, ray.dir, ray.max_dist_m);
+        assert_eq!(
+            ghit.to_ray_hit().map(|h| h.voxel),
+            chit.map(|h| h.voxel),
+            "grid_b ray {i} mismatch"
+        );
+    }
+
+    // Zero-readback `encode_raycast_into` reuses existing grid_b buffers and bind group!
+    let allocs_before_enc = ws.allocation_count();
+    let bgs_before_enc = ws.bind_group_rebuilds();
+    let mut enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-encode-raycast-into"),
+        });
+    gpu_b
+        .encode_raycast_into(&ctx, &mut enc, &rays_shrunk, &mut ws)
+        .unwrap();
+    ctx.queue().submit(Some(enc.finish()));
+    ctx.device().poll(wgpu::Maintain::Wait);
+    assert!(ws.hits_buffer().is_some());
+    assert_eq!(ws.allocation_count(), allocs_before_enc);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_before_enc);
+
+    // 2. SVF: grow then shrink with zero reallocations on shrink.
+    let svf_large_origins = [
+        [0.0, 0.0, 0.5],
+        [0.0, 0.0, 1.2],
+        [0.3, -0.2, 1.0],
+        [-0.3, 0.25, 1.5],
+        [0.2, 0.2, 2.0],
+        [0.0, 0.0, 3.0],
+    ];
+    let svf_large = gpu_a
+        .compute_svf_batch_with(&ctx, &svf_large_origins, 128, &mut ws)
+        .unwrap();
+    assert_eq!(svf_large.len(), svf_large_origins.len());
+    let allocs_svf = ws.allocation_count();
+    let bgs_svf = ws.bind_group_rebuilds();
+
+    let svf_small_origins = [[0.15, -0.1, 1.3], [-0.25, 0.1, 2.1]];
+    let svf_small = gpu_a
+        .compute_svf_batch_with(&ctx, &svf_small_origins, 128, &mut ws)
+        .unwrap();
+    assert_eq!(ws.allocation_count(), allocs_svf);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_svf);
+    for (&o, &g) in svf_small_origins.iter().zip(svf_small.iter()) {
+        let c = compute_svf(&grid_a, o, 128);
+        assert!((g - c).abs() < 1e-3, "SVF reuse mismatch: gpu={g}, cpu={c}");
+    }
+
+    // 3. Spray penetration: grow then shrink with zero reallocations on shrink.
+    let spray_cfg_large = NozzleConfig {
+        origin_m: [0.0, -1.6, 1.4],
+        aim_dir: [0.0, 1.0, 0.0],
+        fan_half_angle_rad: 0.5,
+        n_rays: 192,
+        max_dist_m: 4.5,
+        extinction_coeff: 1.8,
+    };
+    let sp_large = gpu_a
+        .compute_spray_penetration_with(&ctx, &spray_cfg_large, &mut ws)
+        .unwrap();
+    let sp_large_cpu = compute_spray_penetration(&grid_a, &spray_cfg_large);
+    assert!((sp_large.exit_transmission - sp_large_cpu.exit_transmission).abs() < 1e-2);
+    let allocs_spray = ws.allocation_count();
+    let bgs_spray = ws.bind_group_rebuilds();
+
+    let spray_cfg_small = NozzleConfig {
+        n_rays: 48,
+        ..spray_cfg_large
+    };
+    let sp_small = gpu_a
+        .compute_spray_penetration_with(&ctx, &spray_cfg_small, &mut ws)
+        .unwrap();
+    let sp_small_cpu = compute_spray_penetration(&grid_a, &spray_cfg_small);
+    assert_eq!(ws.allocation_count(), allocs_spray);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_spray);
+    assert_eq!(sp_small.rays_cast, 48);
+    assert!((sp_small.exit_transmission - sp_small_cpu.exit_transmission).abs() < 1e-2);
+    assert!((sp_small.hit_fraction - sp_small_cpu.hit_fraction).abs() < 1e-2);
+
+    // 4. Voxelize: large dense brick volume -> shrunk disjoint volume (must NOT leak stale bits!).
+    let origin = [0.0_f32, 0.0, 0.0];
+    let vs = 0.0625_f32;
+    let mut pts_big = Vec::new();
+    for ix in 0..24 {
+        for iy in 0..16 {
+            pts_big.push([(ix as f32 + 0.5) * vs, (iy as f32 + 0.5) * vs, 0.5 * vs]);
+        }
+    }
+    let big_bricks =
+        voxelize_points_with(&ctx, &pts_big, origin, vs, [3, 2, 2], &mut ws).unwrap();
+    assert_eq!(big_bricks.len(), 12);
+    let allocs_vox = ws.allocation_count();
+    let bgs_vox = ws.bind_group_rebuilds();
+
+    // Disjoint single point in brick (1, 0, 0) at lz = 5 (never touched by pts_big at lz = 0!)
+    let pts_small = vec![[10.5 * vs, 3.5 * vs, 5.5 * vs]];
+    let small_bricks =
+        voxelize_points_with(&ctx, &pts_small, origin, vs, [2, 1, 1], &mut ws).unwrap();
+    assert_eq!(ws.allocation_count(), allocs_vox);
+    assert_eq!(ws.bind_group_rebuilds(), bgs_vox);
+    assert_eq!(small_bricks.len(), 2);
+
+    let cpu_small_grid = SparseBrickGrid::from_points_with_origin(&pts_small, origin, vs).unwrap();
+    for bx in 0..2u32 {
+        let expected = cpu_small_grid
+            .get_brick(BrickCoord::new(bx as i16, 0, 0))
+            .copied()
+            .unwrap_or(Brick64::EMPTY);
+        assert_eq!(
+            small_bricks[bx as usize].slices, expected.slices,
+            "voxelize workspace leaked stale bits in brick ({bx}, 0, 0)"
+        );
+    }
+
+    // 5. Voxel stats reuse across grid_a and grid_b.
+    let stats_a = gpu_a.compute_voxel_stats_with(&ctx, &mut ws).unwrap();
+    let (occ_a, intr_a, bnd_a) = cpu_count_voxel_stats(&grid_a);
+    assert_eq!((stats_a.occupied, stats_a.interior, stats_a.boundary), (occ_a, intr_a, bnd_a));
+    let allocs_stats = ws.allocation_count();
+
+    let stats_b = gpu_b.compute_voxel_stats_with(&ctx, &mut ws).unwrap();
+    let (occ_b, intr_b, bnd_b) = cpu_count_voxel_stats(&grid_b);
+    assert_eq!(ws.allocation_count(), allocs_stats);
+    assert_eq!((stats_b.occupied, stats_b.interior, stats_b.boundary), (occ_b, intr_b, bnd_b));
 }
