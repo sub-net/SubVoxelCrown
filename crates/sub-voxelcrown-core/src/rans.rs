@@ -361,36 +361,21 @@ impl BinaryRansEncoder {
     pub fn finish(self) -> Vec<u8> {
         let mut x = RANS_L;
         let mut words_rev: Vec<u16> = Vec::with_capacity(self.ops.len() / 16 + 16);
-        let mut wbuf = [0u16; 256];
-        let mut wlen = 0usize;
-
         for &op in self.ops.iter().rev() {
             let bit = (op >> 12) != 0;
             let p = u32::from(op & 0x0FFF);
-            let inv_p = PROB_SCALE - p;
-            let (start, freq, comp) = if bit {
-                (inv_p, p, inv_p)
+            let (start, freq) = if bit {
+                (PROB_SCALE - p, p)
             } else {
-                (0, inv_p, p)
+                (0, PROB_SCALE - p)
             };
-            let limit = freq << (32 - PROB_BITS);
-            let recip = RECIP_U64[(freq & PROB_MASK) as usize];
-            if x >= limit {
-                wbuf[wlen] = x as u16;
-                wlen += 1;
-                if wlen == wbuf.len() {
-                    words_rev.extend_from_slice(&wbuf);
-                    wlen = 0;
-                }
+            if (x >> (32 - PROB_BITS)) >= freq {
+                words_rev.push(x as u16);
                 x >>= 16;
             }
-            let q = ((u64::from(x) * recip) >> 44) as u32;
-            x = (x + start) + q * comp;
+            let q = rans_div(x, freq);
+            x = x + q * (PROB_SCALE - freq) + start;
         }
-        if wlen > 0 {
-            words_rev.extend_from_slice(&wbuf[..wlen]);
-        }
-
         let mut out = Vec::with_capacity(4 + words_rev.len() * 2);
         out.extend_from_slice(&x.to_le_bytes());
         for &w in words_rev.iter().rev() {
@@ -427,66 +412,23 @@ impl<'a> BinaryRansDecoder<'a> {
     #[inline(always)]
     pub fn decode_bit(&mut self, prob_one: u16) -> Result<bool, Error> {
         let p = u32::from(prob_one);
-        let s = self.state;
-        let r = s & PROB_MASK;
+        let r = self.state & PROB_MASK;
         let threshold = PROB_SCALE - p;
         let bit = r >= threshold;
-        let freq = if bit { p } else { threshold };
-        let adj = if bit { threshold } else { 0 };
-        let mut next = freq * (s >> PROB_BITS) + r - adj;
-        if next < RANS_L {
+        let (start, freq) = if bit {
+            (threshold, p)
+        } else {
+            (0, threshold)
+        };
+        self.state = freq * (self.state >> PROB_BITS) + (r - start);
+        if self.state < RANS_L {
             let &[b0, b1, ref rest @ ..] = self.rem else {
                 return Err(Error::CorruptCompressedStream("brans eof"));
             };
-            next = (next << 16) | u32::from(u16::from_le_bytes([b0, b1]));
+            self.state = (self.state << 16) | u32::from(u16::from_le_bytes([b0, b1]));
             self.rem = rest;
         }
-        self.state = next;
         Ok(bit)
-    }
-
-    /// Borrow a fixed 128-byte refill window for zero-EOF-check decoding of up to 64 bits.
-    #[inline(always)]
-    pub(crate) fn fast_window128(&self) -> Option<(u32, &[u8; 128])> {
-        if self.rem.len() >= 128 {
-            let win: &[u8; 128] = self.rem[..128].try_into().unwrap();
-            Some((self.state, win))
-        } else {
-            None
-        }
-    }
-
-    /// Commit updated state and consumed byte count after a [`Self::fast_window128`] decode.
-    #[inline(always)]
-    pub(crate) fn commit_fast_window(&mut self, state: u32, consumed: usize) {
-        self.state = state;
-        self.rem = &self.rem[consumed..];
-    }
-
-    /// Decode one bit against a pre-validated 128-byte refill window (at most 64 bits per window).
-    #[inline(always)]
-    pub(crate) fn decode_bit_window128(
-        state: &mut u32,
-        win: &[u8; 128],
-        pos: &mut usize,
-        prob_one: u16,
-    ) -> bool {
-        let p = u32::from(prob_one);
-        let s = *state;
-        let r = s & PROB_MASK;
-        let threshold = PROB_SCALE - p;
-        let bit = r >= threshold;
-        let freq = if bit { p } else { threshold };
-        let adj = if bit { threshold } else { 0 };
-        let mut next = freq * (s >> PROB_BITS) + r - adj;
-        if next < RANS_L {
-            let idx = *pos & 126;
-            let w = u16::from_le_bytes([win[idx], win[idx + 1]]);
-            next = (next << 16) | u32::from(w);
-            *pos = idx + 2;
-        }
-        *state = next;
-        bit
     }
 
     /// Verify exact stream consumption and canonical final rANS state.

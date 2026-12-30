@@ -16,9 +16,7 @@ use alloc::vec::Vec;
 use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
 use crate::math::{cbrt_f32, ceil_f32, sin_cos_f32, sqrt_f32};
-use crate::simd::{
-    min_dist_sq_soa, min_dist_sq_soa_excluding, minmax_bounds_f32, quantize_chunk8_f32,
-};
+use crate::simd::{min_dist_sq_soa, min_dist_sq_soa_excluding, minmax_bounds_f32};
 
 /// Minimum clamped adaptive voxel edge length in metres.
 pub const MIN_ADAPTIVE_VOXEL_M: f32 = 0.02;
@@ -157,6 +155,29 @@ fn update_nn_from_cell(
     best_d2: &mut f32,
     saw_dup: &mut bool,
 ) {
+    let n = xs.len();
+    if n < 4 {
+        let mut local_best = *best_d2;
+        for idx in 0..n {
+            if Some(idx) == skip {
+                continue;
+            }
+            let dx = px - xs[idx];
+            let dy = py - ys[idx];
+            let dz = pz - zs[idx];
+            let cand = dx * dx + dy * dy + dz * dz;
+            if cand > 1e-12 {
+                if cand < local_best {
+                    local_best = cand;
+                }
+            } else {
+                *saw_dup = true;
+            }
+        }
+        *best_d2 = local_best;
+        return;
+    }
+
     let (d2, _) = match skip {
         Some(s) => min_dist_sq_soa_excluding(px, py, pz, xs, ys, zs, s),
         None => min_dist_sq_soa(px, py, pz, xs, ys, zs),
@@ -207,7 +228,7 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     let dy = (max_y - min_y).max(1e-3);
     let dz = (max_z - min_z).max(1e-3);
     let approx_spacing = cbrt_f32((dx * dy * dz) / (finite_count as f32));
-    let cell = (approx_spacing * 1.25).clamp(MIN_ADAPTIVE_VOXEL_M, 0.20);
+    let cell = (approx_spacing * 1.5).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
     let inv_cell = 1.0 / cell;
 
     // For large clouds (> 2,048 pts), sample 1,024 deterministic stratified query points
@@ -239,29 +260,12 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         let mut cell_of = vec![u16::MAX; points.len()];
 
         if all_finite {
-            let origin = [min_x, min_y, min_z];
-            let chunks = points.chunks_exact(8);
-            let rem = chunks.remainder();
-            let mut base = 0usize;
-            for chunk in chunks {
-                let arr: &[[f32; 3]; 8] = chunk.try_into().expect("chunks_exact(8)");
-                let (cxs, cys, czs) = quantize_chunk8_f32(arr, origin, inv_cell);
-                for k in 0..8 {
-                    let cx = cxs[k].clamp(0, max_cx) as usize;
-                    let cy = cys[k].clamp(0, max_cy) as usize;
-                    let cz = czs[k].clamp(0, max_cz) as usize;
-                    let slot = cz * stride_z + cy * ncx + cx;
-                    cell_of[base + k] = slot as u16;
-                    counts[slot + 1] += 1;
-                }
-                base += 8;
-            }
-            for (k, p) in rem.iter().enumerate() {
+            for (dst_slot, p) in cell_of.iter_mut().zip(points.iter()) {
                 let cx = fast_floor_i32((p[0] - min_x) * inv_cell).clamp(0, max_cx) as usize;
                 let cy = fast_floor_i32((p[1] - min_y) * inv_cell).clamp(0, max_cy) as usize;
                 let cz = fast_floor_i32((p[2] - min_z) * inv_cell).clamp(0, max_cz) as usize;
                 let slot = cz * stride_z + cy * ncx + cx;
-                cell_of[base + k] = slot as u16;
+                *dst_slot = slot as u16;
                 counts[slot + 1] += 1;
             }
         } else {

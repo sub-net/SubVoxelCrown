@@ -582,9 +582,7 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
 
     // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
     // Morton monotonicity guarantees (x-1, y, z), (x, y-1, z), and (x, y, z-1) always precede c.
-    let model = BrickBitModel::new();
-    let mut ctx_z = model.ctx_z;
-    let mut ctx_v = model.ctx_v;
+    let mut model = BrickBitModel::new();
     let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 512);
     let mut ops_buf = [0u16; 64];
     for (bi, brick) in bricks.iter().enumerate() {
@@ -606,7 +604,7 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
         let mut prev_z_ne = usize::from(prev_slice != 0);
         for (z, &slice) in brick.slices.iter().enumerate() {
             let z_ne = slice != 0;
-            let p_z = &mut ctx_z[prev_z_ne & 1];
+            let p_z = &mut model.ctx_z[prev_z_ne];
             enc.push(z_ne, *p_z);
             BrickBitModel::update(p_z, z_ne);
             if !z_ne {
@@ -621,52 +619,28 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
             let left_col0 = (left_slice & COL7) >> 7;
             let mut m0 = ((slice << 1) & !COL0) | left_col0;
             let mut m1 = (slice << 8) | (back_slice >> 56);
+            let mut m2 = prev_slice;
             let mut m3 = ((m1 << 1) & !COL0) | (left_col0 << 8);
+            let mut m4 = compute_below_adj_mask(prev_slice);
             let mut s = slice;
 
-            if prev_slice == 0 {
-                let mut base = 0usize;
-                while base < 64 {
-                    for off in 0..8 {
-                        let bit_u16 = (s & 1) as u16;
-                        let bit = bit_u16 != 0;
-                        let v_ctx = (((m0 & 1) | ((m1 & 1) << 1) | ((m3 & 1) << 3)) as usize) & 31;
-                        let p_v = &mut ctx_v[v_ctx];
-                        ops_buf[base + off] = (bit_u16 << 12) | (*p_v & 0x0FFF);
-                        BrickBitModel::update(p_v, bit);
-                        s >>= 1;
-                        m0 >>= 1;
-                        m1 >>= 1;
-                        m3 >>= 1;
-                    }
-                    base += 8;
-                }
-            } else {
-                let mut m2 = prev_slice;
-                let mut m4 = compute_below_adj_mask(prev_slice);
-                let mut base = 0usize;
-                while base < 64 {
-                    for off in 0..8 {
-                        let bit_u16 = (s & 1) as u16;
-                        let bit = bit_u16 != 0;
-                        let v_ctx = (((m0 & 1)
-                            | ((m1 & 1) << 1)
-                            | ((m2 & 1) << 2)
-                            | ((m3 & 1) << 3)
-                            | ((m4 & 1) << 4)) as usize)
-                            & 31;
-                        let p_v = &mut ctx_v[v_ctx];
-                        ops_buf[base + off] = (bit_u16 << 12) | (*p_v & 0x0FFF);
-                        BrickBitModel::update(p_v, bit);
-                        s >>= 1;
-                        m0 >>= 1;
-                        m1 >>= 1;
-                        m2 >>= 1;
-                        m3 >>= 1;
-                        m4 >>= 1;
-                    }
-                    base += 8;
-                }
+            for slot in &mut ops_buf {
+                let bit_u16 = (s & 1) as u16;
+                let bit = bit_u16 != 0;
+                let v_ctx = ((m0 & 1)
+                    | ((m1 & 1) << 1)
+                    | ((m2 & 1) << 2)
+                    | ((m3 & 1) << 3)
+                    | ((m4 & 1) << 4)) as usize;
+                let p_v = &mut model.ctx_v[v_ctx];
+                *slot = (bit_u16 << 12) | (*p_v & 0x0FFF);
+                BrickBitModel::update(p_v, bit);
+                s >>= 1;
+                m0 >>= 1;
+                m1 >>= 1;
+                m2 >>= 1;
+                m3 >>= 1;
+                m4 >>= 1;
             }
             enc.push_packed_slice(&ops_buf);
             prev_slice = slice;
@@ -794,9 +768,7 @@ fn decode_compressed_payload(
     };
 
     // Reconstruct brick bitmasks via lockstep cross-brick Morton-causal binary rANS decoder.
-    let model = BrickBitModel::new();
-    let mut ctx_z = model.ctx_z;
-    let mut ctx_v = model.ctx_v;
+    let mut model = BrickBitModel::new();
     let mut dec = BinaryRansDecoder::new(mask_stream)?;
     let mut bricks: Vec<Brick64> = Vec::with_capacity(brick_count);
     let mut occupied_voxels = 0u64;
@@ -835,7 +807,7 @@ fn decode_compressed_payload(
         let mut prev_slice = below_top;
         let mut prev_z_ne = usize::from(prev_slice != 0);
         for (z, slice_slot) in brick.slices.iter_mut().enumerate() {
-            let p_z = &mut ctx_z[prev_z_ne & 1];
+            let p_z = &mut model.ctx_z[prev_z_ne];
             let z_ne = dec.decode_bit(*p_z)?;
             BrickBitModel::update(p_z, z_ne);
             if !z_ne {
@@ -845,29 +817,55 @@ fn decode_compressed_payload(
             }
             let left_slice = left_slices.map_or(0u64, |s| s[z]);
             let back_slice = back_slices.map_or(0u64, |s| s[z]);
+            let below_adj_mask = compute_below_adj_mask(prev_slice);
 
-            let slice = if let Some((mut state, win)) = dec.fast_window128() {
-                let mut wpos = 0usize;
-                let s = decode_slice64_fast(
-                    &mut state,
-                    win,
-                    &mut wpos,
-                    &mut ctx_v,
-                    prev_slice,
-                    left_slice,
-                    back_slice,
-                );
-                dec.commit_fast_window(state, wpos);
-                s
-            } else {
-                decode_slice64_checked(
-                    &mut dec,
-                    &mut ctx_v,
-                    prev_slice,
-                    left_slice,
-                    back_slice,
-                )?
-            };
+            let mut slice = 0u64;
+            let mut prev_row = (back_slice >> 56) as u8;
+            let mut prev_left_edge = 0u8;
+
+            for y in 0..8u32 {
+                let row_shift = y * 8;
+                let below_row = ((prev_slice >> row_shift) & 0xFF) as u8;
+                let below_adj_row = ((below_adj_mask >> row_shift) & 0xFF) as u8;
+                let left_edge = ((left_slice >> (row_shift + 7)) & 1) as u8;
+
+                // Peeled x = 0.
+                let v_ctx0 = usize::from(left_edge)
+                    | (usize::from(prev_row & 1) << 1)
+                    | (usize::from(below_row & 1) << 2)
+                    | (usize::from(prev_left_edge) << 3)
+                    | (usize::from(below_adj_row & 1) << 4);
+                let p_v0 = &mut model.ctx_v[v_ctx0];
+                let bit0 = dec.decode_bit(*p_v0)?;
+                BrickBitModel::update(p_v0, bit0);
+
+                let mut cur_row = u8::from(bit0);
+                let mut left_bit = usize::from(bit0);
+                let mut p_row = usize::from(prev_row);
+                let mut b_row = usize::from(below_row >> 1);
+                let mut ba_row = usize::from(below_adj_row >> 1);
+
+                // Branch-free x = 1..8.
+                for x in 1..8u32 {
+                    let v_ctx = left_bit
+                        | (p_row & 2)
+                        | ((b_row & 1) << 2)
+                        | ((p_row & 1) << 3)
+                        | ((ba_row & 1) << 4);
+                    let p_v = &mut model.ctx_v[v_ctx];
+                    let bit = dec.decode_bit(*p_v)?;
+                    BrickBitModel::update(p_v, bit);
+                    left_bit = usize::from(bit);
+                    cur_row |= (left_bit as u8) << x;
+                    p_row >>= 1;
+                    b_row >>= 1;
+                    ba_row >>= 1;
+                }
+
+                slice |= u64::from(cur_row) << row_shift;
+                prev_row = cur_row;
+                prev_left_edge = left_edge;
+            }
             occupied_voxels += u64::from(slice.count_ones());
             *slice_slot = slice;
             prev_slice = slice;
@@ -888,205 +886,6 @@ fn decode_compressed_payload(
         dense_lut,
         lookup,
     })
-}
-
-/// Fast zero-EOF-check 64-bit slice decoder using a pre-validated 128-byte refill window.
-#[inline]
-fn decode_slice64_fast(
-    state: &mut u32,
-    win: &[u8; 128],
-    wpos: &mut usize,
-    ctx_v: &mut [u16; 32],
-    prev_slice: u64,
-    left_slice: u64,
-    back_slice: u64,
-) -> u64 {
-    let mut slice = 0u64;
-    let mut prev_row = (back_slice >> 56) as u8;
-    let mut prev_left_edge = 0usize;
-
-    if prev_slice == 0 {
-        for y in 0..8u32 {
-            let row_shift = y * 8;
-            let left_edge = ((left_slice >> (row_shift + 7)) & 1) as usize;
-            let pr = usize::from(prev_row);
-
-            let mut step = |base_ctx: usize, left_bit: usize| -> usize {
-                let p_v = &mut ctx_v[(base_ctx | left_bit) & 31];
-                let bit = BinaryRansDecoder::decode_bit_window128(state, win, wpos, *p_v);
-                BrickBitModel::update(p_v, bit);
-                usize::from(bit)
-            };
-
-            let b0 = step(((pr & 1) << 1) | (prev_left_edge << 3), left_edge);
-            let b1 = step((pr & 2) | ((pr & 1) << 3), b0);
-            let b2 = step(((pr >> 1) & 2) | (((pr >> 1) & 1) << 3), b1);
-            let b3 = step(((pr >> 2) & 2) | (((pr >> 2) & 1) << 3), b2);
-            let b4 = step(((pr >> 3) & 2) | (((pr >> 3) & 1) << 3), b3);
-            let b5 = step(((pr >> 4) & 2) | (((pr >> 4) & 1) << 3), b4);
-            let b6 = step(((pr >> 5) & 2) | (((pr >> 5) & 1) << 3), b5);
-            let b7 = step(((pr >> 6) & 2) | (((pr >> 6) & 1) << 3), b6);
-
-            let cur_row = (b0
-                | (b1 << 1)
-                | (b2 << 2)
-                | (b3 << 3)
-                | (b4 << 4)
-                | (b5 << 5)
-                | (b6 << 6)
-                | (b7 << 7)) as u8;
-            slice |= u64::from(cur_row) << row_shift;
-            prev_row = cur_row;
-            prev_left_edge = left_edge;
-        }
-        return slice;
-    }
-
-    let below_adj_mask = compute_below_adj_mask(prev_slice);
-    for y in 0..8u32 {
-        let row_shift = y * 8;
-        let br = ((prev_slice >> row_shift) & 0xFF) as usize;
-        let bar = ((below_adj_mask >> row_shift) & 0xFF) as usize;
-        let left_edge = ((left_slice >> (row_shift + 7)) & 1) as usize;
-        let pr = usize::from(prev_row);
-
-        let mut step = |base_ctx: usize, left_bit: usize| -> usize {
-            let p_v = &mut ctx_v[(base_ctx | left_bit) & 31];
-            let bit = BinaryRansDecoder::decode_bit_window128(state, win, wpos, *p_v);
-            BrickBitModel::update(p_v, bit);
-            usize::from(bit)
-        };
-
-        let b0 = step(
-            ((pr & 1) << 1)
-                | ((br & 1) << 2)
-                | (prev_left_edge << 3)
-                | ((bar & 1) << 4),
-            left_edge,
-        );
-        let b1 = step(
-            (pr & 2) | (((br >> 1) & 1) << 2) | ((pr & 1) << 3) | (((bar >> 1) & 1) << 4),
-            b0,
-        );
-        let b2 = step(
-            ((pr >> 1) & 2)
-                | (((br >> 2) & 1) << 2)
-                | (((pr >> 1) & 1) << 3)
-                | (((bar >> 2) & 1) << 4),
-            b1,
-        );
-        let b3 = step(
-            ((pr >> 2) & 2)
-                | (((br >> 3) & 1) << 2)
-                | (((pr >> 2) & 1) << 3)
-                | (((bar >> 3) & 1) << 4),
-            b2,
-        );
-        let b4 = step(
-            ((pr >> 3) & 2)
-                | (((br >> 4) & 1) << 2)
-                | (((pr >> 3) & 1) << 3)
-                | (((bar >> 4) & 1) << 4),
-            b3,
-        );
-        let b5 = step(
-            ((pr >> 4) & 2)
-                | (((br >> 5) & 1) << 2)
-                | (((pr >> 4) & 1) << 3)
-                | (((bar >> 5) & 1) << 4),
-            b4,
-        );
-        let b6 = step(
-            ((pr >> 5) & 2)
-                | (((br >> 6) & 1) << 2)
-                | (((pr >> 5) & 1) << 3)
-                | (((bar >> 6) & 1) << 4),
-            b5,
-        );
-        let b7 = step(
-            ((pr >> 6) & 2)
-                | (((br >> 7) & 1) << 2)
-                | (((pr >> 6) & 1) << 3)
-                | (((bar >> 7) & 1) << 4),
-            b6,
-        );
-
-        let cur_row = (b0
-            | (b1 << 1)
-            | (b2 << 2)
-            | (b3 << 3)
-            | (b4 << 4)
-            | (b5 << 5)
-            | (b6 << 6)
-            | (b7 << 7)) as u8;
-        slice |= u64::from(cur_row) << row_shift;
-        prev_row = cur_row;
-        prev_left_edge = left_edge;
-    }
-    slice
-}
-
-/// Checked 64-bit slice decoder used near the end of the rANS stream (`rem.len() < 128`).
-fn decode_slice64_checked(
-    dec: &mut BinaryRansDecoder<'_>,
-    ctx_v: &mut [u16; 32],
-    prev_slice: u64,
-    left_slice: u64,
-    back_slice: u64,
-) -> Result<u64, Error> {
-    let below_adj_mask = if prev_slice == 0 {
-        0
-    } else {
-        compute_below_adj_mask(prev_slice)
-    };
-    let mut slice = 0u64;
-    let mut prev_row = (back_slice >> 56) as u8;
-    let mut prev_left_edge = 0u8;
-
-    for y in 0..8u32 {
-        let row_shift = y * 8;
-        let below_row = ((prev_slice >> row_shift) & 0xFF) as u8;
-        let below_adj_row = ((below_adj_mask >> row_shift) & 0xFF) as u8;
-        let left_edge = ((left_slice >> (row_shift + 7)) & 1) as u8;
-
-        let v_ctx0 = (usize::from(left_edge)
-            | (usize::from(prev_row & 1) << 1)
-            | (usize::from(below_row & 1) << 2)
-            | (usize::from(prev_left_edge) << 3)
-            | (usize::from(below_adj_row & 1) << 4))
-            & 31;
-        let p_v0 = &mut ctx_v[v_ctx0];
-        let bit0 = dec.decode_bit(*p_v0)?;
-        BrickBitModel::update(p_v0, bit0);
-
-        let mut cur_row = u8::from(bit0);
-        let mut left_bit = usize::from(bit0);
-        let mut p_row = usize::from(prev_row);
-        let mut b_row = usize::from(below_row >> 1);
-        let mut ba_row = usize::from(below_adj_row >> 1);
-
-        for x in 1..8u32 {
-            let v_ctx = (left_bit
-                | (p_row & 2)
-                | ((b_row & 1) << 2)
-                | ((p_row & 1) << 3)
-                | ((ba_row & 1) << 4))
-                & 31;
-            let p_v = &mut ctx_v[v_ctx];
-            let bit = dec.decode_bit(*p_v)?;
-            BrickBitModel::update(p_v, bit);
-            left_bit = usize::from(bit);
-            cur_row |= (left_bit as u8) << x;
-            p_row >>= 1;
-            b_row >>= 1;
-            ba_row >>= 1;
-        }
-
-        slice |= u64::from(cur_row) << row_shift;
-        prev_row = cur_row;
-        prev_left_edge = left_edge;
-    }
-    Ok(slice)
 }
 
 #[cfg(test)]
