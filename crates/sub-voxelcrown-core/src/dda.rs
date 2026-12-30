@@ -2,14 +2,14 @@
 //! Sky-View Factor (SVF), Nozzle Spray Penetration, and Variable-Rate `L/ha` Spray Mapping.
 //!
 //! Pure `#![no_std]` + `alloc` implementation with zero heap allocations per ray:
-//! - Coarse DDA tests a cache-line-compact 1-bit brick occupancy bitset (`occ_bits`) before
-//!   touching `slots: &[u32]` and advances with branchless 3-axis stepping, with `#[cold]`
+//! - Coarse DDA steps `8x8x8` brick coordinates `(bx, by, bz)` via linear L1 `DenseLutRef`
+//!   stepping gated by a compact 1-bit brick occupancy bitset (`occ_bits`), with `#[cold]`
 //!   O(1) hash fallback
-//! - Fine DDA steps local voxels `(lx, ly, lz)` with branchless Amanatides-Woo updates and
-//!   incremental bit-position stepping over L1-resident 64-byte `Brick64` slices
+//! - Fine DDA steps local voxels `(lx, ly, lz)` with register-resident Z-slice caching,
+//!   incremental bit-position stepping, and empty-Z fast-skip
 //! - 4-ray packet DDA (`raycast_dda_packet4`) amortizes grid metadata 4x, runs a 4-wide
-//!   SIMD-friendly AABB slab clip (`3 divps`), and dispatches active lanes into a compact
-//!   raw-hit dense stepper
+//!   SIMD-friendly AABB slab clip, and dispatches active lanes into a compact raw-hit
+//!   dense stepper
 
 use alloc::vec::Vec;
 
@@ -320,7 +320,8 @@ fn finish_ray_hit(
     }
 }
 
-/// Branchless Amanatides-Woo fine DDA inside one `8x8x8` bitmask brick (`64 bytes`, 1 L1 line).
+/// Fast single-axis fine DDA inside one `8x8x8` bitmask brick with register-resident
+/// Z-slice caching (X and Y steps perform zero slice memory loads or empty-slice tests).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn traverse_brick_hit_core(
@@ -333,6 +334,7 @@ fn traverse_brick_hit_core(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
+    t_brick_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
 ) -> FineHitRaw {
@@ -376,12 +378,36 @@ fn traverse_brick_hit_core(
     let [t_delta_vx, t_delta_vy, t_delta_vz] = t_delta_v;
     let mut t_cur = t_brick_enter;
     let mut fine_axis = last_axis;
+    let mut slice = brick.slices[(lz & 7) as usize];
+
+    // Skip leading empty Z-slices before entering the tight X/Y hot loop.
+    while slice == 0 {
+        if t_max_vz >= t_brick_exit {
+            return FineHitRaw::Miss;
+        }
+        while t_max_vx < t_max_vz {
+            t_max_vx += t_delta_vx;
+            lx += sx;
+        }
+        while t_max_vy < t_max_vz {
+            t_max_vy += t_delta_vy;
+            ly += sy;
+        }
+        t_cur = t_max_vz;
+        t_max_vz += t_delta_vz;
+        lz += sz;
+        if ((lx | ly | lz) & !7) != 0 {
+            return FineHitRaw::Miss;
+        }
+        fine_axis = 2;
+        slice = brick.slices[(lz & 7) as usize];
+    }
+
     let step_bit_x = sx as u32;
     let step_bit_y = (sy << 3) as u32;
     let mut bit_pos = ((ly << 3) | lx) as u32;
 
     loop {
-        let slice = brick.slices[(lz & 7) as usize];
         if ((slice >> (bit_pos & 63)) & 1) != 0 {
             return FineHitRaw::Hit {
                 t_cur,
@@ -392,46 +418,65 @@ fn traverse_brick_hit_core(
             };
         }
 
-        let step_x = t_max_vx <= t_max_vy && t_max_vx <= t_max_vz;
-        let step_y = !step_x && t_max_vy <= t_max_vz;
-        let step_z = !step_x && !step_y;
-
-        t_cur = if step_x {
-            t_max_vx
-        } else if step_y {
-            t_max_vy
+        if t_max_vx <= t_max_vy && t_max_vx <= t_max_vz {
+            t_cur = t_max_vx;
+            t_max_vx += t_delta_vx;
+            lx += sx;
+            if (lx & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_x);
+            fine_axis = 0;
+        } else if t_max_vy <= t_max_vz {
+            t_cur = t_max_vy;
+            t_max_vy += t_delta_vy;
+            ly += sy;
+            if (ly & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_y);
+            fine_axis = 1;
         } else {
-            t_max_vz
-        };
-        fine_axis = if step_x {
-            0
-        } else if step_y {
-            1
-        } else {
-            2
-        };
-        t_max_vx = if step_x { t_max_vx + t_delta_vx } else { t_max_vx };
-        t_max_vy = if step_y { t_max_vy + t_delta_vy } else { t_max_vy };
-        t_max_vz = if step_z { t_max_vz + t_delta_vz } else { t_max_vz };
-        lx += if step_x { sx } else { 0 };
-        ly += if step_y { sy } else { 0 };
-        lz += if step_z { sz } else { 0 };
-        if ((lx | ly | lz) & !7) != 0 {
-            break;
+            t_cur = t_max_vz;
+            t_max_vz += t_delta_vz;
+            lz += sz;
+            if (lz & !7) != 0 {
+                break;
+            }
+            fine_axis = 2;
+            slice = brick.slices[(lz & 7) as usize];
+            if slice == 0 {
+                loop {
+                    if t_max_vz >= t_brick_exit {
+                        return FineHitRaw::Miss;
+                    }
+                    while t_max_vx < t_max_vz {
+                        t_max_vx += t_delta_vx;
+                        lx += sx;
+                    }
+                    while t_max_vy < t_max_vz {
+                        t_max_vy += t_delta_vy;
+                        ly += sy;
+                    }
+                    t_cur = t_max_vz;
+                    t_max_vz += t_delta_vz;
+                    lz += sz;
+                    if ((lx | ly | lz) & !7) != 0 {
+                        return FineHitRaw::Miss;
+                    }
+                    slice = brick.slices[(lz & 7) as usize];
+                    if slice != 0 {
+                        break;
+                    }
+                }
+                bit_pos = ((ly << 3) | lx) as u32;
+            }
         }
-        bit_pos = bit_pos.wrapping_add(if step_x {
-            step_bit_x
-        } else if step_y {
-            step_bit_y
-        } else {
-            0
-        });
     }
 
     FineHitRaw::Miss
 }
 
-/// Compact branchless dense-LUT coarse+fine DDA returning raw hit `(t_cur, voxel, axis)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn raycast_dda_dense_raw(
@@ -509,6 +554,7 @@ fn raycast_dda_dense_raw(
         if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
             if let Some(&slot) = slots.get(lut_idx) {
                 if let Some(brick) = bricks.get(slot as usize) {
+                    let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                     let bx = min_bx + rx as i32;
                     let by = min_by + ry as i32;
                     let bz = min_bz + rz as i32;
@@ -528,6 +574,7 @@ fn raycast_dda_dense_raw(
                         by,
                         bz,
                         t_brick_enter,
+                        t_brick_exit,
                         last_axis,
                         t_delta_v,
                     ) {
@@ -537,43 +584,43 @@ fn raycast_dda_dense_raw(
             }
         }
 
-        let step_x = t_max_bx <= t_max_by && t_max_bx <= t_max_bz;
-        let step_y = !step_x && t_max_by <= t_max_bz;
-        let step_z = !step_x && !step_y;
-
-        t_brick_enter = if step_x {
-            t_max_bx
-        } else if step_y {
-            t_max_by
+        if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
+            t_brick_enter = t_max_bx;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_bx += t_delta_bx;
+            rx = rx.wrapping_add(usx);
+            if rx >= nx_u32 {
+                break;
+            }
+            lut_idx = lut_idx.wrapping_add(stride_x);
+            last_axis = 0;
+        } else if t_max_by <= t_max_bz {
+            t_brick_enter = t_max_by;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_by += t_delta_by;
+            ry = ry.wrapping_add(usy);
+            if ry >= ny_u32 {
+                break;
+            }
+            lut_idx = lut_idx.wrapping_add(stride_y);
+            last_axis = 1;
         } else {
-            t_max_bz
-        };
-        if t_brick_enter > t_exit {
-            break;
+            t_brick_enter = t_max_bz;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_bz += t_delta_bz;
+            rz = rz.wrapping_add(usz);
+            if rz >= nz_u32 {
+                break;
+            }
+            lut_idx = lut_idx.wrapping_add(stride_z);
+            last_axis = 2;
         }
-        t_max_bx = if step_x { t_max_bx + t_delta_bx } else { t_max_bx };
-        t_max_by = if step_y { t_max_by + t_delta_by } else { t_max_by };
-        t_max_bz = if step_z { t_max_bz + t_delta_bz } else { t_max_bz };
-        rx = rx.wrapping_add(if step_x { usx } else { 0 });
-        ry = ry.wrapping_add(if step_y { usy } else { 0 });
-        rz = rz.wrapping_add(if step_z { usz } else { 0 });
-        if rx >= nx_u32 || ry >= ny_u32 || rz >= nz_u32 {
-            break;
-        }
-        lut_idx = lut_idx.wrapping_add(if step_x {
-            stride_x
-        } else if step_y {
-            stride_y
-        } else {
-            stride_z
-        });
-        last_axis = if step_x {
-            0
-        } else if step_y {
-            1
-        } else {
-            2
-        };
     }
 
     None
@@ -639,6 +686,7 @@ fn raycast_dda_hash(
         && t_brick_enter <= t_exit
     {
         if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
+            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
             if let FineHitRaw::Hit {
                 t_cur,
                 lx,
@@ -655,6 +703,7 @@ fn raycast_dda_hash(
                 by,
                 bz,
                 t_brick_enter,
+                t_brick_exit,
                 last_axis,
                 t_delta_v,
             ) {
@@ -783,8 +832,8 @@ pub fn raycast_dda(
 /// to [`raycast_dda`].
 ///
 /// Amortizes grid metadata and dense-LUT lookups 4x, runs a 4-wide SIMD-friendly AABB slab clip
-/// to reject missed rays immediately, and dispatches each active lane via statically unrolled
-/// register-resident calls directly into dense brick traversal. Performs zero heap allocations.
+/// (hoisting shared-origin slab bounds when all 4 origins match), and dispatches each active lane
+/// into compact raw-hit dense brick traversal. Performs zero heap allocations.
 #[inline]
 pub fn raycast_dda_packet4(
     grid: &SparseBrickGrid,
@@ -811,7 +860,27 @@ pub fn raycast_dda_packet4(
     let bmax_y = ((max_b[1] + 1) * 8) as f32;
     let bmax_z = ((max_b[2] + 1) * 8) as f32;
 
-    // 4-wide SoA ray setup (auto-vectorizes to 128-bit SSE/NEON/SIMD128).
+    let o0_bits = [
+        origins[0][0].to_bits(),
+        origins[0][1].to_bits(),
+        origins[0][2].to_bits(),
+    ];
+    let shared_origin = [
+        origins[1][0].to_bits(),
+        origins[1][1].to_bits(),
+        origins[1][2].to_bits(),
+    ] == o0_bits
+        && [
+            origins[2][0].to_bits(),
+            origins[2][1].to_bits(),
+            origins[2][2].to_bits(),
+        ] == o0_bits
+        && [
+            origins[3][0].to_bits(),
+            origins[3][1].to_bits(),
+            origins[3][2].to_bits(),
+        ] == o0_bits;
+
     let mut rdx = [dirs[0][0], dirs[1][0], dirs[2][0], dirs[3][0]];
     let mut rdy = [dirs[0][1], dirs[1][1], dirs[2][1], dirs[3][1]];
     let mut rdz = [dirs[0][2], dirs[1][2], dirs[2][2], dirs[3][2]];
@@ -824,18 +893,36 @@ pub fn raycast_dda_packet4(
     let mut all_unit = true;
     let mut all_valid = true;
 
-    for j in 0..4 {
-        let [oxj, oyj, ozj] = origins[j];
-        len2[j] = rdx[j] * rdx[j] + rdy[j] * rdy[j] + rdz[j] * rdz[j];
-        rox[j] = (oxj - o[0]) * inv_v;
-        roy[j] = (oyj - o[1]) * inv_v;
-        roz[j] = (ozj - o[2]) * inv_v;
-        let ok = len2[j].is_finite()
-            && len2[j] > 1e-24
-            && (oxj + oyj + ozj).is_finite();
-        valid[j] = ok;
-        all_unit &= (len2[j] - 1.0).abs() < 1e-5;
-        all_valid &= ok;
+    if shared_origin {
+        let [ox0, oy0, oz0] = origins[0];
+        let orig_ok = (ox0 + oy0 + oz0).is_finite();
+        let rx0 = (ox0 - o[0]) * inv_v;
+        let ry0 = (oy0 - o[1]) * inv_v;
+        let rz0 = (oz0 - o[2]) * inv_v;
+        rox = [rx0; 4];
+        roy = [ry0; 4];
+        roz = [rz0; 4];
+        for j in 0..4 {
+            len2[j] = rdx[j] * rdx[j] + rdy[j] * rdy[j] + rdz[j] * rdz[j];
+            let ok = orig_ok && len2[j].is_finite() && len2[j] > 1e-24;
+            valid[j] = ok;
+            all_unit &= (len2[j] - 1.0).abs() < 1e-5;
+            all_valid &= ok;
+        }
+    } else {
+        for j in 0..4 {
+            let [oxj, oyj, ozj] = origins[j];
+            len2[j] = rdx[j] * rdx[j] + rdy[j] * rdy[j] + rdz[j] * rdz[j];
+            rox[j] = (oxj - o[0]) * inv_v;
+            roy[j] = (oyj - o[1]) * inv_v;
+            roz[j] = (ozj - o[2]) * inv_v;
+            let ok = len2[j].is_finite()
+                && len2[j] > 1e-24
+                && (oxj + oyj + ozj).is_finite();
+            valid[j] = ok;
+            all_unit &= (len2[j] - 1.0).abs() < 1e-5;
+            all_valid &= ok;
+        }
     }
 
     if !all_unit {
@@ -866,47 +953,99 @@ pub fn raycast_dda_packet4(
     let mut active_mask = 0u8;
 
     if all_regular {
-        // Branchless 4-wide SIMD AABB slab clip (3 `divps` for all 4 rays).
-        for j in 0..4 {
-            let ix = 1.0 / rdx[j];
-            let iy = 1.0 / rdy[j];
-            let iz = 1.0 / rdz[j];
-            inv_dx[j] = ix;
-            inv_dy[j] = iy;
-            inv_dz[j] = iz;
-            sx[j] = if rdx[j] > 0.0 { 1 } else { -1 };
-            sy[j] = if rdy[j] > 0.0 { 1 } else { -1 };
-            sz[j] = if rdz[j] > 0.0 { 1 } else { -1 };
+        if shared_origin {
+            // Hoist shared-origin box deltas once for all 4 lanes (3 `divps` + 6 `mulps`).
+            let dmin_x = bmin_x - rox[0];
+            let dmax_x = bmax_x - rox[0];
+            let dmin_y = bmin_y - roy[0];
+            let dmax_y = bmax_y - roy[0];
+            let dmin_z = bmin_z - roz[0];
+            let dmax_z = bmax_z - roz[0];
+            for j in 0..4 {
+                let ix = 1.0 / rdx[j];
+                let iy = 1.0 / rdy[j];
+                let iz = 1.0 / rdz[j];
+                inv_dx[j] = ix;
+                inv_dy[j] = iy;
+                inv_dz[j] = iz;
+                sx[j] = if rdx[j] > 0.0 { 1 } else { -1 };
+                sy[j] = if rdy[j] > 0.0 { 1 } else { -1 };
+                sz[j] = if rdz[j] > 0.0 { 1 } else { -1 };
 
-            let tx0 = (bmin_x - rox[j]) * ix;
-            let tx1 = (bmax_x - rox[j]) * ix;
-            let ty0 = (bmin_y - roy[j]) * iy;
-            let ty1 = (bmax_y - roy[j]) * iy;
-            let tz0 = (bmin_z - roz[j]) * iz;
-            let tz1 = (bmax_z - roz[j]) * iz;
+                let tx0 = dmin_x * ix;
+                let tx1 = dmax_x * ix;
+                let ty0 = dmin_y * iy;
+                let ty1 = dmax_y * iy;
+                let tz0 = dmin_z * iz;
+                let tz1 = dmax_z * iz;
 
-            let tx_near = tx0.min(tx1);
-            let tx_far = tx0.max(tx1);
-            let ty_near = ty0.min(ty1);
-            let ty_far = ty0.max(ty1);
-            let tz_near = tz0.min(tz1);
-            let tz_far = tz0.max(tz1);
+                let tx_near = tx0.min(tx1);
+                let tx_far = tx0.max(tx1);
+                let ty_near = ty0.min(ty1);
+                let ty_far = ty0.max(ty1);
+                let tz_near = tz0.min(tz1);
+                let tz_far = tz0.max(tz1);
 
-            let te = 0.0f32.max(tx_near).max(ty_near).max(tz_near);
-            let tx = max_t_vox.min(tx_far).min(ty_far).min(tz_far);
-            t_enter[j] = te;
-            t_exit[j] = tx;
-            enter_axis[j] = if te == 0.0 {
-                -1
-            } else if tx_near >= ty_near && tx_near >= tz_near {
-                0
-            } else if ty_near >= tz_near {
-                1
-            } else {
-                2
-            };
-            if te <= tx {
-                active_mask |= 1u8 << j;
+                let te = 0.0f32.max(tx_near).max(ty_near).max(tz_near);
+                let tx = max_t_vox.min(tx_far).min(ty_far).min(tz_far);
+                t_enter[j] = te;
+                t_exit[j] = tx;
+                enter_axis[j] = if te == 0.0 {
+                    -1
+                } else if tx_near >= ty_near && tx_near >= tz_near {
+                    0
+                } else if ty_near >= tz_near {
+                    1
+                } else {
+                    2
+                };
+                if te <= tx {
+                    active_mask |= 1u8 << j;
+                }
+            }
+        } else {
+            // Branchless 4-wide SIMD AABB slab clip (3 `divps` for all 4 rays).
+            for j in 0..4 {
+                let ix = 1.0 / rdx[j];
+                let iy = 1.0 / rdy[j];
+                let iz = 1.0 / rdz[j];
+                inv_dx[j] = ix;
+                inv_dy[j] = iy;
+                inv_dz[j] = iz;
+                sx[j] = if rdx[j] > 0.0 { 1 } else { -1 };
+                sy[j] = if rdy[j] > 0.0 { 1 } else { -1 };
+                sz[j] = if rdz[j] > 0.0 { 1 } else { -1 };
+
+                let tx0 = (bmin_x - rox[j]) * ix;
+                let tx1 = (bmax_x - rox[j]) * ix;
+                let ty0 = (bmin_y - roy[j]) * iy;
+                let ty1 = (bmax_y - roy[j]) * iy;
+                let tz0 = (bmin_z - roz[j]) * iz;
+                let tz1 = (bmax_z - roz[j]) * iz;
+
+                let tx_near = tx0.min(tx1);
+                let tx_far = tx0.max(tx1);
+                let ty_near = ty0.min(ty1);
+                let ty_far = ty0.max(ty1);
+                let tz_near = tz0.min(tz1);
+                let tz_far = tz0.max(tz1);
+
+                let te = 0.0f32.max(tx_near).max(ty_near).max(tz_near);
+                let tx = max_t_vox.min(tx_far).min(ty_far).min(tz_far);
+                t_enter[j] = te;
+                t_exit[j] = tx;
+                enter_axis[j] = if te == 0.0 {
+                    -1
+                } else if tx_near >= ty_near && tx_near >= tz_near {
+                    0
+                } else if ty_near >= tz_near {
+                    1
+                } else {
+                    2
+                };
+                if te <= tx {
+                    active_mask |= 1u8 << j;
+                }
             }
         }
     } else {
@@ -1001,7 +1140,8 @@ pub fn raycast_dda_packet4(
     results
 }
 
-/// Branchless fine brick any-hit test for SVF upward hemisphere rays (`rd[2] > 0`, `sz == 1`).
+/// Fine brick any-hit test for SVF upward hemisphere rays (`rd[2] > 0`, `sz == 1`, `max_t_vox`
+/// exceeds the grid AABB so any hit inside the AABB is in range).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn traverse_brick_any_hit_upward(
@@ -1015,6 +1155,7 @@ fn traverse_brick_any_hit_upward(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
+    t_brick_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
 ) -> bool {
@@ -1051,36 +1192,84 @@ fn traverse_brick_any_hit_upward(
     let mut t_max_vz = ((vz0 + lz + 1) as f32 - ro[2]) * inv_d[2];
 
     let [t_delta_vx, t_delta_vy, t_delta_vz] = t_delta_v;
+    let mut slice = brick.slices[(lz & 7) as usize];
+
+    while slice == 0 {
+        if t_max_vz >= t_brick_exit {
+            return false;
+        }
+        while t_max_vx < t_max_vz {
+            t_max_vx += t_delta_vx;
+            lx += sx;
+        }
+        while t_max_vy < t_max_vz {
+            t_max_vy += t_delta_vy;
+            ly += sy;
+        }
+        t_max_vz += t_delta_vz;
+        lz += 1;
+        if ((lx | ly | lz) & !7) != 0 {
+            return false;
+        }
+        slice = brick.slices[(lz & 7) as usize];
+    }
+
     let step_bit_x = sx as u32;
     let step_bit_y = (sy << 3) as u32;
     let mut bit_pos = ((ly << 3) | lx) as u32;
 
     loop {
-        let slice = brick.slices[(lz & 7) as usize];
         if ((slice >> (bit_pos & 63)) & 1) != 0 {
             return true;
         }
 
-        let step_x = t_max_vx <= t_max_vy && t_max_vx <= t_max_vz;
-        let step_y = !step_x && t_max_vy <= t_max_vz;
-        let step_z = !step_x && !step_y;
-
-        t_max_vx = if step_x { t_max_vx + t_delta_vx } else { t_max_vx };
-        t_max_vy = if step_y { t_max_vy + t_delta_vy } else { t_max_vy };
-        t_max_vz = if step_z { t_max_vz + t_delta_vz } else { t_max_vz };
-        lx += if step_x { sx } else { 0 };
-        ly += if step_y { sy } else { 0 };
-        lz += i32::from(step_z);
-        if ((lx | ly | lz) & !7) != 0 {
-            break;
-        }
-        bit_pos = bit_pos.wrapping_add(if step_x {
-            step_bit_x
-        } else if step_y {
-            step_bit_y
+        if t_max_vx <= t_max_vy && t_max_vx <= t_max_vz {
+            t_max_vx += t_delta_vx;
+            lx += sx;
+            if (lx & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_x);
+        } else if t_max_vy <= t_max_vz {
+            t_max_vy += t_delta_vy;
+            ly += sy;
+            if (ly & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_y);
         } else {
-            0
-        });
+            t_max_vz += t_delta_vz;
+            lz += 1;
+            if lz > 7 {
+                break;
+            }
+            slice = brick.slices[(lz & 7) as usize];
+            if slice == 0 {
+                loop {
+                    if t_max_vz >= t_brick_exit {
+                        return false;
+                    }
+                    while t_max_vx < t_max_vz {
+                        t_max_vx += t_delta_vx;
+                        lx += sx;
+                    }
+                    while t_max_vy < t_max_vz {
+                        t_max_vy += t_delta_vy;
+                        ly += sy;
+                    }
+                    t_max_vz += t_delta_vz;
+                    lz += 1;
+                    if ((lx | ly | lz) & !7) != 0 {
+                        return false;
+                    }
+                    slice = brick.slices[(lz & 7) as usize];
+                    if slice != 0 {
+                        break;
+                    }
+                }
+                bit_pos = ((ly << 3) | lx) as u32;
+            }
+        }
     }
 
     false
@@ -1157,6 +1346,7 @@ fn raycast_any_hit_dense_upward(
         if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
             if let Some(&slot) = slots.get(lut_idx) {
                 if let Some(brick) = bricks.get(slot as usize) {
+                    let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                     if traverse_brick_any_hit_upward(
                         brick,
                         ro,
@@ -1168,6 +1358,7 @@ fn raycast_any_hit_dense_upward(
                         min_by + ry as i32,
                         min_bz + rz as i32,
                         t_brick_enter,
+                        t_brick_exit,
                         last_axis,
                         t_delta_v,
                     ) {
@@ -1177,43 +1368,43 @@ fn raycast_any_hit_dense_upward(
             }
         }
 
-        let step_x = t_max_bx <= t_max_by && t_max_bx <= t_max_bz;
-        let step_y = !step_x && t_max_by <= t_max_bz;
-        let step_z = !step_x && !step_y;
-
-        t_brick_enter = if step_x {
-            t_max_bx
-        } else if step_y {
-            t_max_by
+        if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
+            t_brick_enter = t_max_bx;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_bx += t_delta_bx;
+            rx = rx.wrapping_add(usx);
+            if rx >= nx_u32 {
+                break;
+            }
+            lut_idx = lut_idx.wrapping_add(stride_x);
+            last_axis = 0;
+        } else if t_max_by <= t_max_bz {
+            t_brick_enter = t_max_by;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_by += t_delta_by;
+            ry = ry.wrapping_add(usy);
+            if ry >= ny_u32 {
+                break;
+            }
+            lut_idx = lut_idx.wrapping_add(stride_y);
+            last_axis = 1;
         } else {
-            t_max_bz
-        };
-        if t_brick_enter > t_exit {
-            break;
+            t_brick_enter = t_max_bz;
+            if t_brick_enter > t_exit {
+                break;
+            }
+            t_max_bz += t_delta_bz;
+            rz += 1;
+            if rz >= nz_u32 {
+                break;
+            }
+            lut_idx += stride_z;
+            last_axis = 2;
         }
-        t_max_bx = if step_x { t_max_bx + t_delta_bx } else { t_max_bx };
-        t_max_by = if step_y { t_max_by + t_delta_by } else { t_max_by };
-        t_max_bz = if step_z { t_max_bz + t_delta_bz } else { t_max_bz };
-        rx = rx.wrapping_add(if step_x { usx } else { 0 });
-        ry = ry.wrapping_add(if step_y { usy } else { 0 });
-        rz = rz.wrapping_add(u32::from(step_z));
-        if rx >= nx_u32 || ry >= ny_u32 || rz >= nz_u32 {
-            break;
-        }
-        lut_idx = lut_idx.wrapping_add(if step_x {
-            stride_x
-        } else if step_y {
-            stride_y
-        } else {
-            stride_z
-        });
-        last_axis = if step_x {
-            0
-        } else if step_y {
-            1
-        } else {
-            2
-        };
     }
 
     false
@@ -1253,6 +1444,12 @@ fn raycast_any_hit_packet4_upward(
     }
 
     if all_xy_nonzero {
+        let dmin_x = bmin[0] - ro[0];
+        let dmax_x = bmax[0] - ro[0];
+        let dmin_y = bmin[1] - ro[1];
+        let dmax_y = bmax[1] - ro[1];
+        let dmin_z = bmin[2] - ro[2];
+        let dmax_z = bmax[2] - ro[2];
         for j in 0..4 {
             let ix = 1.0 / rdx[j];
             let iy = 1.0 / rdy[j];
@@ -1263,12 +1460,12 @@ fn raycast_any_hit_packet4_upward(
             sx[j] = if rdx[j] > 0.0 { 1 } else { -1 };
             sy[j] = if rdy[j] > 0.0 { 1 } else { -1 };
 
-            let tx0 = (bmin[0] - ro[0]) * ix;
-            let tx1 = (bmax[0] - ro[0]) * ix;
-            let ty0 = (bmin[1] - ro[1]) * iy;
-            let ty1 = (bmax[1] - ro[1]) * iy;
-            let tz_near = (bmin[2] - ro[2]) * iz;
-            let tz_far = (bmax[2] - ro[2]) * iz;
+            let tx0 = dmin_x * ix;
+            let tx1 = dmax_x * ix;
+            let ty0 = dmin_y * iy;
+            let ty1 = dmax_y * iy;
+            let tz_near = dmin_z * iz;
+            let tz_far = dmax_z * iz;
 
             let tx_near = tx0.min(tx1);
             let tx_far = tx0.max(tx1);
@@ -1407,6 +1604,7 @@ fn raycast_any_hit_hash_upward(
         && t_brick_enter <= t_exit
     {
         if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
+            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
             if traverse_brick_any_hit_upward(
                 brick,
                 ro,
@@ -1418,6 +1616,7 @@ fn raycast_any_hit_hash_upward(
                 by,
                 bz,
                 t_brick_enter,
+                t_brick_exit,
                 last_axis,
                 t_delta_v,
             ) {
@@ -1459,6 +1658,7 @@ fn traverse_brick_optical(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
+    t_brick_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
     first_hit_vox: &mut Option<f32>,
@@ -1503,47 +1703,68 @@ fn traverse_brick_optical(
 
     let [t_delta_vx, t_delta_vy, t_delta_vz] = t_delta_v;
     let mut t_cur = t_brick_enter;
+    let mut slice = brick.slices[(lz & 7) as usize];
     let step_bit_x = sx as u32;
     let step_bit_y = (sy << 3) as u32;
     let mut bit_pos = ((ly << 3) | lx) as u32;
 
     while t_cur < t_exit {
-        let step_x = t_max_vx <= t_max_vy && t_max_vx <= t_max_vz;
-        let step_y = !step_x && t_max_vy <= t_max_vz;
-        let step_z = !step_x && !step_y;
-        let t_step = if step_x {
-            t_max_vx
-        } else if step_y {
-            t_max_vy
-        } else {
-            t_max_vz
-        };
+        if slice == 0 {
+            if t_max_vz >= t_brick_exit {
+                break;
+            }
+            while t_max_vx < t_max_vz {
+                t_max_vx += t_delta_vx;
+                lx += sx;
+            }
+            while t_max_vy < t_max_vz {
+                t_max_vy += t_delta_vy;
+                ly += sy;
+            }
+            t_cur = t_max_vz;
+            t_max_vz += t_delta_vz;
+            lz += sz;
+            if ((lx | ly | lz) & !7) != 0 {
+                break;
+            }
+            slice = brick.slices[(lz & 7) as usize];
+            bit_pos = ((ly << 3) | lx) as u32;
+            continue;
+        }
 
-        let slice = brick.slices[(lz & 7) as usize];
+        let t_next = t_max_vx.min(t_max_vy).min(t_max_vz).min(t_exit);
         if ((slice >> (bit_pos & 63)) & 1) != 0 {
             if first_hit_vox.is_none() {
                 *first_hit_vox = Some(t_cur.max(0.0));
             }
-            *occupied_vox_len += (t_step.min(t_exit) - t_cur).max(0.0);
+            *occupied_vox_len += (t_next - t_cur).max(0.0);
         }
 
-        t_cur = t_step;
-        t_max_vx = if step_x { t_max_vx + t_delta_vx } else { t_max_vx };
-        t_max_vy = if step_y { t_max_vy + t_delta_vy } else { t_max_vy };
-        t_max_vz = if step_z { t_max_vz + t_delta_vz } else { t_max_vz };
-        lx += if step_x { sx } else { 0 };
-        ly += if step_y { sy } else { 0 };
-        lz += if step_z { sz } else { 0 };
-        if ((lx | ly | lz) & !7) != 0 {
-            break;
-        }
-        bit_pos = bit_pos.wrapping_add(if step_x {
-            step_bit_x
-        } else if step_y {
-            step_bit_y
+        if t_max_vx <= t_max_vy && t_max_vx <= t_max_vz {
+            t_cur = t_max_vx;
+            t_max_vx += t_delta_vx;
+            lx += sx;
+            if (lx & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_x);
+        } else if t_max_vy <= t_max_vz {
+            t_cur = t_max_vy;
+            t_max_vy += t_delta_vy;
+            ly += sy;
+            if (ly & !7) != 0 {
+                break;
+            }
+            bit_pos = bit_pos.wrapping_add(step_bit_y);
         } else {
-            0
-        });
+            t_cur = t_max_vz;
+            t_max_vz += t_delta_vz;
+            lz += sz;
+            if (lz & !7) != 0 {
+                break;
+            }
+            slice = brick.slices[(lz & 7) as usize];
+        }
     }
 }
 
@@ -1603,7 +1824,6 @@ fn trace_optical_depth_clipped(
 
     if let Some(lut) = dense_lut {
         let slots = lut.slots;
-        let occ_bits = lut.occ_bits;
         let min_bx = i32::from(lut.min_b[0]);
         let min_by = i32::from(lut.min_b[1]);
         let min_bz = i32::from(lut.min_b[2]);
@@ -1623,11 +1843,13 @@ fn trace_optical_depth_clipped(
             let stride_y = ((sy as isize) * (nx as isize)) as usize;
             let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
             let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
+            let occ_bits = lut.occ_bits;
 
             while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
                 if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
                     if let Some(&slot) = slots.get(lut_idx) {
                         if let Some(brick) = bricks.get(slot as usize) {
+                            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                             traverse_brick_optical(
                                 brick,
                                 ro,
@@ -1639,6 +1861,7 @@ fn trace_optical_depth_clipped(
                                 min_by + ry as i32,
                                 min_bz + rz as i32,
                                 t_brick_enter,
+                                t_brick_exit,
                                 last_axis,
                                 t_delta_v,
                                 &mut first_hit_vox,
@@ -1648,43 +1871,43 @@ fn trace_optical_depth_clipped(
                     }
                 }
 
-                let step_x = t_max_bx <= t_max_by && t_max_bx <= t_max_bz;
-                let step_y = !step_x && t_max_by <= t_max_bz;
-                let step_z = !step_x && !step_y;
-
-                t_brick_enter = if step_x {
-                    t_max_bx
-                } else if step_y {
-                    t_max_by
+                if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
+                    t_brick_enter = t_max_bx;
+                    if t_brick_enter > t_exit {
+                        break;
+                    }
+                    t_max_bx += t_delta_bx;
+                    rx = rx.wrapping_add(usx);
+                    if rx >= nx_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_x);
+                    last_axis = 0;
+                } else if t_max_by <= t_max_bz {
+                    t_brick_enter = t_max_by;
+                    if t_brick_enter > t_exit {
+                        break;
+                    }
+                    t_max_by += t_delta_by;
+                    ry = ry.wrapping_add(usy);
+                    if ry >= ny_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_y);
+                    last_axis = 1;
                 } else {
-                    t_max_bz
-                };
-                if t_brick_enter > t_exit {
-                    break;
+                    t_brick_enter = t_max_bz;
+                    if t_brick_enter > t_exit {
+                        break;
+                    }
+                    t_max_bz += t_delta_bz;
+                    rz = rz.wrapping_add(usz);
+                    if rz >= nz_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_z);
+                    last_axis = 2;
                 }
-                t_max_bx = if step_x { t_max_bx + t_delta_bx } else { t_max_bx };
-                t_max_by = if step_y { t_max_by + t_delta_by } else { t_max_by };
-                t_max_bz = if step_z { t_max_bz + t_delta_bz } else { t_max_bz };
-                rx = rx.wrapping_add(if step_x { usx } else { 0 });
-                ry = ry.wrapping_add(if step_y { usy } else { 0 });
-                rz = rz.wrapping_add(if step_z { usz } else { 0 });
-                if rx >= nx_u32 || ry >= ny_u32 || rz >= nz_u32 {
-                    break;
-                }
-                lut_idx = lut_idx.wrapping_add(if step_x {
-                    stride_x
-                } else if step_y {
-                    stride_y
-                } else {
-                    stride_z
-                });
-                last_axis = if step_x {
-                    0
-                } else if step_y {
-                    1
-                } else {
-                    2
-                };
             }
         }
     } else {
@@ -1701,6 +1924,7 @@ fn trace_optical_depth_clipped(
             && t_brick_enter <= t_exit
         {
             if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
+                let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                 traverse_brick_optical(
                     brick,
                     ro,
@@ -1712,6 +1936,7 @@ fn trace_optical_depth_clipped(
                     by,
                     bz,
                     t_brick_enter,
+                    t_brick_exit,
                     last_axis,
                     t_delta_v,
                     &mut first_hit_vox,
