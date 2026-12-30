@@ -205,21 +205,80 @@ impl SparseBrickGrid {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut min_z = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
         for p in points {
-            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            let [x, y, z] = *p;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err(Error::NonFinitePoint);
             }
-            if p[0] < min_x {
-                min_x = p[0];
+            if x < min_x {
+                min_x = x;
             }
-            if p[1] < min_y {
-                min_y = p[1];
+            if y < min_y {
+                min_y = y;
             }
-            if p[2] < min_z {
-                min_z = p[2];
+            if z < min_z {
+                min_z = z;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+            if z > max_z {
+                max_z = z;
             }
         }
-        Self::from_points_with_origin(points, [min_x, min_y, min_z], voxel_size_m)
+
+        let origin_xyz_m = [min_x, min_y, min_z];
+        let inv = 1.0_f64 / f64::from(voxel_size_m);
+        let ox = f64::from(min_x);
+        let oy = f64::from(min_y);
+        let oz = f64::from(min_z);
+
+        let max_vx = floor_to_i32((f64::from(max_x) - ox) * inv)?;
+        let max_vy = floor_to_i32((f64::from(max_y) - oy) * inv)?;
+        let max_vz = floor_to_i32((f64::from(max_z) - oz) * inv)?;
+
+        let nbx = ((max_vx >> 3) + 1) as usize;
+        let nby = ((max_vy >> 3) + 1) as usize;
+        let nbz = ((max_vz >> 3) + 1) as usize;
+
+        // Dense L1-friendly 3D brick-index LUT fast path for typical tree/plot extents.
+        const MAX_DENSE_LUT: usize = 32_768;
+        if let Some(lut_len) = nbx
+            .checked_mul(nby)
+            .and_then(|xy| xy.checked_mul(nbz))
+            .filter(|&len| len <= MAX_DENSE_LUT)
+        {
+            let mut lut = vec![EMPTY_SLOT; lut_len];
+            let mut raw_coords: Vec<BrickCoord> = Vec::with_capacity(lut_len.min(256));
+            let mut raw_bricks: Vec<Brick64> = Vec::with_capacity(lut_len.min(256));
+
+            for p in points {
+                let vx = ((f64::from(p[0]) - ox) * inv) as usize;
+                let vy = ((f64::from(p[1]) - oy) * inv) as usize;
+                let vz = ((f64::from(p[2]) - oz) * inv) as usize;
+                let bx = vx >> 3;
+                let by = vy >> 3;
+                let bz = vz >> 3;
+                let slot = (bz * nby + by) * nbx + bx;
+                let mut idx = lut[slot];
+                if idx == EMPTY_SLOT {
+                    idx = raw_bricks.len() as u32;
+                    lut[slot] = idx;
+                    raw_coords.push(BrickCoord::new(bx as i16, by as i16, bz as i16));
+                    raw_bricks.push(Brick64::EMPTY);
+                }
+                raw_bricks[idx as usize].slices[vz & 7] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
+            }
+            return Self::finalize_unsorted(origin_xyz_m, voxel_size_m, raw_coords, raw_bricks);
+        }
+
+        Self::from_points_with_origin(points, origin_xyz_m, voxel_size_m)
     }
 
     /// Voxelize 3D metric points relative to an explicit grid origin.
@@ -241,6 +300,8 @@ impl SparseBrickGrid {
         let mut raw_coords: Vec<BrickCoord> = Vec::new();
         let mut raw_bricks: Vec<Brick64> = Vec::new();
         let mut lookup = BrickLookup::with_capacity_for((points.len() / 64).max(16));
+        let mut last_coord = BrickCoord::new(i16::MIN, i16::MIN, i16::MIN);
+        let mut last_idx = EMPTY_SLOT;
 
         for p in points {
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
@@ -252,12 +313,19 @@ impl SparseBrickGrid {
             let (coord, lx, ly, lz) =
                 split_voxel_coord(vx, vy, vz).ok_or(Error::CoordinateOutOfRange)?;
 
-            let next_idx = raw_bricks.len() as u32;
-            let (idx, inserted) = lookup.get_or_insert(coord, raw_bricks.len(), next_idx);
-            if inserted {
-                raw_coords.push(coord);
-                raw_bricks.push(Brick64::EMPTY);
-            }
+            let idx = if last_idx != EMPTY_SLOT && coord == last_coord {
+                last_idx
+            } else {
+                let next_idx = raw_bricks.len() as u32;
+                let (found, inserted) = lookup.get_or_insert(coord, raw_bricks.len(), next_idx);
+                if inserted {
+                    raw_coords.push(coord);
+                    raw_bricks.push(Brick64::EMPTY);
+                }
+                last_coord = coord;
+                last_idx = found;
+                found
+            };
             raw_bricks[idx as usize].set(lx, ly, lz);
         }
 
@@ -638,9 +706,9 @@ fn validate_header_params(origin_xyz_m: [f32; 3], voxel_size_m: f32) -> Result<(
 
 #[inline(always)]
 fn floor_to_i32(v: f64) -> Result<i32, Error> {
-    let f = libm::floor(v);
-    if !f.is_finite() || f < -262_144.0 || f > 262_143.0 {
+    if !(-262_144.0..262_144.0).contains(&v) {
         return Err(Error::CoordinateOutOfRange);
     }
-    Ok(f as i32)
+    let i = v as i32;
+    Ok(i - i32::from(v < f64::from(i)))
 }
