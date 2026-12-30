@@ -3,7 +3,8 @@
 **SubVoxelCrown** is a pure-Rust `#![no_std]` + `alloc` sparse `8×8×8` bitmask (`[u64; 8]`) 3D canopy voxelizer, adaptive effective-volume and porosity estimator, Fast GICP trunk-caliper fitter, two-level 3D Amanatides-Woo DDA raycaster (scalar and 4-ray packet), optional SIMD + `rayon` batch engine, and portable baseline WGSL GPU compute crate for Sky-View Factor (SVF) and variable-rate spray penetration analysis.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubVoxelCrown>
-- **License:** MIT — see [LICENSE](LICENSE)
+- **GitHub mirror:** <https://github.com/sub-net/SubVoxelCrown> · **All Sub-Net OSS:** <https://github.com/sub-net>
+- **License:** MIT-NC — see [LICENSE](LICENSE)
 
 ## Workspace Crates
 
