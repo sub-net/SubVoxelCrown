@@ -1,6 +1,5 @@
 //! 4-way 16-bit-renormalization rANS entropy codec (`#![no_std]` + `alloc`, zero `unsafe`).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
@@ -214,7 +213,11 @@ pub fn decode_rans4(input: &[u8], out_len: usize) -> Result<Vec<u8>, Error> {
         if pos != input.len() {
             return Err(Error::CorruptCompressedStream("rans trailing"));
         }
-        return Ok(vec![sym; out_len]);
+        let mut out = Vec::new();
+        out.try_reserve_exact(out_len)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
+        out.resize(out_len, sym);
+        return Ok(out);
     }
 
     let states_end = pos
@@ -249,12 +252,18 @@ pub fn decode_rans4(input: &[u8], out_len: usize) -> Result<Vec<u8>, Error> {
     }
 
     const CHUNK_CAP: usize = 1 << 20;
-    let mut out = Vec::with_capacity(out_len.min(CHUNK_CAP));
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len.min(CHUNK_CAP))
+        .map_err(|_| Error::AllocationLimitExceeded)?;
     let mut bpos = 0usize;
     let mut done = 0usize;
 
     while done < out_len {
         let next_end = out_len.min(done + CHUNK_CAP);
+        if next_end > out.capacity() {
+            out.try_reserve_exact(next_end - out.len())
+                .map_err(|_| Error::AllocationLimitExceeded)?;
+        }
         out.resize(next_end, 0);
         let slice = &mut out[done..next_end];
         let mut chunks = slice.chunks_exact_mut(4);
@@ -343,6 +352,20 @@ impl BinaryRansEncoder {
         }
     }
 
+    /// Create a new encoder with fallibly reserved decision capacity.
+    pub fn try_with_capacity(cap: usize) -> Result<Self, Error> {
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(cap)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
+        Ok(Self { ops })
+    }
+
+    /// Clear recorded decisions while retaining allocated buffer capacity.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.ops.clear();
+    }
+
     /// Record a binary decision with `prob_one` in `1..=4095` (`P(bit == 1) = prob_one / 4096`).
     #[inline(always)]
     pub fn push(&mut self, bit: bool, prob_one: u16) {
@@ -362,46 +385,52 @@ impl BinaryRansEncoder {
         self.ops.extend_from_slice(packed);
     }
 
-    /// Finalize and append `[state: u32 LE][renorm words: u16 LE ...]` directly into `out`.
-    pub(crate) fn finish_into(self, out: &mut Vec<u8>) {
+    /// Encode all buffered decisions in reverse order into running `(x, words_rev)` state.
+    pub(crate) fn encode_ops_reverse(
+        &self,
+        x: &mut u32,
+        words_rev: &mut Vec<u16>,
+    ) -> Result<(), Error> {
         const RECIP_4088: u64 = (1u64 << 44).div_ceil(4088);
         // Max `x` before 4 consecutive `(bit=0, freq=4088)` steps that guarantees `x < (4088 << 20)`
         // at every step: `(4088 << 20) / (4096/4088)^4 ≈ 4_253_186_207`.
         const SAFE_4_4088: u32 = 4_250_000_000;
 
-        let mut x = RANS_L;
-        let mut words_rev: Vec<u16> = Vec::with_capacity(self.ops.len() / 16 + 64);
+        let mut state = *x;
         let mut wbuf = [0u16; 64];
 
         let mut chunks = self.ops.rchunks_exact(64);
         for chunk in chunks.by_ref() {
             let mut wlen = 0usize;
             for sub in chunk.rchunks_exact(4) {
-                if sub == [4088u16; 4] && x < SAFE_4_4088 {
-                    let q0 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
-                    x += q0 << 3;
-                    let q1 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
-                    x += q1 << 3;
-                    let q2 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
-                    x += q2 << 3;
-                    let q3 = ((u64::from(x) * RECIP_4088) >> 44) as u32;
-                    x += q3 << 3;
+                if sub == [4088u16; 4] && state < SAFE_4_4088 {
+                    let q0 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
+                    state += q0 << 3;
+                    let q1 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
+                    state += q1 << 3;
+                    let q2 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
+                    state += q2 << 3;
+                    let q3 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
+                    state += q3 << 3;
                     continue;
                 }
                 for &op in sub.iter().rev() {
                     let freq = u32::from(op & 0x0FFF);
                     let comp = PROB_SCALE - freq;
                     let start = if (op & 0x1000) != 0 { comp } else { 0 };
-                    if x >= (freq << (32 - PROB_BITS)) {
-                        wbuf[wlen & 63] = x as u16;
+                    if state >= (freq << (32 - PROB_BITS)) {
+                        wbuf[wlen & 63] = state as u16;
                         wlen += 1;
-                        x >>= 16;
+                        state >>= 16;
                     }
-                    let q = rans_div(x, freq);
-                    x = (x + start) + q * comp;
+                    let q = rans_div(state, freq);
+                    state = (state + start) + q * comp;
                 }
             }
             if wlen != 0 {
+                words_rev
+                    .try_reserve(wlen)
+                    .map_err(|_| Error::AllocationLimitExceeded)?;
                 words_rev.extend_from_slice(&wbuf[..wlen]);
             }
         }
@@ -411,30 +440,65 @@ impl BinaryRansEncoder {
                 let freq = u32::from(op & 0x0FFF);
                 let comp = PROB_SCALE - freq;
                 let start = if (op & 0x1000) != 0 { comp } else { 0 };
-                if x >= (freq << (32 - PROB_BITS)) {
-                    wbuf[wlen & 63] = x as u16;
+                if state >= (freq << (32 - PROB_BITS)) {
+                    wbuf[wlen & 63] = state as u16;
                     wlen += 1;
-                    x >>= 16;
+                    state >>= 16;
                 }
-                let q = rans_div(x, freq);
-                x = (x + start) + q * comp;
+                let q = rans_div(state, freq);
+                state = (state + start) + q * comp;
             }
             if wlen != 0 {
+                words_rev
+                    .try_reserve(wlen)
+                    .map_err(|_| Error::AllocationLimitExceeded)?;
                 words_rev.extend_from_slice(&wbuf[..wlen]);
             }
         }
 
-        out.reserve(4 + words_rev.len() * 2);
+        *x = state;
+        Ok(())
+    }
+
+    /// Emit `[state: u32 LE][renorm words: u16 LE ...]` from a finalized `(x, words_rev)` pair.
+    pub(crate) fn finish_words_into(
+        x: u32,
+        words_rev: &[u16],
+        out: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let need = 4usize
+            .checked_add(
+                words_rev
+                    .len()
+                    .checked_mul(2)
+                    .ok_or(Error::AllocationLimitExceeded)?,
+            )
+            .ok_or(Error::AllocationLimitExceeded)?;
+        out.try_reserve(need)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
         out.extend_from_slice(&x.to_le_bytes());
         for &w in words_rev.iter().rev() {
             out.extend_from_slice(&w.to_le_bytes());
         }
+        Ok(())
+    }
+
+    /// Finalize and fallibly append `[state: u32 LE][renorm words: u16 LE ...]` directly into `out`.
+    pub(crate) fn try_finish_into(self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let mut x = RANS_L;
+        let mut words_rev: Vec<u16> = Vec::new();
+        words_rev
+            .try_reserve(self.ops.len() / 16 + 64)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
+        self.encode_ops_reverse(&mut x, &mut words_rev)?;
+        Self::finish_words_into(x, &words_rev, out)
     }
 
     /// Finalize and emit `[state: u32 LE][renorm words: u16 LE ...]`.
     pub fn finish(self) -> Vec<u8> {
         let mut out = Vec::new();
-        self.finish_into(&mut out);
+        self.try_finish_into(&mut out)
+            .expect("BinaryRansEncoder allocation failed");
         out
     }
 }

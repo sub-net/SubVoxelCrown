@@ -8,10 +8,13 @@ const EMPTY_BRICK_SLOT: u32 = 0xFFFFFFFFu;
 const BIG_T: f32 = 1e30;
 const NEG_BIG_T: f32 = -1e30;
 const TAU: f32 = 6.28318530718;
-// Split golden fraction (3 - sqrt(5)) / 2 = 0.3819660112501051 into exact binary HI + LO
-// to maintain sub-1e-6 radian angular accuracy in pure f32 arithmetic.
-const GOLDEN_FRAC_HI: f32 = 0.3819580078125;
-const GOLDEN_FRAC_LO: f32 = 8.0034376051e-6;
+// Fixed-point 32-bit wrapping golden turn `(3 - sqrt(5)) / 2 = 0.3819660112501051`:
+// `GOLDEN_TURN_U32 = floor(g * 2^32)` plus f32 remainder `g - GOLDEN_TURN_U32 * 2^-32`.
+// Reduces `i * g mod 1` before multiplying by `TAU`, holding angular error < 1e-6 rad
+// across all `i` up to >10^6 rays in pure baseline WGSL.
+const GOLDEN_TURN_U32: u32 = 0x61C88646u;
+const INV_TWO_POW_32: f32 = 2.3283064365386963e-10;
+const GOLDEN_TURN_REM: f32 = 1.1706013936e-10;
 
 struct GridParams {
     origin_x: f32,
@@ -42,6 +45,10 @@ struct DispatchParams {
 @group(0) @binding(4) var<storage, read> occ_words: array<u32>;
 @group(0) @binding(5) var<storage, read> queries: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_svf: array<f32>;
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
 
 fn slab_axis(ro: f32, d: f32, bmin: f32, bmax: f32) -> vec3<f32> {
     if (abs(d) > 1e-9) {
@@ -183,12 +190,11 @@ fn ray_any_hit_upward(
             var t_max_vy = select(BIG_T, (f32(by * 8 + ly + oy_step) - ro.y) * inv_d.y, sy != 0);
             var t_max_vz = (f32(bz * 8 + lz + 1) - ro.z) * inv_d.z;
             let brick_base = slot * 16u;
+            var slice_word_base = brick_base + u32(lz & 7) * 2u;
+            var w_lo = bricks[slice_word_base];
+            var w_hi = bricks[slice_word_base + 1u];
 
             for (var fine_step: u32 = 0u; fine_step < 32u; fine_step = fine_step + 1u) {
-                let slice_word_base = brick_base + u32(lz & 7) * 2u;
-                let w_lo = bricks[slice_word_base];
-                let w_hi = bricks[slice_word_base + 1u];
-
                 if ((w_lo | w_hi) != 0u) {
                     let bit = u32((ly & 7) * 8 + (lx & 7));
                     let word = select(w_lo, w_hi, bit >= 32u);
@@ -196,39 +202,52 @@ fn ray_any_hit_upward(
                         return true;
                     }
                 } else {
-                    if (t_max_vz >= t_brick_exit) {
+                    if (t_max_vz > t_brick_exit) {
                         break;
                     }
-                    var gx: u32 = 0u;
-                    while (t_max_vx < t_max_vz && gx < 16u) {
-                        t_max_vx = t_max_vx + t_delta_vx;
-                        lx = lx + sx;
-                        gx = gx + 1u;
+                    if (sx != 0) {
+                        var gx: u32 = 0u;
+                        while (t_max_vx <= t_max_vz && (lx & ~7) == 0 && gx < 8u) {
+                            t_max_vx = t_max_vx + t_delta_vx;
+                            lx = lx + sx;
+                            gx = gx + 1u;
+                        }
+                        if ((lx & ~7) != 0) {
+                            break;
+                        }
                     }
-                    var gy: u32 = 0u;
-                    while (t_max_vy < t_max_vz && gy < 16u) {
-                        t_max_vy = t_max_vy + t_delta_vy;
-                        ly = ly + sy;
-                        gy = gy + 1u;
+                    if (sy != 0) {
+                        var gy: u32 = 0u;
+                        while (t_max_vy <= t_max_vz && (ly & ~7) == 0 && gy < 8u) {
+                            t_max_vy = t_max_vy + t_delta_vy;
+                            ly = ly + sy;
+                            gy = gy + 1u;
+                        }
+                        if ((ly & ~7) != 0) {
+                            break;
+                        }
                     }
                     t_max_vz = t_max_vz + t_delta_vz;
                     lz = lz + 1;
-                    if (lx < 0 || lx > 7 || ly < 0 || ly > 7 || lz > 7) {
+                    if (lz > 7) {
                         break;
                     }
+                    slice_word_base = brick_base + u32(lz & 7) * 2u;
+                    w_lo = bricks[slice_word_base];
+                    w_hi = bricks[slice_word_base + 1u];
                     continue;
                 }
 
                 if (t_max_vx <= t_max_vy && t_max_vx <= t_max_vz) {
                     t_max_vx = t_max_vx + t_delta_vx;
                     lx = lx + sx;
-                    if (lx < 0 || lx > 7) {
+                    if ((lx & ~7) != 0) {
                         break;
                     }
                 } else if (t_max_vy <= t_max_vz) {
                     t_max_vy = t_max_vy + t_delta_vy;
                     ly = ly + sy;
-                    if (ly < 0 || ly > 7) {
+                    if ((ly & ~7) != 0) {
                         break;
                     }
                 } else {
@@ -237,6 +256,9 @@ fn ray_any_hit_upward(
                     if (lz > 7) {
                         break;
                     }
+                    slice_word_base = brick_base + u32(lz & 7) * 2u;
+                    w_lo = bricks[slice_word_base];
+                    w_hi = bricks[slice_word_base + 1u];
                 }
             }
             }
@@ -271,12 +293,21 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let n_rays = dispatch.param_a;
-    if (grid.brick_count == 0u || n_rays == 0u || grid.lut_dim_x == 0u || grid.lut_dim_y == 0u || grid.lut_dim_z == 0u) {
-        out_svf[idx] = 1.0;
+    if (n_rays == 0u) {
+        out_svf[idx] = 0.0;
         return;
     }
 
     let origin = queries[idx].xyz;
+    if (!is_finite_f32(origin.x) || !is_finite_f32(origin.y) || !is_finite_f32(origin.z)) {
+        out_svf[idx] = 0.0;
+        return;
+    }
+    if (grid.brick_count == 0u || grid.lut_dim_x == 0u || grid.lut_dim_y == 0u || grid.lut_dim_z == 0u) {
+        out_svf[idx] = 1.0;
+        return;
+    }
+
     let min_b = vec3<i32>(grid.min_brick_x, grid.min_brick_y, grid.min_brick_z);
     let max_b = vec3<i32>(
         grid.min_brick_x + i32(grid.lut_dim_x) - 1,
@@ -290,10 +321,14 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bmax_w = grid_origin + vec3<f32>(max_b + vec3<i32>(1, 1, 1)) * brick_edge;
 
     let d_span = max(max(bmax_w - bmin_w, abs(origin - bmin_w)), abs(bmax_w - origin));
-    let max_dist_m = length(d_span) + grid.voxel_size_m * 4.0 + 1.0;
+    let max_dist_m = min(length(d_span) + grid.voxel_size_m * 4.0 + 1.0, BIG_T);
 
     let ro = (origin - grid_origin) * grid.inv_voxel_size;
-    let max_t_vox = max_dist_m * grid.inv_voxel_size;
+    let max_t_vox = min(max_dist_m * grid.inv_voxel_size, BIG_T);
+    if (!is_finite_f32(ro.x) || !is_finite_f32(ro.y) || !is_finite_f32(ro.z) || !is_finite_f32(max_t_vox)) {
+        out_svf[idx] = 0.0;
+        return;
+    }
     let bmin_v = vec3<f32>(min_b * 8);
     let bmax_v = vec3<f32>((max_b + vec3<i32>(1, 1, 1)) * 8);
 
@@ -305,7 +340,8 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
         let fi = f32(i);
         let cos_theta = (fi + 0.5) * inv_n;
         let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-        let frac = fract(fract(fi * GOLDEN_FRAC_HI) + fi * GOLDEN_FRAC_LO);
+        let turn_hi = f32(i * GOLDEN_TURN_U32) * INV_TWO_POW_32;
+        let frac = fract(turn_hi + fi * GOLDEN_TURN_REM);
         let phi = frac * TAU;
         let rd = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
 
@@ -321,7 +357,7 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
         let t_exit = min(min(max_t_vox, sx_slab.y), min(sy_slab.y, tz_far));
 
         var hit = false;
-        if (t_enter <= t_exit) {
+        if (is_finite_f32(t_enter) && is_finite_f32(t_exit) && t_enter <= t_exit) {
             var enter_axis: i32 = -1;
             if (t_enter > 0.0) {
                 if (sx_slab.x >= sy_slab.x && sx_slab.x >= tz_near) {

@@ -680,3 +680,177 @@ fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
     let tf_tiny = align_gicp(&tiny_src, &tiny_dst, &GicpConfig::default()).expect("tiny cloud");
     assert_valid_so3(&tf_tiny.rotation);
 }
+
+#[test]
+fn caliper_rejects_unbounded_z_spans_without_oom() {
+    let pts = [[0.0f32, 0.0, 0.5]; 10];
+    for &(z_min, z_max) in &[
+        (0.0f32, 1e8_f32),
+        (0.0f32, f32::MAX),
+        (-f32::MAX, f32::MAX),
+        (0.0f32, 205.0f32),
+        (f32::NAN, 1.0f32),
+        (0.0f32, f32::INFINITY),
+    ] {
+        assert!(
+            matches!(
+                fit_trunk_caliper(&pts, z_min, z_max),
+                Err(Error::InvalidParameter(_))
+            ),
+            "expected InvalidParameter for z span ({z_min}, {z_max})"
+        );
+    }
+}
+
+#[test]
+fn caliper_default_band_yields_all_15_slices_and_respects_radius_bounds() {
+    // Default band 0.15..0.90 m has span 0.75 m = 15 x 0.05 m slices.
+    let pts = generate_trunk_cloud(&SyntheticTrunkConfig {
+        seed: 0x1515_1515,
+        diameter_m: 0.12,
+        z_min_m: DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+        z_max_m: DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+        center_xy_m: [0.35, -0.45],
+        point_count: 3000,
+        range_noise_m: 0.001,
+        arc_start_rad: 0.0,
+        arc_span_rad: TAU,
+        outlier_count: 0,
+    });
+
+    let est = fit_trunk_caliper(
+        &pts,
+        DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+        DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+    )
+    .expect("clean 15-slice trunk fit");
+    assert_eq!(
+        est.valid_slices, 15,
+        "expected all 15 horizontal slices in default 0.15..0.90 m band, got {}",
+        est.valid_slices
+    );
+    assert!(
+        (est.caliper_m - 0.12).abs() < 0.002,
+        "unexpected caliper {:.5} m",
+        est.caliper_m
+    );
+    assert!(
+        (0.01..=3.00).contains(&est.caliper_m),
+        "caliper {:.5} m outside valid [0.01, 3.00] m diameter bounds",
+        est.caliper_m
+    );
+}
+
+#[test]
+fn gicp_rejects_subnormal_epsilon_verifies_convergence_and_exact_final_rmse() {
+    let dst = generate_stem_with_collar_and_fork(0xE001, 0.12, [0.0, 0.0], 0.0, TAU, 0.002);
+    let src_aligned =
+        generate_stem_with_collar_and_fork(0xE002, 0.12, [0.0, 0.0], 0.5, PI * 1.4, 0.002);
+    let shift = [0.06f32, -0.05, 0.03];
+    let misalign = se3_from_euler_deg(2.0, -1.5, 3.0, shift);
+    let src: Vec<[f32; 3]> = src_aligned
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
+
+    // 1. Subnormal, tiny, zero, >= 1.0, and non-finite epsilons must be rejected cleanly.
+    for bad_eps in [
+        f32::from_bits(1),
+        1e-7_f32,
+        0.0f32,
+        -1e-3_f32,
+        1.0f32,
+        1.5f32,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
+        let bad_cfg = GicpConfig {
+            epsilon: bad_eps,
+            ..GicpConfig::default()
+        };
+        assert!(
+            matches!(align_gicp(&src, &dst, &bad_cfg), Err(Error::InvalidParameter(_))),
+            "expected InvalidParameter for epsilon={bad_eps:e}"
+        );
+    }
+
+    // 2. Single-iteration misaligned run must report `converged == false`.
+    let one_iter_cfg = GicpConfig {
+        max_iterations: 1,
+        convergence_tol: 1e-6,
+        ..GicpConfig::default()
+    };
+    let tf_one = align_gicp_with_init(&src, &dst, &Se3Transform::identity(), &one_iter_cfg)
+        .expect("single-iteration GICP should return valid intermediate transform");
+    assert!(
+        !tf_one.converged,
+        "1-iteration GICP on large misalignment must not claim converged = true"
+    );
+
+    // 3. Converged run: verify `converged == true` AND final `rmse_m` matches exact brute-force
+    //    Euclidean correspondence RMSE at the returned pose (no stale nn_cache correspondences).
+    let cfg = GicpConfig::default();
+    let tf = align_gicp(&src, &dst, &cfg).expect("default GICP should converge");
+    assert!(tf.converged, "expected converged = true");
+
+    let max_d2 = (cfg.max_correspondence_dist_m as f64).powi(2);
+    let mut sq_sum = 0.0f64;
+    let mut matched = 0usize;
+    for &p in &src {
+        let q = tf.transform_point(p);
+        let mut best_d2 = f64::INFINITY;
+        for &d in &dst {
+            let dx = (d[0] as f64) - (q[0] as f64);
+            let dy = (d[1] as f64) - (q[1] as f64);
+            let dz = (d[2] as f64) - (q[2] as f64);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+        }
+        if best_d2 <= max_d2 {
+            sq_sum += best_d2;
+            matched += 1;
+        }
+    }
+    let exact_rmse = (sq_sum / (matched as f64)).sqrt() as f32;
+    assert!(
+        (tf.rmse_m - exact_rmse).abs() < 1e-5,
+        "reported rmse_m={} differs from exact final-pose RMSE={}",
+        tf.rmse_m,
+        exact_rmse
+    );
+}
+
+#[test]
+fn gicp_outlier_skewed_cloud_uses_bvh_fallback_and_stays_accurate() {
+    // Extreme global outlier forces `max_extent / 64` cell size > trunk size, collapsing all
+    // trunk points (> 256) into one cell and exercising the Bvh3 normal & 1-NN fallback.
+    let mut dst = generate_stem_with_collar_and_fork(0xF001, 0.12, [0.0, 0.0], 0.0, TAU, 0.002);
+    let src_aligned =
+        generate_stem_with_collar_and_fork(0xF002, 0.12, [0.0, 0.0], 0.6, PI * 1.4, 0.002);
+    let shift = [0.07f32, -0.05, 0.03];
+    let misalign = se3_from_euler_deg(2.5, -2.0, 3.5, shift);
+    let mut src: Vec<[f32; 3]> = src_aligned
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
+    dst.push([10_000.0, -5_000.0, 2_000.0]);
+    src.push([-10_000.0, 5_000.0, 2_000.0]);
+
+    let tf = align_gicp(&src, &dst, &GicpConfig::default())
+        .expect("outlier-skewed GICP should converge via BVH fallback");
+    assert_valid_so3(&tf.rotation);
+    assert!(tf.converged);
+    let rec = tf.transform_point(shift);
+    let err_m = (rec[0] * rec[0] + rec[1] * rec[1] + rec[2] * rec[2]).sqrt();
+    assert!(
+        err_m < 0.002,
+        "outlier-skewed GICP error {:.4} m (>= 2 mm), iters={}, rmse={}, trans={:?}, rec={:?}",
+        err_m,
+        tf.iterations,
+        tf.rmse_m,
+        tf.translation,
+        rec
+    );
+}

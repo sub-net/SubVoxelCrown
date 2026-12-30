@@ -212,18 +212,18 @@ struct PointNormal {
     n: [f32; 3],
 }
 
-/// Compact L1-resident match record for LM backtracking (`20` bytes/match).
+/// Compact match record for LM backtracking (`32` bytes/match).
 ///
-/// Stores the strictly non-negative orthogonal-basis weights `(alpha, kp, km)` of
-/// `w * M = alpha * I + kp * (u + v)(u + v)^T + km * (u - v)(u - v)^T`, avoiding
-/// both 3x3 matrix storage and catastrophic cancellation in `f32`.
+/// Stores the strictly non-negative orthogonal-basis weights `(alpha, kp, km)` in `f64`
+/// for `w * M = alpha * I + kp * (u + v)(u + v)^T + km * (u - v)(u - v)^T`, avoiding
+/// both 3x3 matrix storage and `f32` overflow or cancellation at small `epsilon`.
 #[derive(Clone, Copy)]
 struct GicpMatch {
     src_idx: u32,
     dst_idx: u32,
-    alpha: f32,
-    kp: f32,
-    km: f32,
+    alpha: f64,
+    kp: f64,
+    km: f64,
 }
 
 struct GicpRunResult {
@@ -306,22 +306,15 @@ fn align_gicp_internal(
     dst_mean[1] *= inv_dst_n;
     dst_mean[2] *= inv_dst_n;
 
-    // Center source cloud into f32 relative to dst_mean while computing exact f64 src_c_mean
-    // and tight f32 bounding box for the uniform 3D spatial grid (no BVH needed for src).
-    let mut src_c_mean = [0.0f64; 3];
+    // Center source cloud into f32 relative to dst_mean while computing tight f32 bounding
+    // box for the uniform 3D spatial grid (no BVH needed for src unless oversized).
     let mut src_centered = Vec::with_capacity(src.len());
     let mut src_bmin = [f32::INFINITY; 3];
     let mut src_bmax = [f32::NEG_INFINITY; 3];
     for p in src {
-        let qx = (p[0] as f64) - dst_mean[0];
-        let qy = (p[1] as f64) - dst_mean[1];
-        let qz = (p[2] as f64) - dst_mean[2];
-        src_c_mean[0] += qx;
-        src_c_mean[1] += qy;
-        src_c_mean[2] += qz;
-        let fx = qx as f32;
-        let fy = qy as f32;
-        let fz = qz as f32;
+        let fx = ((p[0] as f64) - dst_mean[0]) as f32;
+        let fy = ((p[1] as f64) - dst_mean[1]) as f32;
+        let fz = ((p[2] as f64) - dst_mean[2]) as f32;
         if fx < src_bmin[0] {
             src_bmin[0] = fx;
         }
@@ -342,10 +335,6 @@ fn align_gicp_internal(
         }
         src_centered.push([fx, fy, fz]);
     }
-    let inv_src_n = 1.0 / (src.len() as f64);
-    src_c_mean[0] *= inv_src_n;
-    src_c_mean[1] *= inv_src_n;
-    src_c_mean[2] *= inv_src_n;
 
     // Center destination cloud into f32 relative to dst_mean with tight f32 bounding box.
     let mut dst_centered = Vec::with_capacity(dst.len());
@@ -380,24 +369,17 @@ fn align_gicp_internal(
     let k_dst = cfg.k_neighbors.min(dst.len());
 
     // Build spatial grid on src (produces spatially ordered src points + unit normals)
-    // without building any BVH for src.
-    let src_pn = build_point_normals_from_grid(&src_centered, src_bmin, src_bmax, k_src);
+    // without building any BVH for src unless an oversized cell triggers the BVH fallback.
+    let src_pn = build_point_normals_from_grid(&src_centered, src_bmin, src_bmax, k_src)?;
     drop(src_centered);
 
-    // Build spatial grid on dst and retain it for O(1) cell + pruned 3x3x3 1-NN queries.
-    // A fallback SoA BVH is built lazily only if any query exceeds the 3x3x3 safe radius.
-    let dst_grid = SpatialGrid3::build_from_aos(&dst_centered, dst_bmin, dst_bmax, k_dst);
+    // Build spatial grid on dst and retain its SoA positions + unit normals directly
+    // (eliminating any AoS `PointNormal` copy). A fallback SoA BVH is built lazily only
+    // if a cell collapses > MAX_GRID_CELL_POINTS or a query exceeds the 3x3x3 safe radius.
+    let dst_grid = SpatialGrid3::build_from_aos(&dst_centered, dst_bmin, dst_bmax, k_dst)?;
     drop(dst_centered);
-    let dst_normals = dst_grid.compute_unit_normals(k_dst);
-    let mut dst_pn = Vec::with_capacity(dst_grid.xs.len());
-    for i in 0..dst_grid.xs.len() {
-        dst_pn.push(PointNormal {
-            p: [dst_grid.xs[i], dst_grid.ys[i], dst_grid.zs[i]],
-            n: dst_normals[i],
-        });
-    }
-    drop(dst_normals);
     let mut dst_tree: Option<Bvh3> = None;
+    let dst_normals = dst_grid.compute_unit_normals(k_dst, &mut dst_tree);
 
     let rot0 = orthonormalize_rotation(&mat3_f32_to_f64(&initial.rotation));
     let t_world0 = vec3_f32_to_f64(initial.translation);
@@ -413,7 +395,7 @@ fn align_gicp_internal(
 
     let primary = run_gicp_centered(
         &src_pn,
-        &dst_pn,
+        &dst_normals,
         &dst_grid,
         &mut dst_tree,
         rot0,
@@ -434,13 +416,40 @@ fn align_gicp_internal(
         };
 
     let best = if need_fallback {
-        let shift = [-src_c_mean[0], -src_c_mean[1], -src_c_mean[2]];
+        // Use outlier-robust coordinate-wise median shift (cold path only) so a single far
+        // outlier cannot corrupt the tangency-escape translation guess.
+        let mut med_buf = Vec::with_capacity(src_pn.len().max(dst_grid.xs.len()));
+        let dst_med = [
+            median_f32_slice(&dst_grid.xs, &mut med_buf),
+            median_f32_slice(&dst_grid.ys, &mut med_buf),
+            median_f32_slice(&dst_grid.zs, &mut med_buf),
+        ];
+        let src_med_x = {
+            med_buf.clear();
+            med_buf.extend(src_pn.iter().map(|spn| spn.p[0]));
+            median_f32_inplace(&mut med_buf)
+        };
+        let src_med_y = {
+            med_buf.clear();
+            med_buf.extend(src_pn.iter().map(|spn| spn.p[1]));
+            median_f32_inplace(&mut med_buf)
+        };
+        let src_med_z = {
+            med_buf.clear();
+            med_buf.extend(src_pn.iter().map(|spn| spn.p[2]));
+            median_f32_inplace(&mut med_buf)
+        };
+        let shift = [
+            dst_med[0] - src_med_x,
+            dst_med[1] - src_med_y,
+            dst_med[2] - src_med_z,
+        ];
         let shift_norm = sqrt_f64(vec3_dot(shift, shift));
         let max_shift = 2.5 * (cfg.max_correspondence_dist_m as f64);
         if shift_norm > 0.01 && shift_norm <= max_shift {
             let candidate = run_gicp_centered(
                 &src_pn,
-                &dst_pn,
+                &dst_normals,
                 &dst_grid,
                 &mut dst_tree,
                 MAT3_IDENTITY,
@@ -557,9 +566,9 @@ fn accumulate_gicp_pair(
     matches.push(GicpMatch {
         src_idx: i,
         dst_idx: j,
-        alpha: alpha as f32,
-        kp: kp as f32,
-        km: km as f32,
+        alpha,
+        kp,
+        km,
     });
 
     // Orthogonal basis ep = u + v, em = u - v.
@@ -724,6 +733,27 @@ fn query_dst_nearest_full(
     hint: u32,
     bvh_stack: &mut [(u32, f32); 32],
 ) -> (Option<u32>, f32) {
+    if dst_grid.max_cell_len > MAX_GRID_CELL_POINTS {
+        let mut best_pos = BVH_NONE;
+        let mut best_d2 = max_dist_sq;
+        let second_d2 = f32::INFINITY;
+        if hint != BVH_NONE {
+            let hp = hint as usize;
+            let dx = qx - dst_grid.xs[hp];
+            let dy = qy - dst_grid.ys[hp];
+            let dz = qz - dst_grid.zs[hp];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_pos = hint;
+            }
+        }
+        let tree = dst_tree.get_or_insert_with(|| {
+            Bvh3::build_from_soa(&dst_grid.xs, &dst_grid.ys, &dst_grid.zs)
+        });
+        return tree.nearest_with_bound(qx, qy, qz, best_d2, second_d2, best_pos, bvh_stack);
+    }
+
     match dst_grid.nearest_hinted(qx, qy, qz, max_dist_sq, hint) {
         GridNearest::Exact { best, second_d2 } => (best, second_d2),
         GridNearest::NeedFallback {
@@ -758,7 +788,7 @@ fn query_dst_nearest_full(
 #[allow(clippy::too_many_arguments)]
 fn run_gicp_centered(
     src_pn: &[PointNormal],
-    dst_pn: &[PointNormal],
+    dst_normals: &[[f32; 3]],
     dst_grid: &SpatialGrid3,
     dst_tree: &mut Option<Bvh3>,
     mut rot: [[f64; 3]; 3],
@@ -786,6 +816,7 @@ fn run_gicp_centered(
 
     let mut lambda = 1e-4_f64;
     let mut converged = false;
+    let mut last_step_moved = false;
     let mut iterations = 0usize;
     let mut prev_huber_clamped = false;
     scratch.nn_cache.fill(NnCache::EMPTY);
@@ -794,6 +825,7 @@ fn run_gicp_centered(
     for iter in 0..cfg.max_iterations {
         iterations = iter + 1;
         scratch.matches.clear();
+        last_step_moved = false;
 
         let mut h = [[0.0f64; 6]; 6];
         let mut g = [0.0f64; 6];
@@ -822,10 +854,10 @@ fn run_gicp_centered(
                     &mut bvh_stack,
                 ) {
                     spatial_hint = j;
-                    let dpn = dst_pn[j as usize];
-                    let rx = (dpn.p[0] as f64) - q[0];
-                    let ry = (dpn.p[1] as f64) - q[1];
-                    let rz = (dpn.p[2] as f64) - q[2];
+                    let ju = j as usize;
+                    let rx = (dst_grid.xs[ju] as f64) - q[0];
+                    let ry = (dst_grid.ys[ju] as f64) - q[1];
+                    let rz = (dst_grid.zs[ju] as f64) - q[2];
                     let d2 = rx * rx + ry * ry + rz * rz;
                     if d2 <= max_dist_sq {
                         matched_pairs += 1;
@@ -843,7 +875,7 @@ fn run_gicp_centered(
                             HUBER_FLOOR_M,
                             HUBER_FLOOR_SQ,
                             spn.n,
-                            dpn.n,
+                            dst_normals[ju],
                             &rot,
                             eps,
                             quarter_s,
@@ -882,10 +914,10 @@ fn run_gicp_centered(
                     &mut bvh_stack,
                 ) {
                     spatial_hint = j;
-                    let d = dst_pn[j as usize].p;
-                    let rx = (d[0] as f64) - q[0];
-                    let ry = (d[1] as f64) - q[1];
-                    let rz = (d[2] as f64) - q[2];
+                    let ju = j as usize;
+                    let rx = (dst_grid.xs[ju] as f64) - q[0];
+                    let ry = (dst_grid.ys[ju] as f64) - q[1];
+                    let rz = (dst_grid.zs[ju] as f64) - q[2];
                     let d2 = rx * rx + ry * ry + rz * rz;
                     if d2 <= max_dist_sq {
                         scratch.raw_pairs.push((i as u32, j, q, d2));
@@ -905,10 +937,10 @@ fn run_gicp_centered(
 
             // 2. Build 6x6 Gauss-Newton normal equations H * xi = g.
             for &(i, j, q, d2) in &scratch.raw_pairs {
-                let dpn = dst_pn[j as usize];
-                let rx = (dpn.p[0] as f64) - q[0];
-                let ry = (dpn.p[1] as f64) - q[1];
-                let rz = (dpn.p[2] as f64) - q[2];
+                let ju = j as usize;
+                let rx = (dst_grid.xs[ju] as f64) - q[0];
+                let ry = (dst_grid.ys[ju] as f64) - q[1];
+                let rz = (dst_grid.zs[ju] as f64) - q[2];
                 accumulate_gicp_pair(
                     i,
                     j,
@@ -920,7 +952,7 @@ fn run_gicp_centered(
                     huber_delta,
                     huber_delta_sq,
                     src_pn[i as usize].n,
-                    dpn.n,
+                    dst_normals[ju],
                     &rot,
                     eps,
                     quarter_s,
@@ -947,58 +979,72 @@ fn run_gicp_centered(
         // 3. Levenberg-Marquardt damped 6x6 Cholesky solve with backtracking.
         let mut accepted = false;
         let mut step_xi = [0.0f64; 6];
+        let mut tiny_stationary_step = false;
 
-        for _ in 0..6 {
-            let mut h_damped = h;
-            for k in 0..6 {
-                let diag_scale = h[k][k].abs().max(1e-6);
-                h_damped[k][k] += lambda * diag_scale;
-            }
+        if cost_before.is_finite() {
+            for attempt in 0..6 {
+                let mut h_damped = h;
+                for k in 0..6 {
+                    let diag_scale = h[k][k].abs().max(1e-6);
+                    h_damped[k][k] += lambda * diag_scale;
+                }
 
-            let Some(xi) = solve_cholesky_6x6(&h_damped, &g) else {
+                let Some(xi) = solve_cholesky_6x6(&h_damped, &g) else {
+                    lambda = (lambda * 10.0).min(1e8);
+                    continue;
+                };
+
+                let (r_delta, t_delta) = exp_se3(&xi);
+                let r_cand = orthonormalize_rotation(&mat3_mul(&r_delta, &rot));
+                let t_cand = vec3_add(mat3_vec(&r_delta, trans), t_delta);
+
+                let mut cost_after = 0.0f64;
+                for m in &scratch.matches {
+                    let si = m.src_idx as usize;
+                    let dj = m.dst_idx as usize;
+                    let sp = src_pn[si].p;
+                    let q = vec3_add(mat3_vec(&r_cand, vec3_f32_to_f64(sp)), t_cand);
+                    let rx = (dst_grid.xs[dj] as f64) - q[0];
+                    let ry = (dst_grid.ys[dj] as f64) - q[1];
+                    let rz = (dst_grid.zs[dj] as f64) - q[2];
+                    let v = scratch.src_rot_n[si];
+                    let u = dst_normals[dj];
+                    let ur = (u[0] as f64) * rx + (u[1] as f64) * ry + (u[2] as f64) * rz;
+                    let vr = (v[0] as f64) * rx + (v[1] as f64) * ry + (v[2] as f64) * rz;
+                    let epr = ur + vr;
+                    let emr = ur - vr;
+                    let d2 = rx * rx + ry * ry + rz * rz;
+                    cost_after += m.alpha * d2 + m.kp * epr * epr + m.km * emr * emr;
+                }
+
+                let rot_step = sqrt_f64(xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2]);
+                let trans_step = sqrt_f64(xi[3] * xi[3] + xi[4] * xi[4] + xi[5] * xi[5]);
+
+                if cost_after.is_finite() && cost_after <= cost_before * (1.0 + 1e-12) {
+                    rot = r_cand;
+                    trans = t_cand;
+                    step_xi = xi;
+                    lambda = (lambda * 0.3).max(1e-7);
+                    accepted = true;
+                    break;
+                }
+                if attempt == 0
+                    && lambda <= 1.0
+                    && cost_after.is_finite()
+                    && rot_step < tol
+                    && trans_step < tol
+                {
+                    tiny_stationary_step = true;
+                }
                 lambda = (lambda * 10.0).min(1e8);
-                continue;
-            };
-
-            let (r_delta, t_delta) = exp_se3(&xi);
-            let r_cand = orthonormalize_rotation(&mat3_mul(&r_delta, &rot));
-            let t_cand = vec3_add(mat3_vec(&r_delta, trans), t_delta);
-
-            let mut cost_after = 0.0f64;
-            for m in &scratch.matches {
-                let si = m.src_idx as usize;
-                let sp = src_pn[si].p;
-                let dpn = dst_pn[m.dst_idx as usize];
-                let q = vec3_add(mat3_vec(&r_cand, vec3_f32_to_f64(sp)), t_cand);
-                let rx = (dpn.p[0] as f64) - q[0];
-                let ry = (dpn.p[1] as f64) - q[1];
-                let rz = (dpn.p[2] as f64) - q[2];
-                let v = scratch.src_rot_n[si];
-                let u = dpn.n;
-                let ur = (u[0] as f64) * rx + (u[1] as f64) * ry + (u[2] as f64) * rz;
-                let vr = (v[0] as f64) * rx + (v[1] as f64) * ry + (v[2] as f64) * rz;
-                let epr = ur + vr;
-                let emr = ur - vr;
-                let d2 = rx * rx + ry * ry + rz * rz;
-                cost_after += (m.alpha as f64) * d2
-                    + (m.kp as f64) * epr * epr
-                    + (m.km as f64) * emr * emr;
             }
-
-            if cost_after.is_finite() && cost_after <= cost_before * (1.0 + 1e-12) {
-                rot = r_cand;
-                trans = t_cand;
-                step_xi = xi;
-                lambda = (lambda * 0.3).max(1e-7);
-                accepted = true;
-                break;
-            }
-            lambda = (lambda * 10.0).min(1e8);
         }
 
         if !accepted {
-            // Local minimum reached on current correspondence set; pose did not change.
-            converged = true;
+            // Only report convergence when the initial undamped/lightly-damped step norm
+            // was already below `convergence_tol` with finite cost; rejected non-improving
+            // or non-finite LM attempts are non-convergent.
+            converged = tiny_stationary_step;
             break;
         }
 
@@ -1006,6 +1052,7 @@ fn run_gicp_centered(
             sqrt_f64(step_xi[0] * step_xi[0] + step_xi[1] * step_xi[1] + step_xi[2] * step_xi[2]);
         let trans_step =
             sqrt_f64(step_xi[3] * step_xi[3] + step_xi[4] * step_xi[4] + step_xi[5] * step_xi[5]);
+        last_step_moved = rot_step > 0.0 || trans_step > 0.0;
         if rot_step < tol && trans_step < tol {
             converged = true;
             break;
@@ -1013,29 +1060,28 @@ fn run_gicp_centered(
     }
 
     // Compute final Euclidean correspondence RMSE, median distance, and median point-to-plane residual.
-    // When converged (either pose did not move or step < convergence_tol), reuse `nn_cache` directly
-    // to avoid a redundant full-cloud NN pass.
+    // Reuse `nn_cache` directly only if the final iteration left the pose unchanged; after any
+    // accepted nonzero step, re-query via `query_dst_nearest_cached` (Elkan-certified O(1) for
+    // nearly all points) so Voronoi bisector crossings never leave stale correspondences.
     scratch.d2_scratch.clear();
     scratch.p2pl_scratch.clear();
     let mut sq_sum = 0.0f64;
     let mut count = 0usize;
-    if converged {
+    if !last_step_moved {
         for (i, spn) in src_pn.iter().enumerate() {
             let j = scratch.nn_cache[i].idx;
             if j == BVH_NONE {
                 continue;
             }
+            let ju = j as usize;
             let q = vec3_add(mat3_vec(&rot, vec3_f32_to_f64(spn.p)), trans);
-            let dpn = dst_pn[j as usize];
-            let rx = (dpn.p[0] as f64) - q[0];
-            let ry = (dpn.p[1] as f64) - q[1];
-            let rz = (dpn.p[2] as f64) - q[2];
+            let rx = (dst_grid.xs[ju] as f64) - q[0];
+            let ry = (dst_grid.ys[ju] as f64) - q[1];
+            let rz = (dst_grid.zs[ju] as f64) - q[2];
             let d2 = rx * rx + ry * ry + rz * rz;
             if d2 <= max_dist_sq {
-                let p2pl = (rx * (dpn.n[0] as f64)
-                    + ry * (dpn.n[1] as f64)
-                    + rz * (dpn.n[2] as f64))
-                .abs();
+                let dn = dst_normals[ju];
+                let p2pl = (rx * (dn[0] as f64) + ry * (dn[1] as f64) + rz * (dn[2] as f64)).abs();
                 sq_sum += d2;
                 scratch.d2_scratch.push(d2);
                 scratch.p2pl_scratch.push(p2pl);
@@ -1058,16 +1104,15 @@ fn run_gicp_centered(
                 &mut bvh_stack,
             ) {
                 spatial_hint = j;
-                let dpn = dst_pn[j as usize];
-                let rx = (dpn.p[0] as f64) - q[0];
-                let ry = (dpn.p[1] as f64) - q[1];
-                let rz = (dpn.p[2] as f64) - q[2];
+                let ju = j as usize;
+                let rx = (dst_grid.xs[ju] as f64) - q[0];
+                let ry = (dst_grid.ys[ju] as f64) - q[1];
+                let rz = (dst_grid.zs[ju] as f64) - q[2];
                 let d2 = rx * rx + ry * ry + rz * rz;
                 if d2 <= max_dist_sq {
-                    let p2pl = (rx * (dpn.n[0] as f64)
-                        + ry * (dpn.n[1] as f64)
-                        + rz * (dpn.n[2] as f64))
-                    .abs();
+                    let dn = dst_normals[ju];
+                    let p2pl =
+                        (rx * (dn[0] as f64) + ry * (dn[1] as f64) + rz * (dn[2] as f64)).abs();
                     sq_sum += d2;
                     scratch.d2_scratch.push(d2);
                     scratch.p2pl_scratch.push(p2pl);
@@ -1117,6 +1162,7 @@ pub fn fit_trunk_caliper(
     }
 
     const SLICE_STEP_M: f64 = 0.05;
+    const MAX_CALIPER_SLICES: usize = 4_096;
     const MIN_SLICE_INLIERS: usize = 6;
     const MIN_RADIUS_M: f64 = 0.005;
     const MAX_RADIUS_M: f64 = 1.50;
@@ -1124,10 +1170,26 @@ pub fn fit_trunk_caliper(
     const MAX_SLICE_RMSE_M: f64 = 0.025;
     const MIN_ARC_SPAN_RAD: f64 = 0.60;
 
-    let z_lo = z_min_m as f64;
-    let z_hi = z_max_m as f64;
+    let z_lo = f64::from(z_min_m);
+    let z_hi = f64::from(z_max_m);
     let span = z_hi - z_lo;
-    let n_slices = (floor_f64(span / SLICE_STEP_M) as usize).max(1);
+    if !span.is_finite() || span <= 0.0 {
+        return Err(Error::InvalidParameter(
+            "z_min_m and z_max_m must be finite with z_max_m > z_min_m",
+        ));
+    }
+    // Scale the slice-count floor epsilon with f32 boundary rounding so decimal spans like
+    // default 0.15..0.90 (`14.9999994`) yield all 15 slices cleanly without overshooting.
+    let slice_eps =
+        (4.0 * f64::from(f32::EPSILON) * z_lo.abs().max(z_hi.abs()).max(1.0) / SLICE_STEP_M)
+            .clamp(1e-9, 1e-3);
+    let n_slices_f = floor_f64(span / SLICE_STEP_M + slice_eps);
+    if !n_slices_f.is_finite() || n_slices_f > (MAX_CALIPER_SLICES as f64) {
+        return Err(Error::InvalidParameter(
+            "trunk z span exceeds maximum supported range",
+        ));
+    }
+    let n_slices = (n_slices_f as usize).max(1);
     let actual_step = if n_slices == 1 && span < SLICE_STEP_M {
         span
     } else {
@@ -1135,8 +1197,12 @@ pub fn fit_trunk_caliper(
     };
     let inv_step = 1.0 / actual_step;
 
-    // Pass 1: count valid stem-band points per slice in a single flat counting buffer.
-    let mut counts = vec![0usize; n_slices];
+    // Pass 1: count valid stem-band points per slice in a fallibly-reserved flat buffer.
+    let mut counts = Vec::new();
+    counts
+        .try_reserve_exact(n_slices)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
+    counts.resize(n_slices, 0usize);
     let mut total_band = 0usize;
     for &p in points {
         if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
@@ -1146,7 +1212,7 @@ pub fn fit_trunk_caliper(
             continue;
         }
         total_band += 1;
-        let z = p[2] as f64;
+        let z = f64::from(p[2]);
         let mut idx = ((z - z_lo) * inv_step) as usize;
         if idx >= n_slices {
             if z <= z_hi + 1e-6 {
@@ -1163,7 +1229,10 @@ pub fn fit_trunk_caliper(
     }
 
     // Build prefix-sum slice offsets and populate a single flat point buffer.
-    let mut offsets = Vec::with_capacity(n_slices + 1);
+    let mut offsets = Vec::new();
+    offsets
+        .try_reserve_exact(n_slices + 1)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
     let mut running = 0usize;
     offsets.push(0);
     for &c in &counts {
@@ -1171,8 +1240,16 @@ pub fn fit_trunk_caliper(
         offsets.push(running);
     }
 
-    let mut flat_pts = vec![[0.0f64; 2]; running];
-    let mut cursors = offsets[..n_slices].to_vec();
+    let mut flat_pts = Vec::new();
+    flat_pts
+        .try_reserve_exact(running)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
+    flat_pts.resize(running, [0.0f64; 2]);
+    let mut cursors = Vec::new();
+    cursors
+        .try_reserve_exact(n_slices)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
+    cursors.extend_from_slice(&offsets[..n_slices]);
     for &p in points {
         if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             continue;
@@ -1180,7 +1257,7 @@ pub fn fit_trunk_caliper(
         if p[2] < z_min_m || p[2] > z_max_m {
             continue;
         }
-        let z = p[2] as f64;
+        let z = f64::from(p[2]);
         let mut idx = ((z - z_lo) * inv_step) as usize;
         if idx >= n_slices {
             if z <= z_hi + 1e-6 {
@@ -1190,7 +1267,7 @@ pub fn fit_trunk_caliper(
             }
         }
         let dst_pos = cursors[idx];
-        flat_pts[dst_pos] = [p[0] as f64, p[1] as f64];
+        flat_pts[dst_pos] = [f64::from(p[0]), f64::from(p[1])];
         cursors[idx] = dst_pos + 1;
     }
 
@@ -1202,7 +1279,9 @@ pub fn fit_trunk_caliper(
         inlier_count: usize,
     }
 
-    let mut fits: Vec<SliceFit> = Vec::with_capacity(n_slices);
+    let mut fits: Vec<SliceFit> = Vec::new();
+    fits.try_reserve_exact(n_slices)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
     let mut inliers_buf: Vec<[f64; 2]> = Vec::new();
     let mut angles_buf: Vec<f64> = Vec::new();
 
@@ -1256,8 +1335,17 @@ pub fn fit_trunk_caliper(
             continue;
         }
 
-        // Refine algebraically fitted circle with a few damped geometric Gauss-Newton steps.
-        (cx, cy, radius) = refine_circle_geometric(&inliers_buf, cx, cy, radius);
+        // Refine algebraically fitted circle with a few damped geometric Gauss-Newton steps
+        // and re-verify fitted radius bounds so a diverging GN step cannot emit an invalid caliper.
+        (cx, cy, radius) =
+            refine_circle_geometric(&inliers_buf, cx, cy, radius, MIN_RADIUS_M, MAX_RADIUS_M);
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !radius.is_finite()
+            || !(MIN_RADIUS_M..=MAX_RADIUS_M).contains(&radius)
+        {
+            continue;
+        }
 
         // Re-collect inliers against the refined circle using squared-radius rejection first.
         let r2_lo = (radius - RANSAC_INLIER_TOL_M).max(0.0);
@@ -1331,19 +1419,37 @@ pub fn fit_trunk_caliper(
                     && r2.is_finite()
                     && (MIN_RADIUS_M..=MAX_RADIUS_M).contains(&r2)
                 {
-                    let (fcx, fcy, fr) = refine_circle_geometric(&inliers_buf, cx2, cy2, r2);
-                    let mut sq_sum2 = 0.0f64;
-                    for &p in &inliers_buf {
-                        let dx = p[0] - fcx;
-                        let dy = p[1] - fcy;
-                        let res = sqrt_f64(dx * dx + dy * dy) - fr;
-                        sq_sum2 += res * res;
-                    }
-                    if sq_sum2 <= sq_sum * 1.05 {
-                        cx = fcx;
-                        cy = fcy;
-                        radius = fr;
-                        sq_sum = sq_sum2;
+                    let (fcx, fcy, fr) = refine_circle_geometric(
+                        &inliers_buf,
+                        cx2,
+                        cy2,
+                        r2,
+                        MIN_RADIUS_M,
+                        MAX_RADIUS_M,
+                    );
+                    if fcx.is_finite()
+                        && fcy.is_finite()
+                        && fr.is_finite()
+                        && (MIN_RADIUS_M..=MAX_RADIUS_M).contains(&fr)
+                    {
+                        let mut sq_sum2 = 0.0f64;
+                        for &p in &inliers_buf {
+                            let dx = p[0] - fcx;
+                            let dy = p[1] - fcy;
+                            let res = sqrt_f64(dx * dx + dy * dy) - fr;
+                            sq_sum2 += res * res;
+                        }
+                        let max_sq_sum =
+                            (MAX_SLICE_RMSE_M * MAX_SLICE_RMSE_M) * (inliers_buf.len() as f64);
+                        if sq_sum2.is_finite()
+                            && sq_sum2 <= sq_sum * 1.05
+                            && sq_sum2 <= max_sq_sum
+                        {
+                            cx = fcx;
+                            cy = fcy;
+                            radius = fr;
+                            sq_sum = sq_sum2;
+                        }
                     }
                 }
             }
@@ -1436,6 +1542,11 @@ fn validate_gicp_inputs(
     if src.len() < 3 || dst.len() < 3 {
         return Err(Error::InsufficientPoints);
     }
+    if (src.len() as u64) >= (BVH_NONE as u64) || (dst.len() as u64) >= (BVH_NONE as u64) {
+        return Err(Error::InvalidParameter(
+            "point cloud exceeds u32 index limit",
+        ));
+    }
     if cfg.max_iterations == 0 {
         return Err(Error::InvalidParameter("max_iterations must be > 0"));
     }
@@ -1444,9 +1555,9 @@ fn validate_gicp_inputs(
             "max_correspondence_dist_m must be finite and > 0",
         ));
     }
-    if !cfg.epsilon.is_finite() || cfg.epsilon <= 0.0 || cfg.epsilon > 1.0 {
+    if !cfg.epsilon.is_finite() || !(1e-6..1.0).contains(&cfg.epsilon) {
         return Err(Error::InvalidParameter(
-            "epsilon must be finite and in (0, 1]",
+            "epsilon must be finite and in [1e-6, 1.0)",
         ));
     }
     if !cfg.convergence_tol.is_finite() || cfg.convergence_tol < 0.0 {
@@ -1520,7 +1631,7 @@ struct Bvh3 {
     xs: Vec<f32>,
     ys: Vec<f32>,
     zs: Vec<f32>,
-    /// Index of each leaf point back into the owning `SpatialGrid3` / `dst_pn` order.
+    /// Index of each leaf point back into the owning `SpatialGrid3` order.
     grid_idx: Vec<u32>,
 }
 
@@ -1801,7 +1912,118 @@ impl Bvh3 {
             }
         }
     }
+
+    /// Exact k-NN search over BVH leaves for outlier-skewed clouds where a uniform grid cell
+    /// collapses `> MAX_GRID_CELL_POINTS` points.
+    #[allow(clippy::too_many_arguments)]
+    fn knn(
+        &self,
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        k: usize,
+        idxs: &mut [u32],
+        dists: &mut [f32],
+        stack: &mut [(u32, f32); 32],
+    ) -> usize {
+        if self.nodes.is_empty() || k == 0 {
+            return 0;
+        }
+        let mut filled = 0usize;
+        let mut worst_d2 = f32::INFINITY;
+        let mut sp = 0usize;
+        let mut cur = 0u32;
+
+        loop {
+            let node = &self.nodes[cur as usize];
+            if node.count != 0 {
+                let start = node.offset as usize;
+                let end = start + (node.count as usize);
+                let xs = &self.xs[start..end];
+                let ys = &self.ys[start..end];
+                let zs = &self.zs[start..end];
+                let mut off = 0usize;
+                if filled < k {
+                    let take = (k - filled).min(xs.len());
+                    while off < take {
+                        let dx = xs[off] - qx;
+                        let dy = ys[off] - qy;
+                        let dz = zs[off] - qz;
+                        dists[filled] = dx * dx + dy * dy + dz * dz;
+                        idxs[filled] = (start + off) as u32;
+                        filled += 1;
+                        off += 1;
+                    }
+                    if filled == k {
+                        heapify_max_slice(dists, idxs, k);
+                        worst_d2 = dists[0];
+                    }
+                }
+                if filled == k {
+                    if worst_d2 == 0.0 {
+                        return k;
+                    }
+                    let mut w = worst_d2;
+                    while off < xs.len() {
+                        let dx = xs[off] - qx;
+                        let dy = ys[off] - qy;
+                        let dz = zs[off] - qz;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < w {
+                            dists[0] = d2;
+                            idxs[0] = (start + off) as u32;
+                            sift_down_max_slice(dists, idxs, k, 0);
+                            w = dists[0];
+                            if w == 0.0 {
+                                return k;
+                            }
+                        }
+                        off += 1;
+                    }
+                    worst_d2 = w;
+                }
+            } else {
+                let left_idx = cur + 1;
+                let right_idx = node.offset;
+                let ln = &self.nodes[left_idx as usize];
+                let rn = &self.nodes[right_idx as usize];
+                let dl = aabb_dist_sq(qx, qy, qz, &ln.bmin, &ln.bmax);
+                let dr = aabb_dist_sq(qx, qy, qz, &rn.bmin, &rn.bmax);
+
+                let (near_idx, near_d2, far_idx, far_d2) = if dl <= dr {
+                    (left_idx, dl, right_idx, dr)
+                } else {
+                    (right_idx, dr, left_idx, dl)
+                };
+
+                if filled < k || near_d2 < worst_d2 {
+                    if (filled < k || far_d2 < worst_d2) && sp < stack.len() {
+                        stack[sp] = (far_idx, far_d2);
+                        sp += 1;
+                    }
+                    cur = near_idx;
+                    continue;
+                }
+            }
+
+            loop {
+                if sp == 0 {
+                    return filled;
+                }
+                sp -= 1;
+                let (next_idx, min_d2) = stack[sp];
+                if filled < k || min_d2 < worst_d2 {
+                    cur = next_idx;
+                    break;
+                }
+            }
+        }
+    }
 }
+
+/// Maximum points in a single `SpatialGrid3` cell before falling back to `Bvh3`
+/// for k-NN normal estimation and 1-NN queries (avoids quadratic scans under global outliers).
+const MAX_GRID_CELL_POINTS: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Uniform 3D Spatial Grid for Exact k-NN Normals and O(1)+Bitmask 1-NN Search
@@ -1899,6 +2121,8 @@ struct SpatialGrid3 {
     bmax: [f32; 3],
     h: f32,
     inv_h: f32,
+    eps_wall: f32,
+    max_cell_len: usize,
     nx: usize,
     ny: usize,
     nz: usize,
@@ -1969,10 +2193,28 @@ fn choose_spatial_grid_dims(
 }
 
 impl SpatialGrid3 {
-    fn build_from_aos(pts: &[[f32; 3]], bmin: [f32; 3], bmax: [f32; 3], k: usize) -> Self {
+    fn build_from_aos(
+        pts: &[[f32; 3]],
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+        k: usize,
+    ) -> Result<Self, Error> {
         let n = pts.len();
+        if (n as u64) >= (BVH_NONE as u64) {
+            return Err(Error::InvalidParameter(
+                "point cloud exceeds u32 index limit",
+            ));
+        }
         let (h, nx, ny, nz) = choose_spatial_grid_dims(bmin, bmax, n, k);
         let inv_h = 1.0 / h;
+        let max_abs_coord = bmin[0]
+            .abs()
+            .max(bmax[0].abs())
+            .max(bmin[1].abs())
+            .max(bmax[1].abs())
+            .max(bmin[2].abs())
+            .max(bmax[2].abs());
+        let eps_wall = (1e-5 * h).max(4.0 * f32::EPSILON * max_abs_coord);
         let total_cells = nx * ny * nz;
 
         let mut counts = vec![0u32; total_cells];
@@ -2024,6 +2266,7 @@ impl SpatialGrid3 {
         let mut nbr_mask = vec![0u32; total_cells];
         let mut cell_to_occ = vec![BVH_NONE; total_cells];
         let mut z_occ_offsets = Vec::with_capacity(nz + 1);
+        let mut max_cell_len = 0usize;
         z_occ_offsets.push(0);
         for cz in 0..nz {
             let z_off = cz * ny;
@@ -2035,6 +2278,10 @@ impl SpatialGrid3 {
                     let e = offsets[cell + 1] as usize;
                     if s == e {
                         continue;
+                    }
+                    let cell_len = e - s;
+                    if cell_len > max_cell_len {
+                        max_cell_len = cell_len;
                     }
                     let mut cmin = [xs[s], ys[s], zs[s]];
                     let mut cmax = cmin;
@@ -2094,11 +2341,13 @@ impl SpatialGrid3 {
             z_occ_offsets.push(occ_cells.len() as u32);
         }
 
-        Self {
+        Ok(Self {
             bmin,
             bmax,
             h,
             inv_h,
+            eps_wall,
+            max_cell_len,
             nx,
             ny,
             nz,
@@ -2111,7 +2360,7 @@ impl SpatialGrid3 {
             xs,
             ys,
             zs,
-        }
+        })
     }
 
     #[inline(always)]
@@ -2228,7 +2477,7 @@ impl SpatialGrid3 {
             );
         }
         let h = self.h;
-        let eps_wall = 1e-5 * h;
+        let eps_wall = self.eps_wall.max(4.0 * f32::EPSILON * qz.abs());
         let cz0 = (((qz - self.bmin[2]) * self.inv_h).max(0.0) as usize).min(nz - 1);
 
         // Scan query's own Z-slice first.
@@ -2395,7 +2644,7 @@ impl SpatialGrid3 {
 
         // Conservative distances to own cell walls (guarding f32 cell-boundary rounding).
         let h = self.h;
-        let eps_wall = 1e-5 * h;
+        let eps_wall = self.eps_wall;
         let dx_lo = if cx == 0 {
             f32::INFINITY
         } else {
@@ -2489,7 +2738,7 @@ impl SpatialGrid3 {
         }
 
         // Certify against the outer 3x3x3 boundary.
-        let h_safe = h - eps_wall;
+        let h_safe = (h - eps_wall).max(0.0);
         let rx_lo = if cx <= 1 { f32::INFINITY } else { dx_lo + h_safe };
         let rx_hi = if cx + 2 >= self.nx {
             f32::INFINITY
@@ -2543,8 +2792,9 @@ impl SpatialGrid3 {
 
     /// Compute exact k-NN unit surface normals in grid order using per-cell 3D bitmask
     /// pruning (center cell first, then Manhattan-ordered non-empty neighbors), tight-AABB
-    /// `occ_cells` fallback for sparse/outlier points, and fast trig-free `f32` eigen-solve.
-    fn compute_unit_normals(&self, k: usize) -> Vec<[f32; 3]> {
+    /// `occ_cells` fallback for sparse/outlier points, `Bvh3` fallback when any cell
+    /// collapses `> MAX_GRID_CELL_POINTS` points, and fast trig-free `f32` eigen-solve.
+    fn compute_unit_normals(&self, k: usize, fallback_tree: &mut Option<Bvh3>) -> Vec<[f32; 3]> {
         let n = self.xs.len();
         let mut normals = vec![[0.0f32; 3]; n];
         if n < 3 || k < 3 {
@@ -2577,6 +2827,30 @@ impl SpatialGrid3 {
             (&mut heap_idxs_vec[..k], &mut heap_dists_vec[..k])
         };
 
+        // Guard against outlier-skewed clouds where `max_extent / 64` collapses a dense cluster
+        // into a single oversized cell: switch to O(N log N) exact BVH k-NN and retain the BVH.
+        if self.max_cell_len > MAX_GRID_CELL_POINTS {
+            let tree = fallback_tree
+                .get_or_insert_with(|| Bvh3::build_from_soa(&self.xs, &self.ys, &self.zs));
+            let mut bvh_stack = [(0u32, 0.0f32); 32];
+            for leaf_i in 0..tree.xs.len() {
+                let qx = tree.xs[leaf_i];
+                let qy = tree.ys[leaf_i];
+                let qz = tree.zs[leaf_i];
+                let filled = tree.knn(qx, qy, qz, k, idxs_buf, dists_buf, &mut bvh_stack);
+                normals[tree.grid_idx[leaf_i] as usize] = unit_normal_from_neighbors_soa(
+                    &tree.xs,
+                    &tree.ys,
+                    &tree.zs,
+                    qx,
+                    qy,
+                    qz,
+                    &idxs_buf[..filled],
+                );
+            }
+            return normals;
+        }
+
         let mut d2_buf = [0.0f32; 64];
         // Pre-unpacked tight-AABB 3x3x3 non-empty neighbor cells for the current occupied cell.
         let mut nbrs1 = [(0u32, 0u32, [0.0f32; 3], [0.0f32; 3]); 26];
@@ -2585,8 +2859,8 @@ impl SpatialGrid3 {
         let ny = self.ny;
         let nz = self.nz;
         let h = self.h;
-        let eps_wall = 1e-5 * h;
-        let h_safe = h - eps_wall;
+        let eps_wall = self.eps_wall;
+        let h_safe = (h - eps_wall).max(0.0);
         let bmin = self.bmin;
 
         for oc in &self.occ_cells {
@@ -2994,9 +3268,10 @@ fn build_point_normals_from_grid(
     bmin: [f32; 3],
     bmax: [f32; 3],
     k: usize,
-) -> Vec<PointNormal> {
-    let grid = SpatialGrid3::build_from_aos(pts_centered, bmin, bmax, k);
-    let normals = grid.compute_unit_normals(k);
+) -> Result<Vec<PointNormal>, Error> {
+    let grid = SpatialGrid3::build_from_aos(pts_centered, bmin, bmax, k)?;
+    let mut src_tree: Option<Bvh3> = None;
+    let normals = grid.compute_unit_normals(k, &mut src_tree);
     let n = grid.xs.len();
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -3005,7 +3280,7 @@ fn build_point_normals_from_grid(
             n: normals[i],
         });
     }
-    out
+    Ok(out)
 }
 
 #[inline(always)]
@@ -3737,6 +4012,8 @@ fn refine_circle_geometric(
     mut cx: f64,
     mut cy: f64,
     mut r: f64,
+    min_r: f64,
+    max_r: f64,
 ) -> (f64, f64, f64) {
     let mut sse = f64::INFINITY;
     let mut lambda = 1e-4_f64;
@@ -3796,7 +4073,7 @@ fn refine_circle_geometric(
         let ncx = cx + step0;
         let ncy = cy + step1;
         let nr = r + step2;
-        if !ncx.is_finite() || !ncy.is_finite() || !nr.is_finite() || nr <= 1e-4 {
+        if !ncx.is_finite() || !ncy.is_finite() || !nr.is_finite() || nr < min_r || nr > max_r {
             lambda *= 10.0;
             continue;
         }
@@ -3861,6 +4138,31 @@ fn splitmix_next(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+fn median_f32_inplace(vals: &mut [f32]) -> f64 {
+    let n = vals.len();
+    debug_assert!(n > 0);
+    let mid = n / 2;
+    vals.select_nth_unstable_by(mid, f32::total_cmp);
+    if n % 2 == 1 {
+        f64::from(vals[mid])
+    } else {
+        let upper = f64::from(vals[mid]);
+        let lower = f64::from(
+            vals[..mid]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, |acc, v| if v > acc { v } else { acc }),
+        );
+        0.5 * (lower + upper)
+    }
+}
+
+fn median_f32_slice(vals: &[f32], buf: &mut Vec<f32>) -> f64 {
+    buf.clear();
+    buf.extend_from_slice(vals);
+    median_f32_inplace(buf)
 }
 
 fn median_f64_inplace(vals: &mut [f64]) -> f64 {
@@ -4165,7 +4467,7 @@ mod tests {
             pts.push(p);
         }
 
-        let grid = SpatialGrid3::build_from_aos(&pts, bmin, bmax, 12);
+        let grid = SpatialGrid3::build_from_aos(&pts, bmin, bmax, 12).expect("grid build");
         let mut tree: Option<Bvh3> = None;
         let mut stack = [(0u32, 0.0f32); 32];
 
@@ -4233,6 +4535,145 @@ mod tests {
                     (None, None) => {}
                     (g, b) => panic!("step {step} query {qi}: mismatch got={g:?} brute={b:?}"),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bvh_knn_fallback_matches_bruteforce_on_outlier_skewed_cloud() {
+        let mut state = 0xCAFE_BABE_1234_5678_u64;
+        let mut pts = Vec::with_capacity(401);
+        for _ in 0..400 {
+            let theta = ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * (TAU as f32);
+            let z = ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 0.8;
+            pts.push([0.06 * libm::cosf(theta), 0.06 * libm::sinf(theta), z]);
+        }
+        // Extreme outlier collapses all 400 trunk points into a single cell (> MAX_GRID_CELL_POINTS).
+        pts.push([10_000.0, -5_000.0, 2_000.0]);
+
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for &p in &pts {
+            for a in 0..3 {
+                if p[a] < bmin[a] {
+                    bmin[a] = p[a];
+                }
+                if p[a] > bmax[a] {
+                    bmax[a] = p[a];
+                }
+            }
+        }
+
+        let grid = SpatialGrid3::build_from_aos(&pts, bmin, bmax, 12).expect("grid build");
+        assert!(
+            grid.max_cell_len > MAX_GRID_CELL_POINTS,
+            "expected outlier to collapse cluster into > {MAX_GRID_CELL_POINTS} pts cell, got {}",
+            grid.max_cell_len
+        );
+
+        let mut tree: Option<Bvh3> = None;
+        let normals = grid.compute_unit_normals(12, &mut tree);
+        assert!(tree.is_some(), "expected lazy Bvh3 build on oversized cell");
+
+        // Verify BVH k-NN distances match brute-force k-NN for every 10th point.
+        let bvh = tree.as_ref().unwrap();
+        let mut idxs = [0u32; 12];
+        let mut dists = [0.0f32; 12];
+        let mut stack = [(0u32, 0.0f32); 32];
+        for i in (0..bvh.xs.len()).step_by(10) {
+            let qx = bvh.xs[i];
+            let qy = bvh.ys[i];
+            let qz = bvh.zs[i];
+            let filled = bvh.knn(qx, qy, qz, 12, &mut idxs, &mut dists, &mut stack);
+            assert_eq!(filled, 12);
+            let mut got_d2: Vec<f32> = dists[..filled].to_vec();
+            got_d2.sort_unstable_by(f32::total_cmp);
+
+            let mut brute_d2: Vec<f32> = (0..bvh.xs.len())
+                .map(|j| {
+                    let dx = bvh.xs[j] - qx;
+                    let dy = bvh.ys[j] - qy;
+                    let dz = bvh.zs[j] - qz;
+                    dx * dx + dy * dy + dz * dz
+                })
+                .collect();
+            brute_d2.sort_unstable_by(f32::total_cmp);
+            for k in 0..12 {
+                assert!(
+                    (got_d2[k] - brute_d2[k]).abs() <= 1e-5 * brute_d2[k].max(1.0),
+                    "point {i} nbr {k}: got {} vs brute {}",
+                    got_d2[k],
+                    brute_d2[k]
+                );
+            }
+            let n = normals[bvh.grid_idx[i] as usize];
+            let n_norm = sqrt_f32(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            assert!(n_norm <= 1.0 + 1e-5);
+        }
+    }
+
+    #[test]
+    fn spatial_grid_large_coordinate_ulp_wall_guard_matches_bruteforce() {
+        // Large orchard-scale coordinates where fixed 1e-5 * h could fall below f32 ULP error.
+        let base = [100_000.0f32, -80_000.0f32, 1_500.0f32];
+        let mut state = 0xFEED_FACE_0102_0304_u64;
+        let mut pts = Vec::with_capacity(200);
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for _ in 0..200 {
+            let p = [
+                base[0] + ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 2.0,
+                base[1] + ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 2.0,
+                base[2] + ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 2.0,
+            ];
+            for a in 0..3 {
+                if p[a] < bmin[a] {
+                    bmin[a] = p[a];
+                }
+                if p[a] > bmax[a] {
+                    bmax[a] = p[a];
+                }
+            }
+            pts.push(p);
+        }
+
+        let grid = SpatialGrid3::build_from_aos(&pts, bmin, bmax, 12).expect("grid build");
+        assert!(grid.eps_wall >= 4.0 * f32::EPSILON * 100_000.0);
+
+        let mut tree: Option<Bvh3> = None;
+        let mut stack = [(0u32, 0.0f32); 32];
+        for qi in 0..100 {
+            // Query right on cell wall boundaries.
+            let qx = bmin[0] + ((qi % grid.nx) as f32) * grid.h;
+            let qy = bmin[1] + (((qi / 3) % grid.ny) as f32) * grid.h;
+            let qz = bmin[2] + (((qi / 7) % grid.nz) as f32) * grid.h;
+            let (got, _) = query_dst_nearest_full(&grid, &mut tree, qx, qy, qz, 1.0, BVH_NONE, &mut stack);
+            let mut brute_d2 = 1.0f32;
+            let mut brute_idx = None;
+            for i in 0..grid.xs.len() {
+                let dx = grid.xs[i] - qx;
+                let dy = grid.ys[i] - qy;
+                let dz = grid.zs[i] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < brute_d2 {
+                    brute_d2 = d2;
+                    brute_idx = Some(i as u32);
+                }
+            }
+            match (got, brute_idx) {
+                (Some(g), Some(_)) => {
+                    let gi = g as usize;
+                    let dx = grid.xs[gi] - qx;
+                    let dy = grid.ys[gi] - qy;
+                    let dz = grid.zs[gi] - qz;
+                    let gd2 = dx * dx + dy * dy + dz * dz;
+                    assert!(
+                        (gd2 - brute_d2).abs() <= 1e-4,
+                        "large-coord query {qi}: got d2={gd2} vs brute d2={brute_d2}"
+                    );
+                }
+                (None, None) => {}
+                (g, b) => panic!("large-coord query {qi}: mismatch got={g:?} brute={b:?}"),
             }
         }
     }

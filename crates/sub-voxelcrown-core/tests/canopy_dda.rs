@@ -88,8 +88,11 @@ fn generate_analytical_porous_crown(
         }
     }
 
-    // Stratified jittered sampling inside each solid lobe (spacing ~0.022 m).
-    let step = 0.022_f32;
+    // Dense stratified TLS-grade sampling inside each solid lobe (spacing 0.012 m with ±2.4 mm
+    // range jitter) so `adaptive_voxel_size(&points)` clamps cleanly to `MIN_ADAPTIVE_VOXEL_M`
+    // (`0.02 m`) and is passed directly to `SparseBrickGrid::from_points` (matching CLI & README
+    // with zero `2x` scaling workaround).
+    let step = 0.012_f32;
     let mut points = Vec::new();
     for &(c, r) in &spheres {
         let n = (r / step).ceil() as i32;
@@ -100,9 +103,9 @@ fn generate_analytical_porous_crown(
                 let dy = iy as f32 * step;
                 for ix in -n..=n {
                     let dx = ix as f32 * step;
-                    let px = dx + rng.next_signed_f32() * (0.30 * step);
-                    let py = dy + rng.next_signed_f32() * (0.30 * step);
-                    let pz = dz + rng.next_signed_f32() * (0.30 * step);
+                    let px = dx + rng.next_signed_f32() * (0.20 * step);
+                    let py = dy + rng.next_signed_f32() * (0.20 * step);
+                    let pz = dz + rng.next_signed_f32() * (0.20 * step);
                     if px * px + py * py + pz * pz <= r2 {
                         points.push([c[0] + px, c[1] + py, c[2] + pz]);
                     }
@@ -117,7 +120,8 @@ fn generate_analytical_porous_crown(
 #[test]
 fn pmc12670177_effective_volume_accuracy_and_overestimation_reduction() {
     // Multi-size, multi-porosity synthetic porous tree crowns (40%..=70% internal air voids)
-    // with exact analytical solid foliage volume.
+    // with exact analytical solid foliage volume, passing `adaptive_voxel_size(&points)`
+    // directly to `SparseBrickGrid::from_points` (matching CLI & README usage).
     let cases: &[(u64, f32, f32)] = &[
         (101, 0.72, 0.45),
         (102, 0.75, 0.50),
@@ -138,12 +142,11 @@ fn pmc12670177_effective_volume_accuracy_and_overestimation_reduction() {
     for &(seed, radius_m, porosity) in cases {
         let (points, true_solid_m3, _outer_vol) =
             generate_analytical_porous_crown(seed, radius_m, porosity);
-        let d_nn = adaptive_voxel_size(&points);
+        let voxel_size = adaptive_voxel_size(&points);
         assert!(
-            (0.02..=0.15).contains(&d_nn),
-            "adaptive voxel size out of clamp range: {d_nn}"
+            (0.02..=0.15).contains(&voxel_size),
+            "adaptive voxel size out of clamp range: {voxel_size}"
         );
-        let voxel_size = (2.0 * d_nn).clamp(0.035, 0.15);
         let grid = SparseBrickGrid::from_points(&points, voxel_size).unwrap();
         let metrics = compute_canopy_metrics(&grid, &points);
         let ch_vol = slice_convex_hull_volume(&points, 5.0 * voxel_size);
@@ -1080,5 +1083,276 @@ fn multi_tree_plot_delaunay_alpha_metrics_and_translation_invariance() {
         "multi-tree hull translation drift: {} vs {}",
         m1.hull_volume_m3,
         m2.hull_volume_m3
+    );
+}
+
+#[test]
+fn dda_large_finite_coordinates_terminate_immediately() {
+    // Regression test for `f32` precision saturation (`t_max_vx + t_delta_vx == t_max_vx`)
+    // inside empty-Z-slice skip inner loops on both dense LUT and hash fallback grids.
+    let dense_grid = SparseBrickGrid::from_voxels(&[[0, 0, 7]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let hash_grid =
+        SparseBrickGrid::from_voxels(&[[0, 0, 7], [320, 320, 320]], [0.0, 0.0, 0.0], 1.0).unwrap();
+
+    let cases: &[([f32; 3], [f32; 3], f32)] = &[
+        ([-33_554_436.0, 0.5, -25_165_830.0], [0.8, 0.0, 0.6], 1.0e8),
+        ([-33_554_436.0, 0.5, -25_165_830.0], [0.8, 0.0, 0.6], f32::MAX),
+        ([0.5, -33_554_436.0, -25_165_830.0], [0.0, 0.8, 0.6], 1.0e8),
+        ([33_554_436.0, 0.5, 25_165_830.0], [-0.8, 0.0, -0.6], 1.0e8),
+    ];
+
+    for grid in [&dense_grid, &hash_grid] {
+        for &(origin, dir, max_dist) in cases {
+            let s = raycast_dda(grid, origin, dir, max_dist);
+            let p4 = raycast_dda_packet4(grid, [origin; 4], [dir; 4], max_dist);
+            for lane in p4 {
+                assert_ray_hit_bit_exact(lane, s, "large-coord packet4 vs scalar");
+            }
+            let pen = compute_spray_penetration(
+                grid,
+                &NozzleConfig {
+                    origin_m: origin,
+                    aim_dir: dir,
+                    fan_half_angle_rad: 0.0,
+                    n_rays: 4,
+                    max_dist_m: max_dist,
+                    extinction_coeff: 1.0,
+                },
+            );
+            assert_eq!(pen.rays_cast, 4);
+            let svf = compute_svf(grid, origin, 16);
+            assert!((0.0..=1.0).contains(&svf));
+        }
+    }
+}
+
+#[test]
+fn dda_empty_z_slice_skip_preserves_exact_hit_and_tie_semantics() {
+    // 1. Exact max_dist boundary case: 1.0 m voxels, origin (0.5, 0.5, 0.5), dir +Z,
+    //    max_dist = 0.5 must hit (0, 0, 1) identically with or without unrelated (7, 7, 0).
+    let g_skip = SparseBrickGrid::from_voxels(&[[0, 0, 1]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let g_noskip =
+        SparseBrickGrid::from_voxels(&[[0, 0, 1], [7, 7, 0]], [0.0, 0.0, 0.0], 1.0).unwrap();
+
+    let origin = [0.5, 0.5, 0.5];
+    let dir_z = [0.0, 0.0, 1.0];
+    let h_skip = raycast_dda(&g_skip, origin, dir_z, 0.5)
+        .expect("empty-Z skip must hit (0, 0, 1) at exact max_dist = 0.5");
+    let h_noskip = raycast_dda(&g_noskip, origin, dir_z, 0.5)
+        .expect("non-skip must hit (0, 0, 1) at exact max_dist = 0.5");
+    assert_eq!(h_skip.voxel, [0, 0, 1]);
+    assert_eq!(h_skip.normal, [0, 0, -1]);
+    assert!((h_skip.distance_m - 0.5).abs() < 1e-6);
+    assert_ray_hit_bit_exact(Some(h_skip), Some(h_noskip), "exact max_dist empty-Z skip");
+    let p4_skip = raycast_dda_packet4(&g_skip, [origin; 4], [dir_z; 4], 0.5);
+    assert_ray_hit_bit_exact(p4_skip[0], Some(h_noskip), "packet4 empty-Z skip");
+
+    // 2. Exact X/Z and Y/Z diagonal tie-break parity (`t_max_vx == t_max_vz`):
+    //    Normal fine DDA steps X before Z (`<=`), so from (0.5,0.5,0.5) along (1,0,1):
+    //    (0,0,0) -> (1,0,0) -> (1,0,1), missing (0,0,1) and entering (1,0,1) on -Z face.
+    let dir_xz = [1.0, 0.0, 1.0];
+    let tie_miss_skip = raycast_dda(&g_skip, origin, dir_xz, 5.0);
+    let tie_miss_noskip = raycast_dda(&g_noskip, origin, dir_xz, 5.0);
+    assert!(tie_miss_noskip.is_none());
+    assert_ray_hit_bit_exact(tie_miss_skip, tie_miss_noskip, "X/Z tie miss parity");
+
+    let g_diag_skip = SparseBrickGrid::from_voxels(&[[1, 0, 1]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let g_diag_noskip =
+        SparseBrickGrid::from_voxels(&[[1, 0, 1], [7, 7, 0]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let diag_skip = raycast_dda(&g_diag_skip, origin, dir_xz, 5.0).expect("must hit (1,0,1)");
+    let diag_noskip = raycast_dda(&g_diag_noskip, origin, dir_xz, 5.0).expect("must hit (1,0,1)");
+    assert_eq!(diag_skip.normal, [0, 0, -1]);
+    assert_ray_hit_bit_exact(Some(diag_skip), Some(diag_noskip), "X/Z tie hit parity");
+
+    // Same for Y/Z diagonal tie-break along (0, 1, 1).
+    let dir_yz = [0.0, 1.0, 1.0];
+    let g_yz_skip = SparseBrickGrid::from_voxels(&[[0, 1, 1]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let g_yz_noskip =
+        SparseBrickGrid::from_voxels(&[[0, 1, 1], [7, 7, 0]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let yz_skip = raycast_dda(&g_yz_skip, origin, dir_yz, 5.0).expect("must hit (0,1,1)");
+    let yz_noskip = raycast_dda(&g_yz_noskip, origin, dir_yz, 5.0).expect("must hit (0,1,1)");
+    assert_eq!(yz_skip.normal, [0, 0, -1]);
+    assert_ray_hit_bit_exact(Some(yz_skip), Some(yz_noskip), "Y/Z tie hit parity");
+    assert_ray_hit_bit_exact(
+        raycast_dda(&g_skip, origin, dir_yz, 5.0),
+        raycast_dda(&g_noskip, origin, dir_yz, 5.0),
+        "Y/Z tie miss parity",
+    );
+
+    // Spray penetration optical depth must also match with vs without unrelated (7, 7, 0).
+    let nozzle_xz = NozzleConfig {
+        origin_m: origin,
+        aim_dir: dir_xz,
+        fan_half_angle_rad: 0.0,
+        n_rays: 1,
+        max_dist_m: 5.0,
+        extinction_coeff: 1.5,
+    };
+    let pen_skip = compute_spray_penetration(&g_skip, &nozzle_xz);
+    let pen_noskip = compute_spray_penetration(&g_noskip, &nozzle_xz);
+    assert_eq!(pen_skip.hit_fraction, pen_noskip.hit_fraction);
+    assert_eq!(pen_skip.mean_optical_depth_m, pen_noskip.mean_optical_depth_m);
+}
+
+#[test]
+fn ray_validation_parity_svf_non_finite_and_spray_map_f64_guard() {
+    let grid = SparseBrickGrid::from_voxels(&[[0, 0, 1]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let empty_grid = SparseBrickGrid::empty([0.0, 0.0, 0.0], 1.0).unwrap();
+
+    // Large finite max_dist_m where `origin + max_dist` would overflow `f32`:
+    // scalar and packet4 must both hit bit-identically.
+    let origin = [0.5, 0.5, 0.5];
+    let dir = [0.0, 0.0, 1.0];
+    let s_max = raycast_dda(&grid, origin, dir, f32::MAX);
+    let p4_max = raycast_dda_packet4(&grid, [origin; 4], [dir; 4], f32::MAX);
+    assert!(s_max.is_some());
+    assert_ray_hit_bit_exact(p4_max[0], s_max, "f32::MAX max_dist parity");
+
+    // Non-positive or non-finite max_dist_m, non-finite origin/dir, zero dir -> None in both.
+    for &bad_dist in &[0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(raycast_dda(&grid, origin, dir, bad_dist).is_none());
+        assert_eq!(raycast_dda_packet4(&grid, [origin; 4], [dir; 4], bad_dist), [None; 4]);
+    }
+    let bad_rays: &[([f32; 3], [f32; 3])] = &[
+        ([f32::NAN, 0.5, 0.5], dir),
+        ([f32::INFINITY, 0.5, 0.5], dir),
+        ([0.5, f32::NEG_INFINITY, 0.5], dir),
+        (origin, [f32::NAN, 0.0, 1.0]),
+        (origin, [f32::INFINITY, 0.0, 0.0]),
+        (origin, [0.0, 0.0, 0.0]),
+        (origin, [1e-13, 0.0, 0.0]),
+    ];
+    for &(bo, bd) in bad_rays {
+        assert!(raycast_dda(&grid, bo, bd, 5.0).is_none());
+        assert_eq!(raycast_dda_packet4(&grid, [bo; 4], [bd; 4], 5.0), [None; 4]);
+        let pen = compute_spray_penetration(
+            &grid,
+            &NozzleConfig {
+                origin_m: bo,
+                aim_dir: bd,
+                fan_half_angle_rad: 0.2,
+                n_rays: 8,
+                max_dist_m: 5.0,
+                extinction_coeff: 1.0,
+            },
+        );
+        assert_eq!(pen.rays_cast, 0);
+        assert_eq!(pen.hit_fraction, 0.0);
+    }
+
+    // SVF must return 0.0 (not 1.0 clear sky) on any non-finite origin or n_rays == 0.
+    for g in [&grid, &empty_grid] {
+        assert_eq!(compute_svf(g, [0.5, 0.5, 0.5], 0), 0.0);
+        assert_eq!(compute_svf(g, [f32::NAN, 0.0, 0.0], 64), 0.0);
+        assert_eq!(compute_svf(g, [0.0, f32::INFINITY, 0.0], 64), 0.0);
+        assert_eq!(compute_svf(g, [0.0, 0.0, f32::NEG_INFINITY], 64), 0.0);
+    }
+
+    // `compute_spray_map` must evaluate in f64 and never produce `inf * 0 = NaN` or bogus shutoff.
+    let extreme_cfg = SprayMapConfig {
+        base_l_ha: 500.0,
+        ref_volume_m3: 1e-38,
+        alpha_void: 1.0,
+        min_l_ha: 100.0,
+        max_l_ha: 1000.0,
+        gap_threshold_m3: 0.02,
+    };
+    let extreme_tree = [TreeSprayInput {
+        tree_id: 42,
+        x_m: 1.0,
+        y_m: 2.0,
+        effective_volume_m3: 1.0,
+        porosity_ratio: 1.0,
+    }];
+    let out = compute_spray_map(&extreme_tree, &extreme_cfg);
+    assert!(out[0].dose_l_ha.is_finite());
+    assert!((out[0].dose_l_ha - 100.0).abs() < 1e-4);
+    assert!(!out[0].shutoff);
+
+    let zero_min_cfg = SprayMapConfig {
+        min_l_ha: 0.0,
+        ..extreme_cfg
+    };
+    let out_zero = compute_spray_map(&extreme_tree, &zero_min_cfg);
+    assert!(out_zero[0].dose_l_ha.is_finite());
+    assert_eq!(out_zero[0].dose_l_ha, 0.0);
+    assert!(out_zero[0].shutoff);
+
+    let overflow_cfg = SprayMapConfig {
+        base_l_ha: f32::MAX,
+        ref_volume_m3: 1e-38,
+        alpha_void: 0.0,
+        min_l_ha: 50.0,
+        max_l_ha: 800.0,
+        gap_threshold_m3: 0.02,
+    };
+    let out_ovf = compute_spray_map(&extreme_tree, &overflow_cfg);
+    assert!((out_ovf[0].dose_l_ha - 800.0).abs() < 1e-4);
+    assert!(!out_ovf[0].shutoff);
+
+    let bad_cfg = SprayMapConfig {
+        base_l_ha: f32::NAN,
+        ..extreme_cfg
+    };
+    let out_bad = compute_spray_map(&extreme_tree, &bad_cfg);
+    assert_eq!(out_bad[0].dose_l_ha, 0.0);
+    assert!(out_bad[0].shutoff);
+}
+
+#[test]
+fn adaptive_voxel_size_sparse_nn_exact_and_extreme_span_safety() {
+    // Two sparse points 0.10 m apart (cell = 0.02 m -> 5 cells apart, beyond ring 2):
+    // must return exact 0.10 m (not fall back to 0.15 m).
+    let two_pts = [[0.0, 0.0, 0.0], [0.10, 0.0, 0.0]];
+    let d_two = adaptive_voxel_size(&two_pts);
+    assert!(
+        (d_two - 0.10).abs() < 1e-5,
+        "expected exact 0.10 m for 2-point sparse cloud, got {d_two:.6}"
+    );
+
+    // Wide hash-fallback cloud with two distant pairs spaced 0.08 m apart (> 2 cells apart
+    // if cell is small, or wide enough to exercise hash fallback exact certification).
+    let wide_pairs = [
+        [0.0, 0.0, 0.0],
+        [0.08, 0.0, 0.0],
+        [100.0, 100.0, 100.0],
+        [100.08, 100.0, 100.0],
+    ];
+    let d_pairs = adaptive_voxel_size(&wide_pairs);
+    assert!(
+        (d_pairs - 0.08).abs() < 1e-4,
+        "expected exact 0.08 m on wide hash-fallback pairs, got {d_pairs:.6}"
+    );
+
+    // Huge finite spans must never panic on grid dim `+ 1` or `next_power_of_two()`.
+    let huge = [[-1.0e30, 0.0, 0.0], [1.0e30, 0.0, 0.0]];
+    assert!((adaptive_voxel_size(&huge) - 0.15).abs() < 1e-6);
+}
+
+#[test]
+fn alpha_shape_no_hull_inflation_when_all_tris_exceed_alpha() {
+    // Four isolated occupied voxels at corners of a 4 m x 4 m square (`v = 0.1 m`,
+    // `P = 0.5 m`, `alpha = 2.5 * P = 1.25 m`). Any triangle has circumradius `2*sqrt(2) = 2.83 m > alpha`,
+    // so alpha-shape must return 0 area instead of silently inflating to the 16 m^2 convex hull.
+    let four_corners = [[0, 0, 0], [40, 0, 0], [0, 40, 0], [40, 40, 0]];
+    let grid4 = SparseBrickGrid::from_voxels(&four_corners, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let m4 = compute_canopy_metrics(&grid4, &[]);
+    assert!(
+        (m4.hull_volume_m3 - m4.voxel_volume_m3).abs() < 1e-6,
+        "n>=4 with all circumradii > alpha must not inflate hull: hull={}, ev={}",
+        m4.hull_volume_m3,
+        m4.voxel_volume_m3
+    );
+    assert!(m4.porosity_ratio.abs() < 1e-6);
+
+    // With only 3 points (`< 4`), the `< 4` convex-hull fallback applies per spec.
+    let three_corners = [[0, 0, 0], [40, 0, 0], [0, 40, 0]];
+    let grid3 = SparseBrickGrid::from_voxels(&three_corners, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let m3 = compute_canopy_metrics(&grid3, &[]);
+    assert!(
+        m3.hull_volume_m3 > m3.voxel_volume_m3 * 100.0,
+        "n<4 slice must keep convex-hull fallback: hull={}, ev={}",
+        m3.hull_volume_m3,
+        m3.voxel_volume_m3
     );
 }

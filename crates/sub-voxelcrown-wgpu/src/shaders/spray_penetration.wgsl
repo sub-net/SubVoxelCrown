@@ -64,6 +64,10 @@ fn write_miss(idx: u32) {
     out_rays[idx] = GpuSprayRayResult(0u, 0.0, 0.0, 0u);
 }
 
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
 fn slab_axis(ro: f32, d: f32, bmin: f32, bmax: f32) -> vec3<f32> {
     if (abs(d) > 1e-9) {
         let id = 1.0 / d;
@@ -133,7 +137,12 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
         write_miss(idx);
         return;
     }
-    if (spray.max_dist_m <= 0.0) {
+    if (!is_finite_f32(spray.origin_x) || !is_finite_f32(spray.origin_y) || !is_finite_f32(spray.origin_z)
+        || !is_finite_f32(spray.forward_x) || !is_finite_f32(spray.forward_y) || !is_finite_f32(spray.forward_z)
+        || !is_finite_f32(spray.up_x) || !is_finite_f32(spray.up_y) || !is_finite_f32(spray.up_z)
+        || !is_finite_f32(spray.half_angle_rad)
+        || !is_finite_f32(spray.max_dist_m)
+        || !(spray.max_dist_m > 0.0)) {
         write_miss(idx);
         return;
     }
@@ -148,11 +157,20 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rdx = spray.forward_x * ca + spray.up_x * sa;
     let rdy = spray.forward_y * ca + spray.up_y * sa;
     let rdz = spray.forward_z * ca + spray.up_z * sa;
+    let rlen2 = rdx * rdx + rdy * rdy + rdz * rdz;
+    if (!is_finite_f32(rlen2) || !(rlen2 > 1e-24)) {
+        write_miss(idx);
+        return;
+    }
 
     let rox = (spray.origin_x - grid.origin_x) * grid.inv_voxel_size;
     let roy = (spray.origin_y - grid.origin_y) * grid.inv_voxel_size;
     let roz = (spray.origin_z - grid.origin_z) * grid.inv_voxel_size;
-    let max_t_vox = spray.max_dist_m * grid.inv_voxel_size;
+    let max_t_vox = min(spray.max_dist_m * grid.inv_voxel_size, BIG_T);
+    if (!is_finite_f32(rox) || !is_finite_f32(roy) || !is_finite_f32(roz) || !is_finite_f32(max_t_vox)) {
+        write_miss(idx);
+        return;
+    }
 
     let min_bx = grid.min_brick_x;
     let min_by = grid.min_brick_y;
@@ -167,7 +185,7 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let t_enter = max(max(0.0, sx_slab.x), max(sy_slab.x, sz_slab.x));
     let t_exit = min(min(max_t_vox, sx_slab.y), min(sy_slab.y, sz_slab.y));
-    if (t_enter > t_exit) {
+    if (!is_finite_f32(t_enter) || !is_finite_f32(t_exit) || !(t_enter <= t_exit)) {
         write_miss(idx);
         return;
     }
@@ -269,37 +287,50 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
 
                 var t_cur = t_brick_enter;
                 let brick_base = slot * 16u;
+                var slice_word_base = brick_base + u32(lz & 7) * 2u;
+                var w_lo = bricks[slice_word_base];
+                var w_hi = bricks[slice_word_base + 1u];
 
                 for (var fine_step: u32 = 0u; fine_step < 32u; fine_step = fine_step + 1u) {
                     if (t_cur >= t_exit) {
                         break;
                     }
-                    let slice_word_base = brick_base + u32(lz & 7) * 2u;
-                    let w_lo = bricks[slice_word_base];
-                    let w_hi = bricks[slice_word_base + 1u];
 
                     if ((w_lo | w_hi) == 0u) {
-                        if (t_max_vz >= t_brick_exit || sz == 0) {
+                        if (t_max_vz > t_brick_exit || sz == 0) {
                             break;
                         }
-                        var gx: u32 = 0u;
-                        while (t_max_vx < t_max_vz && gx < 16u) {
-                            t_max_vx = t_max_vx + t_delta_vx;
-                            lx = lx + sx;
-                            gx = gx + 1u;
+                        if (sx != 0) {
+                            var gx: u32 = 0u;
+                            while (t_max_vx <= t_max_vz && (lx & ~7) == 0 && gx < 8u) {
+                                t_max_vx = t_max_vx + t_delta_vx;
+                                lx = lx + sx;
+                                gx = gx + 1u;
+                            }
+                            if ((lx & ~7) != 0) {
+                                break;
+                            }
                         }
-                        var gy: u32 = 0u;
-                        while (t_max_vy < t_max_vz && gy < 16u) {
-                            t_max_vy = t_max_vy + t_delta_vy;
-                            ly = ly + sy;
-                            gy = gy + 1u;
+                        if (sy != 0) {
+                            var gy: u32 = 0u;
+                            while (t_max_vy <= t_max_vz && (ly & ~7) == 0 && gy < 8u) {
+                                t_max_vy = t_max_vy + t_delta_vy;
+                                ly = ly + sy;
+                                gy = gy + 1u;
+                            }
+                            if ((ly & ~7) != 0) {
+                                break;
+                            }
                         }
                         t_cur = t_max_vz;
                         t_max_vz = t_max_vz + t_delta_vz;
                         lz = lz + sz;
-                        if (lx < 0 || lx > 7 || ly < 0 || ly > 7 || lz < 0 || lz > 7) {
+                        if ((lz & ~7) != 0) {
                             break;
                         }
+                        slice_word_base = brick_base + u32(lz & 7) * 2u;
+                        w_lo = bricks[slice_word_base];
+                        w_hi = bricks[slice_word_base + 1u];
                         continue;
                     }
 
@@ -318,23 +349,26 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
                         t_cur = t_max_vx;
                         t_max_vx = t_max_vx + t_delta_vx;
                         lx = lx + sx;
-                        if (lx < 0 || lx > 7) {
+                        if ((lx & ~7) != 0) {
                             break;
                         }
                     } else if (t_max_vy <= t_max_vz) {
                         t_cur = t_max_vy;
                         t_max_vy = t_max_vy + t_delta_vy;
                         ly = ly + sy;
-                        if (ly < 0 || ly > 7) {
+                        if ((ly & ~7) != 0) {
                             break;
                         }
                     } else {
                         t_cur = t_max_vz;
                         t_max_vz = t_max_vz + t_delta_vz;
                         lz = lz + sz;
-                        if (lz < 0 || lz > 7) {
+                        if ((lz & ~7) != 0) {
                             break;
                         }
+                        slice_word_base = brick_base + u32(lz & 7) * 2u;
+                        w_lo = bricks[slice_word_base];
+                        w_hi = bricks[slice_word_base + 1u];
                     }
                 }
             }

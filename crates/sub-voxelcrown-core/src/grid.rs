@@ -55,12 +55,44 @@ impl BrickLookup {
         }
     }
 
+    fn try_with_capacity_for(brick_count: usize) -> Result<Self, Error> {
+        if brick_count == 0 {
+            return Ok(Self::empty());
+        }
+        let cap = brick_count
+            .checked_mul(2)
+            .and_then(|v| v.checked_next_power_of_two())
+            .ok_or(Error::AllocationLimitExceeded)?
+            .max(16);
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(cap)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
+        keys.resize(cap, EMPTY_KEY);
+        let mut vals = Vec::new();
+        vals.try_reserve_exact(cap)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
+        vals.resize(cap, EMPTY_SLOT);
+        Ok(Self {
+            keys,
+            vals,
+            mask: cap - 1,
+        })
+    }
+
     pub(crate) fn from_coords(coords: &[BrickCoord]) -> Self {
         let mut table = Self::with_capacity_for(coords.len());
         for (idx, &c) in coords.iter().enumerate() {
             table.insert_unique_key(pack_coord_key(c.x, c.y, c.z), idx as u32);
         }
         table
+    }
+
+    pub(crate) fn try_from_coords(coords: &[BrickCoord]) -> Result<Self, Error> {
+        let mut table = Self::try_with_capacity_for(coords.len())?;
+        for (idx, &c) in coords.iter().enumerate() {
+            table.insert_unique_key(pack_coord_key(c.x, c.y, c.z), idx as u32);
+        }
+        Ok(table)
     }
 
     #[inline]
@@ -136,56 +168,33 @@ impl BrickLookup {
 pub(crate) struct DenseBrickLut {
     slots: Vec<u32>,
     occ_bits: Vec<u64>,
-    macro_bits: Vec<u64>,
     min_b: [i16; 3],
     dims: [usize; 3],
-    macro_dims: [usize; 3],
     stride_y: usize,
     stride_z: usize,
 }
 
 #[inline(always)]
-const fn compute_macro_dims(dims: [usize; 3]) -> [usize; 3] {
-    [dims[0].div_ceil(2), dims[1].div_ceil(2), dims[2].div_ceil(2)]
-}
-
-#[inline(always)]
-fn set_occ_and_macro_bits(
-    occ_bits: &mut [u64],
-    macro_bits: &mut [u64],
-    slot: usize,
-    o: [usize; 3],
-    macro_strides: [usize; 2],
-) {
+fn set_occ_bit(occ_bits: &mut [u64], slot: usize) {
     occ_bits[slot >> 6] |= 1u64 << (slot & 63);
-    let midx = (o[2] >> 1) * macro_strides[1] + (o[1] >> 1) * macro_strides[0] + (o[0] >> 1);
-    macro_bits[midx >> 6] |= 1u64 << (midx & 63);
 }
 
 impl DenseBrickLut {
     fn from_parts(
         slots: Vec<u32>,
         occ_bits: Vec<u64>,
-        macro_bits: Vec<u64>,
         min_b: [i16; 3],
         dims: [usize; 3],
-        macro_dims: [usize; 3],
     ) -> Self {
         let stride_y = dims[0];
         let stride_z = dims[0] * dims[1];
         debug_assert_eq!(slots.len(), stride_z * dims[2]);
         debug_assert_eq!(occ_bits.len(), slots.len().div_ceil(64));
-        debug_assert_eq!(
-            macro_bits.len(),
-            (macro_dims[0] * macro_dims[1] * macro_dims[2]).div_ceil(64)
-        );
         Self {
             slots,
             occ_bits,
-            macro_bits,
             min_b,
             dims,
-            macro_dims,
             stride_y,
             stride_z,
         }
@@ -201,11 +210,7 @@ impl DenseBrickLut {
         let stride_z = dims[0] * dims[1];
         let lut_len = stride_z * dims[2];
         debug_assert_eq!(slots.len(), lut_len);
-        let macro_dims = compute_macro_dims(dims);
-        let macro_stride_y = macro_dims[0];
-        let macro_stride_z = macro_dims[0] * macro_dims[1];
         let mut occ_bits = vec![0u64; lut_len.div_ceil(64)];
-        let mut macro_bits = vec![0u64; (macro_stride_z * macro_dims[2]).div_ceil(64)];
         let min_x = i32::from(min_b[0]);
         let min_y = i32::from(min_b[1]);
         let min_z = i32::from(min_b[2]);
@@ -214,21 +219,13 @@ impl DenseBrickLut {
             let oy = (i32::from(c.y) - min_y) as usize;
             let oz = (i32::from(c.z) - min_z) as usize;
             let slot = oz * stride_z + oy * stride_y + ox;
-            set_occ_and_macro_bits(
-                &mut occ_bits,
-                &mut macro_bits,
-                slot,
-                [ox, oy, oz],
-                [macro_stride_y, macro_stride_z],
-            );
+            set_occ_bit(&mut occ_bits, slot);
         }
         Self {
             slots,
             occ_bits,
-            macro_bits,
             min_b,
             dims,
-            macro_dims,
             stride_y,
             stride_z,
         }
@@ -246,12 +243,13 @@ impl DenseBrickLut {
         {
             return None;
         }
-        let mut slots = vec![EMPTY_SLOT; lut_len];
-        let macro_dims = compute_macro_dims([dx, dy, dz]);
-        let macro_stride_y = macro_dims[0];
-        let macro_stride_z = macro_dims[0] * macro_dims[1];
-        let mut occ_bits = vec![0u64; lut_len.div_ceil(64)];
-        let mut macro_bits = vec![0u64; (macro_stride_z * macro_dims[2]).div_ceil(64)];
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(lut_len).ok()?;
+        slots.resize(lut_len, EMPTY_SLOT);
+        let occ_len = lut_len.div_ceil(64);
+        let mut occ_bits = Vec::new();
+        occ_bits.try_reserve_exact(occ_len).ok()?;
+        occ_bits.resize(occ_len, 0u64);
         let min_x = i32::from(bbox[0]);
         let min_y = i32::from(bbox[1]);
         let min_z = i32::from(bbox[2]);
@@ -263,21 +261,13 @@ impl DenseBrickLut {
             let oz = (i32::from(c.z) - min_z) as usize;
             let slot = oz * stride_z + oy * stride_y + ox;
             slots[slot] = idx as u32;
-            set_occ_and_macro_bits(
-                &mut occ_bits,
-                &mut macro_bits,
-                slot,
-                [ox, oy, oz],
-                [macro_stride_y, macro_stride_z],
-            );
+            set_occ_bit(&mut occ_bits, slot);
         }
         Some(Self {
             slots,
             occ_bits,
-            macro_bits,
             min_b: [bbox[0], bbox[1], bbox[2]],
             dims: [dx, dy, dz],
-            macro_dims,
             stride_y,
             stride_z,
         })
@@ -318,18 +308,14 @@ impl DenseBrickLut {
 /// Empty brick slots hold [`DenseLutRef::EMPTY`] (`u32::MAX`).
 ///
 /// `occ_bits` stores 1 bit per linear slot (`(occ_bits[idx >> 6] >> (idx & 63)) & 1 != 0` iff
-/// `slots[idx] != EMPTY`). `macro_bits` stores 1 bit per `2x2x2` super-brick cell in
-/// `macro_dims = [dims[0].div_ceil(2), dims[1].div_ceil(2), dims[2].div_ceil(2)]` using linear
-/// index `(mz * macro_dims[1] + my) * macro_dims[0] + mx`.
+/// `slots[idx] != EMPTY`).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DenseLutRef<'a> {
     pub slots: &'a [u32],
     pub occ_bits: &'a [u64],
-    pub macro_bits: &'a [u64],
     pub min_b: [i16; 3],
     pub dims: [usize; 3],
-    pub macro_dims: [usize; 3],
 }
 
 #[allow(dead_code)]
@@ -340,13 +326,6 @@ impl DenseLutRef<'_> {
     #[inline(always)]
     pub(crate) fn is_slot_occupied(&self, lut_idx: usize) -> bool {
         ((self.occ_bits[lut_idx >> 6] >> (lut_idx & 63)) & 1) != 0
-    }
-
-    /// Return `true` iff `2x2x2` macro-brick `(mx, my, mz)` contains at least one occupied brick.
-    #[inline(always)]
-    pub(crate) fn is_macro_occupied(&self, mx: usize, my: usize, mz: usize) -> bool {
-        let midx = (mz * self.macro_dims[1] + my) * self.macro_dims[0] + mx;
-        ((self.macro_bits[midx >> 6] >> (midx & 63)) & 1) != 0
     }
 }
 
@@ -434,11 +413,15 @@ impl SparseBrickGrid {
             return Err(Error::NonFinitePoint);
         };
 
-        let origin_xyz_m = [min_x, min_y, min_z];
+        let origin_xyz_m = [
+            canonicalize_zero(min_x),
+            canonicalize_zero(min_y),
+            canonicalize_zero(min_z),
+        ];
         let inv = 1.0_f64 / f64::from(voxel_size_m);
-        let ox = f64::from(min_x);
-        let oy = f64::from(min_y);
-        let oz = f64::from(min_z);
+        let ox = f64::from(origin_xyz_m[0]);
+        let oy = f64::from(origin_xyz_m[1]);
+        let oz = f64::from(origin_xyz_m[2]);
 
         let max_vx = floor_to_i32((f64::from(max_x) - ox) * inv)?;
         let max_vy = floor_to_i32((f64::from(max_y) - oy) * inv)?;
@@ -591,12 +574,8 @@ impl SparseBrickGrid {
 
         let lut_len = nbx * nby * nbz;
         let stride_z = nbx * nby;
-        let macro_dims = compute_macro_dims([nbx, nby, nbz]);
-        let macro_stride_y = macro_dims[0];
-        let macro_stride_z = macro_dims[0] * macro_dims[1];
         let mut lut = vec![EMPTY_SLOT; lut_len];
         let mut occ_bits = vec![0u64; lut_len.div_ceil(64)];
-        let mut macro_bits = vec![0u64; (macro_stride_z * macro_dims[2]).div_ceil(64)];
         let mut coords = Vec::with_capacity(lut_len);
         let mut index = Vec::with_capacity(lut_len);
         let mut bricks = Vec::with_capacity(lut_len);
@@ -623,13 +602,7 @@ impl SparseBrickGrid {
             let c = BrickCoord::new(bx as i16, by as i16, bz as i16);
             let slot = bz * stride_z + by * nbx + bx;
             lut[slot] = new_idx;
-            set_occ_and_macro_bits(
-                &mut occ_bits,
-                &mut macro_bits,
-                slot,
-                [bx, by, bz],
-                [macro_stride_y, macro_stride_z],
-            );
+            set_occ_bit(&mut occ_bits, slot);
             if c.x < min_bx {
                 min_bx = c.x;
             }
@@ -657,14 +630,7 @@ impl SparseBrickGrid {
         let occupied_voxels =
             u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
         let bbox_bricks = [min_bx, min_by, min_bz, max_bx, max_by, max_bz];
-        let dense_lut = DenseBrickLut::from_parts(
-            lut,
-            occ_bits,
-            macro_bits,
-            [0, 0, 0],
-            [nbx, nby, nbz],
-            macro_dims,
-        );
+        let dense_lut = DenseBrickLut::from_parts(lut, occ_bits, [0, 0, 0], [nbx, nby, nbz]);
         Ok(Self::from_sorted_unchecked(
             origin_xyz_m,
             voxel_size_m,
@@ -719,12 +685,8 @@ impl SparseBrickGrid {
         sort_morton_order(&mut order);
 
         let n = order.len();
-        let macro_dims = compute_macro_dims([nbx, nby, nbz]);
-        let macro_stride_y = macro_dims[0];
-        let macro_stride_z = macro_dims[0] * macro_dims[1];
         let mut lut = vec![EMPTY_SLOT; lut_len];
         let mut occ_bits = vec![0u64; lut_len.div_ceil(64)];
-        let mut macro_bits = vec![0u64; (macro_stride_z * macro_dims[2]).div_ceil(64)];
         let mut coords = Vec::with_capacity(n);
         let mut index = Vec::with_capacity(n);
         let mut bricks = Vec::with_capacity(n);
@@ -741,13 +703,7 @@ impl SparseBrickGrid {
             let b = dense[dense_slot as usize];
             let slot = dense_slot as usize;
             lut[slot] = new_idx as u32;
-            set_occ_and_macro_bits(
-                &mut occ_bits,
-                &mut macro_bits,
-                slot,
-                [c.x as usize, c.y as usize, c.z as usize],
-                [macro_stride_y, macro_stride_z],
-            );
+            set_occ_bit(&mut occ_bits, slot);
             if c.x < min_bx {
                 min_bx = c.x;
             }
@@ -775,14 +731,7 @@ impl SparseBrickGrid {
         let occupied_voxels =
             u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
         let bbox_bricks = [min_bx, min_by, min_bz, max_bx, max_by, max_bz];
-        let dense_lut = DenseBrickLut::from_parts(
-            lut,
-            occ_bits,
-            macro_bits,
-            [0, 0, 0],
-            [nbx, nby, nbz],
-            macro_dims,
-        );
+        let dense_lut = DenseBrickLut::from_parts(lut, occ_bits, [0, 0, 0], [nbx, nby, nbz]);
         Ok(Self::from_sorted_unchecked(
             origin_xyz_m,
             voxel_size_m,
@@ -902,7 +851,10 @@ impl SparseBrickGrid {
         let mut max_z = i16::MIN;
         let mut occupied_voxels = 0u64;
 
-        let mut index = Vec::with_capacity(coords.len());
+        let mut index = Vec::new();
+        index
+            .try_reserve_exact(coords.len())
+            .map_err(|_| Error::AllocationLimitExceeded)?;
         for (i, (&c, b)) in coords.iter().zip(bricks.iter()).enumerate() {
             let key = c.morton_key();
             if let Some(pk) = prev_key {
@@ -936,16 +888,24 @@ impl SparseBrickGrid {
         let occupied_voxels =
             u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
         let bbox_bricks = [min_x, min_y, min_z, max_x, max_y, max_z];
-        Ok(Self::from_sorted_unchecked(
-            origin_xyz_m,
+        let dense_lut = DenseBrickLut::try_from_bbox_and_coords(bbox_bricks, &coords);
+        let lookup = if dense_lut.is_some() {
+            BrickLookup::empty()
+        } else {
+            BrickLookup::try_from_coords(&coords)?
+        };
+        Ok(Self {
             voxel_size_m,
+            inv_voxel_size: 1.0 / voxel_size_m,
+            origin_xyz_m,
+            occupied_voxels,
+            bbox_bricks,
             coords,
             index,
             bricks,
-            bbox_bricks,
-            occupied_voxels,
-            None,
-        ))
+            dense_lut,
+            lookup,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -993,12 +953,15 @@ impl SparseBrickGrid {
         occupied_voxels: u32,
         dense_lut: Option<DenseBrickLut>,
         lookup: BrickLookup,
-    ) -> Self {
-        let mut index = Vec::with_capacity(coords.len());
+    ) -> Result<Self, Error> {
+        let mut index = Vec::new();
+        index
+            .try_reserve_exact(coords.len())
+            .map_err(|_| Error::AllocationLimitExceeded)?;
         for (i, &c) in coords.iter().enumerate() {
             index.push((c, i as u32));
         }
-        Self {
+        Ok(Self {
             voxel_size_m,
             inv_voxel_size: 1.0 / voxel_size_m,
             origin_xyz_m,
@@ -1009,7 +972,7 @@ impl SparseBrickGrid {
             bricks,
             dense_lut,
             lookup,
-        }
+        })
     }
 
     fn finalize_unsorted(
@@ -1095,10 +1058,8 @@ impl SparseBrickGrid {
         self.dense_lut.as_ref().map(|d| DenseLutRef {
             slots: &d.slots,
             occ_bits: &d.occ_bits,
-            macro_bits: &d.macro_bits,
             min_b: d.min_b,
             dims: d.dims,
-            macro_dims: d.macro_dims,
         })
     }
 
@@ -1401,6 +1362,15 @@ fn sort_morton_order(order: &mut Vec<(u64, u32)>) {
     }
 }
 
+#[inline(always)]
+fn canonicalize_zero(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 #[inline]
 fn validate_header_params(origin_xyz_m: [f32; 3], voxel_size_m: f32) -> Result<(), Error> {
     if !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
@@ -1490,15 +1460,10 @@ mod tests {
         }
     }
 
-    fn assert_dense_lut_bitsets_exact(grid: &SparseBrickGrid) {
+    fn assert_dense_lut_occ_bitset_exact(grid: &SparseBrickGrid) {
         let lut = grid.dense_lut().expect("expected active dense_lut");
         let [dx, dy, dz] = lut.dims;
-        let [mx_dim, my_dim, mz_dim] = lut.macro_dims;
-        assert_eq!(mx_dim, dx.div_ceil(2));
-        assert_eq!(my_dim, dy.div_ceil(2));
-        assert_eq!(mz_dim, dz.div_ceil(2));
         assert_eq!(lut.occ_bits.len(), (dx * dy * dz).div_ceil(64));
-        assert_eq!(lut.macro_bits.len(), (mx_dim * my_dim * mz_dim).div_ceil(64));
 
         // Exhaustively verify every 1-bit occupancy slot against `slots`.
         for oz in 0..dz {
@@ -1514,35 +1479,11 @@ mod tests {
                 }
             }
         }
-
-        // Exhaustively verify every 2x2x2 macro-brick occupancy bit.
-        for mz in 0..mz_dim {
-            for my in 0..my_dim {
-                for mx in 0..mx_dim {
-                    let mut any = false;
-                    for oz in (mz * 2)..(mz * 2 + 2).min(dz) {
-                        for oy in (my * 2)..(my * 2 + 2).min(dy) {
-                            for ox in (mx * 2)..(mx * 2 + 2).min(dx) {
-                                let idx = (oz * dy + oy) * dx + ox;
-                                if lut.slots[idx] != DenseLutRef::EMPTY {
-                                    any = true;
-                                }
-                            }
-                        }
-                    }
-                    assert_eq!(
-                        lut.is_macro_occupied(mx, my, mz),
-                        any,
-                        "macro_bits mismatch at macro ({mx}, {my}, {mz})"
-                    );
-                }
-            }
-        }
     }
 
     #[test]
-    fn dense_lut_occ_and_macro_bitsets_exact_across_all_builders() {
-        // Tier 1 (small dense, odd dimensions to test div_ceil(2) boundary).
+    fn dense_lut_occ_bitset_exact_across_all_builders() {
+        // Tier 1 (small dense, odd dimensions).
         let pts_t1 = [
             [0.0, 0.0, 0.0],
             [0.42, 0.0, 0.0],
@@ -1550,7 +1491,7 @@ mod tests {
             [1.62, 0.42, 0.82],
         ];
         let g1 = SparseBrickGrid::from_points(&pts_t1, 0.05).unwrap();
-        assert_dense_lut_bitsets_exact(&g1);
+        assert_dense_lut_occ_bitset_exact(&g1);
 
         // Tier 2 (medium dense, > 8 bricks on X, <= 4,096 slots).
         let mut pts_t2 = Vec::with_capacity(600);
@@ -1562,7 +1503,7 @@ mod tests {
             ]);
         }
         let g2 = SparseBrickGrid::from_points(&pts_t2, 0.05).unwrap();
-        assert_dense_lut_bitsets_exact(&g2);
+        assert_dense_lut_occ_bitset_exact(&g2);
 
         // Tier 3 (sparse dense-LUT, > 4,096 slots and <= 32,768 slots).
         let mut pts_t3 = Vec::with_capacity(400);
@@ -1574,12 +1515,12 @@ mod tests {
             ]);
         }
         let g3 = SparseBrickGrid::from_points(&pts_t3, 0.05).unwrap();
-        assert_dense_lut_bitsets_exact(&g3);
+        assert_dense_lut_occ_bitset_exact(&g3);
 
         // Negative brick coordinates via `from_voxels` (`try_from_bbox_and_coords`).
         let neg_voxels = [[-17, -9, -1], [-1, 0, 7], [16, 25, 33]];
         let g_neg = SparseBrickGrid::from_voxels(&neg_voxels, [0.0, 0.0, 0.0], 0.05).unwrap();
-        assert_dense_lut_bitsets_exact(&g_neg);
+        assert_dense_lut_occ_bitset_exact(&g_neg);
     }
 
     #[test]

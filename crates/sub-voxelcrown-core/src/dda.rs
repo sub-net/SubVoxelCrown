@@ -172,6 +172,12 @@ fn fast_floor_i32(x: f32) -> i32 {
     i - i32::from(x < (i as f32))
 }
 
+/// Returns `true` iff every component of `v` is finite (avoids sum overflow false negatives).
+#[inline(always)]
+fn vec3_finite(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
 /// Compute slab `(t_near, t_far, inv_d, step)` along one axis without swap branches.
 #[inline(always)]
 fn slab_axis(ro: f32, d: f32, bmin: f32, bmax: f32) -> (f32, f32, f32, i32) {
@@ -333,7 +339,7 @@ fn traverse_brick_hit_core(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
-    t_brick_exit: f32,
+    t_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
 ) -> FineHitRaw {
@@ -380,26 +386,48 @@ fn traverse_brick_hit_core(
     let mut slice = brick.slices[(lz & 7) as usize];
 
     // Skip leading empty Z-slices before entering the tight X/Y hot loop.
+    // Bounds every inner X/Y advance to `0..=7` so `f32` precision saturation can never hang,
+    // and mirrors the normal loop's `<=` axis tie-break and `<= t_exit` range semantics bit-for-bit.
     while slice == 0 {
-        if t_max_vz >= t_brick_exit {
+        if sz == 0 || !t_max_vz.is_finite() || t_max_vz > t_exit {
             return FineHitRaw::Miss;
         }
-        while t_max_vx < t_max_vz {
+        while t_max_vx <= t_max_vz {
             t_max_vx += t_delta_vx;
             lx += sx;
+            if (lx & !7) != 0 {
+                return FineHitRaw::Miss;
+            }
         }
-        while t_max_vy < t_max_vz {
+        while t_max_vy <= t_max_vz {
             t_max_vy += t_delta_vy;
             ly += sy;
+            if (ly & !7) != 0 {
+                return FineHitRaw::Miss;
+            }
         }
         t_cur = t_max_vz;
         t_max_vz += t_delta_vz;
         lz += sz;
-        if ((lx | ly | lz) & !7) != 0 {
+        if (lz & !7) != 0 {
             return FineHitRaw::Miss;
         }
         fine_axis = 2;
         slice = brick.slices[(lz & 7) as usize];
+    }
+
+    if !t_max_vx.is_finite() && !t_max_vy.is_finite() && !t_max_vz.is_finite() {
+        return if ((slice >> (((ly & 7) << 3) | (lx & 7))) & 1) != 0 {
+            FineHitRaw::Hit {
+                t_cur,
+                lx,
+                ly,
+                lz,
+                axis: fine_axis,
+            }
+        } else {
+            FineHitRaw::Miss
+        };
     }
 
     loop {
@@ -439,21 +467,27 @@ fn traverse_brick_hit_core(
             fine_axis = 2;
             slice = brick.slices[(lz & 7) as usize];
             while slice == 0 {
-                if t_max_vz >= t_brick_exit {
+                if sz == 0 || !t_max_vz.is_finite() || t_max_vz > t_exit {
                     return FineHitRaw::Miss;
                 }
-                while t_max_vx < t_max_vz {
+                while t_max_vx <= t_max_vz {
                     t_max_vx += t_delta_vx;
                     lx += sx;
+                    if (lx & !7) != 0 {
+                        return FineHitRaw::Miss;
+                    }
                 }
-                while t_max_vy < t_max_vz {
+                while t_max_vy <= t_max_vz {
                     t_max_vy += t_delta_vy;
                     ly += sy;
+                    if (ly & !7) != 0 {
+                        return FineHitRaw::Miss;
+                    }
                 }
                 t_cur = t_max_vz;
                 t_max_vz += t_delta_vz;
                 lz += sz;
-                if ((lx | ly | lz) & !7) != 0 {
+                if (lz & !7) != 0 {
                     return FineHitRaw::Miss;
                 }
                 slice = brick.slices[(lz & 7) as usize];
@@ -528,6 +562,7 @@ fn raycast_dda_dense(
     }
 
     let slots = lut.slots;
+    let occ_bits = lut.occ_bits;
     let usx = sx as u32;
     let usy = sy as u32;
     let usz = sz as u32;
@@ -539,44 +574,45 @@ fn raycast_dda_dense(
     let mut t_brick_enter = t_enter;
     let mut last_axis = enter_axis;
 
-    while let Some(&slot) = slots.get(lut_idx) {
-        if slot != DenseLutRef::EMPTY {
-            if let Some(brick) = bricks.get(slot as usize) {
-                let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
-                let bx = min_bx + rx as i32;
-                let by = min_by + ry as i32;
-                let bz = min_bz + rz as i32;
-                if let FineHitRaw::Hit {
-                    t_cur,
-                    lx,
-                    ly,
-                    lz,
-                    axis,
-                } = traverse_brick_hit_core(
-                    brick,
-                    ro,
-                    rd,
-                    inv_d,
-                    step,
-                    bx,
-                    by,
-                    bz,
-                    t_brick_enter,
-                    t_brick_exit,
-                    last_axis,
-                    t_delta_v,
-                ) {
-                    return finish_ray_hit(
+    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
+        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
+            if let Some(&slot) = slots.get(lut_idx) {
+                if let Some(brick) = bricks.get(slot as usize) {
+                    let bx = min_bx + rx as i32;
+                    let by = min_by + ry as i32;
+                    let bz = min_bz + rz as i32;
+                    if let FineHitRaw::Hit {
                         t_cur,
-                        t_exit,
-                        origin,
-                        rd,
-                        step,
-                        voxel_size_m,
-                        max_dist_m,
-                        [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
+                        lx,
+                        ly,
+                        lz,
                         axis,
-                    );
+                    } = traverse_brick_hit_core(
+                        brick,
+                        ro,
+                        rd,
+                        inv_d,
+                        step,
+                        bx,
+                        by,
+                        bz,
+                        t_brick_enter,
+                        t_exit,
+                        last_axis,
+                        t_delta_v,
+                    ) {
+                        return finish_ray_hit(
+                            t_cur,
+                            t_exit,
+                            origin,
+                            rd,
+                            step,
+                            voxel_size_m,
+                            max_dist_m,
+                            [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
+                            axis,
+                        );
+                    }
                 }
             }
         }
@@ -683,7 +719,6 @@ fn raycast_dda_hash(
         && t_brick_enter <= t_exit
     {
         if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
-            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
             if let FineHitRaw::Hit {
                 t_cur,
                 lx,
@@ -700,7 +735,7 @@ fn raycast_dda_hash(
                 by,
                 bz,
                 t_brick_enter,
-                t_brick_exit,
+                t_exit,
                 last_axis,
                 t_delta_v,
             ) {
@@ -750,14 +785,16 @@ pub fn raycast_dda(
     dir: [f32; 3],
     max_dist_m: f32,
 ) -> Option<RayHit> {
-    if grid.is_empty() || max_dist_m < 0.0 {
+    if grid.is_empty()
+        || !max_dist_m.is_finite()
+        || max_dist_m <= 0.0
+        || !vec3_finite(origin)
+        || !vec3_finite(dir)
+    {
         return None;
     }
     let len2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
     if !len2.is_finite() || len2 <= 1e-24 {
-        return None;
-    }
-    if !(origin[0] + origin[1] + origin[2] + max_dist_m).is_finite() {
         return None;
     }
 
@@ -775,7 +812,10 @@ pub fn raycast_dda(
         (origin[1] - o[1]) * inv_v,
         (origin[2] - o[2]) * inv_v,
     ];
-    let max_t_vox = max_dist_m * inv_v;
+    if !vec3_finite(ro) {
+        return None;
+    }
+    let max_t_vox = (max_dist_m * inv_v).min(f32::MAX);
 
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
@@ -830,14 +870,14 @@ pub fn raycast_dda_packet4(
     dirs: [[f32; 3]; 4],
     max_dist_m: f32,
 ) -> [Option<RayHit>; 4] {
-    if grid.is_empty() || !max_dist_m.is_finite() || max_dist_m < 0.0 {
+    if grid.is_empty() || !max_dist_m.is_finite() || max_dist_m <= 0.0 {
         return [None; 4];
     }
 
     let o = grid.origin_xyz_m();
     let inv_v = grid.inv_voxel_size();
     let voxel_size_m = grid.voxel_size_m();
-    let max_t_vox = max_dist_m * inv_v;
+    let max_t_vox = (max_dist_m * inv_v).min(f32::MAX);
 
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
@@ -884,16 +924,16 @@ pub fn raycast_dda_packet4(
 
     if shared_origin {
         let [ox0, oy0, oz0] = origins[0];
-        let orig_ok = (ox0 + oy0 + oz0).is_finite();
         let rx0 = (ox0 - o[0]) * inv_v;
         let ry0 = (oy0 - o[1]) * inv_v;
         let rz0 = (oz0 - o[2]) * inv_v;
+        let orig_ok = vec3_finite(origins[0]) && vec3_finite([rx0, ry0, rz0]);
         rox = [rx0; 4];
         roy = [ry0; 4];
         roz = [rz0; 4];
         for j in 0..4 {
             len2[j] = rdx[j] * rdx[j] + rdy[j] * rdy[j] + rdz[j] * rdz[j];
-            let ok = orig_ok && len2[j].is_finite() && len2[j] > 1e-24;
+            let ok = orig_ok && vec3_finite(dirs[j]) && len2[j].is_finite() && len2[j] > 1e-24;
             valid[j] = ok;
             all_unit &= (len2[j] - 1.0).abs() < 1e-5;
             all_valid &= ok;
@@ -905,9 +945,11 @@ pub fn raycast_dda_packet4(
             rox[j] = (oxj - o[0]) * inv_v;
             roy[j] = (oyj - o[1]) * inv_v;
             roz[j] = (ozj - o[2]) * inv_v;
-            let ok = len2[j].is_finite()
-                && len2[j] > 1e-24
-                && (oxj + oyj + ozj).is_finite();
+            let ok = vec3_finite(origins[j])
+                && vec3_finite([rox[j], roy[j], roz[j]])
+                && vec3_finite(dirs[j])
+                && len2[j].is_finite()
+                && len2[j] > 1e-24;
             valid[j] = ok;
             all_unit &= (len2[j] - 1.0).abs() < 1e-5;
             all_valid &= ok;
@@ -1133,7 +1175,7 @@ fn traverse_brick_any_hit_upward(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
-    t_brick_exit: f32,
+    t_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
 ) -> bool {
@@ -1173,23 +1215,33 @@ fn traverse_brick_any_hit_upward(
     let mut slice = brick.slices[(lz & 7) as usize];
 
     while slice == 0 {
-        if t_max_vz >= t_brick_exit {
+        if !t_max_vz.is_finite() || t_max_vz > t_exit {
             return false;
         }
-        while t_max_vx < t_max_vz {
+        while t_max_vx <= t_max_vz {
             t_max_vx += t_delta_vx;
             lx += sx;
+            if (lx & !7) != 0 {
+                return false;
+            }
         }
-        while t_max_vy < t_max_vz {
+        while t_max_vy <= t_max_vz {
             t_max_vy += t_delta_vy;
             ly += sy;
+            if (ly & !7) != 0 {
+                return false;
+            }
         }
         t_max_vz += t_delta_vz;
         lz += 1;
-        if ((lx | ly | lz) & !7) != 0 {
+        if lz > 7 {
             return false;
         }
         slice = brick.slices[(lz & 7) as usize];
+    }
+
+    if !t_max_vx.is_finite() && !t_max_vy.is_finite() && !t_max_vz.is_finite() {
+        return ((slice >> (((ly & 7) << 3) | (lx & 7))) & 1) != 0;
     }
 
     let step_bit_x = sx as u32;
@@ -1224,20 +1276,26 @@ fn traverse_brick_any_hit_upward(
             slice = brick.slices[(lz & 7) as usize];
             if slice == 0 {
                 loop {
-                    if t_max_vz >= t_brick_exit {
+                    if !t_max_vz.is_finite() || t_max_vz > t_exit {
                         return false;
                     }
-                    while t_max_vx < t_max_vz {
+                    while t_max_vx <= t_max_vz {
                         t_max_vx += t_delta_vx;
                         lx += sx;
+                        if (lx & !7) != 0 {
+                            return false;
+                        }
                     }
-                    while t_max_vy < t_max_vz {
+                    while t_max_vy <= t_max_vz {
                         t_max_vy += t_delta_vy;
                         ly += sy;
+                        if (ly & !7) != 0 {
+                            return false;
+                        }
                     }
                     t_max_vz += t_delta_vz;
                     lz += 1;
-                    if ((lx | ly | lz) & !7) != 0 {
+                    if lz > 7 {
                         return false;
                     }
                     slice = brick.slices[(lz & 7) as usize];
@@ -1324,7 +1382,6 @@ fn raycast_any_hit_dense_upward(
         if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
             if let Some(&slot) = slots.get(lut_idx) {
                 if let Some(brick) = bricks.get(slot as usize) {
-                    let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                     if traverse_brick_any_hit_upward(
                         brick,
                         ro,
@@ -1336,7 +1393,7 @@ fn raycast_any_hit_dense_upward(
                         min_by + ry as i32,
                         min_bz + rz as i32,
                         t_brick_enter,
-                        t_brick_exit,
+                        t_exit,
                         last_axis,
                         t_delta_v,
                     ) {
@@ -1582,7 +1639,6 @@ fn raycast_any_hit_hash_upward(
         && t_brick_enter <= t_exit
     {
         if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
-            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
             if traverse_brick_any_hit_upward(
                 brick,
                 ro,
@@ -1594,7 +1650,7 @@ fn raycast_any_hit_hash_upward(
                 by,
                 bz,
                 t_brick_enter,
-                t_brick_exit,
+                t_exit,
                 last_axis,
                 t_delta_v,
             ) {
@@ -1636,7 +1692,6 @@ fn traverse_brick_optical(
     by: i32,
     bz: i32,
     t_brick_enter: f32,
-    t_brick_exit: f32,
     last_axis: i8,
     t_delta_v: [f32; 3],
     first_hit_vox: &mut Option<f32>,
@@ -1683,23 +1738,39 @@ fn traverse_brick_optical(
     let mut t_cur = t_brick_enter;
     let mut slice = brick.slices[(lz & 7) as usize];
 
+    if !t_max_vx.is_finite() && !t_max_vy.is_finite() && !t_max_vz.is_finite() {
+        if t_cur < t_exit && ((slice >> (((ly & 7) << 3) | (lx & 7))) & 1) != 0 {
+            if first_hit_vox.is_none() {
+                *first_hit_vox = Some(t_cur.max(0.0));
+            }
+            *occupied_vox_len += (t_exit - t_cur).max(0.0);
+        }
+        return;
+    }
+
     while t_cur < t_exit {
         if slice == 0 {
-            if t_max_vz >= t_brick_exit {
+            if sz == 0 || !t_max_vz.is_finite() || t_max_vz >= t_exit {
                 break;
             }
-            while t_max_vx < t_max_vz {
+            while t_max_vx <= t_max_vz {
                 t_max_vx += t_delta_vx;
                 lx += sx;
+                if (lx & !7) != 0 {
+                    return;
+                }
             }
-            while t_max_vy < t_max_vz {
+            while t_max_vy <= t_max_vz {
                 t_max_vy += t_delta_vy;
                 ly += sy;
+                if (ly & !7) != 0 {
+                    return;
+                }
             }
             t_cur = t_max_vz;
             t_max_vz += t_delta_vz;
             lz += sz;
-            if ((lx | ly | lz) & !7) != 0 {
+            if (lz & !7) != 0 {
                 break;
             }
             slice = brick.slices[(lz & 7) as usize];
@@ -1796,6 +1867,7 @@ fn trace_optical_depth_clipped(
 
     if let Some(lut) = dense_lut {
         let slots = lut.slots;
+        let occ_bits = lut.occ_bits;
         let min_bx = i32::from(lut.min_b[0]);
         let min_by = i32::from(lut.min_b[1]);
         let min_bz = i32::from(lut.min_b[2]);
@@ -1816,27 +1888,27 @@ fn trace_optical_depth_clipped(
             let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
             let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
 
-            while let Some(&slot) = slots.get(lut_idx) {
-                if slot != DenseLutRef::EMPTY {
-                    if let Some(brick) = bricks.get(slot as usize) {
-                        let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
-                        traverse_brick_optical(
-                            brick,
-                            ro,
-                            rd,
-                            inv_d,
-                            step,
-                            t_exit,
-                            min_bx + rx as i32,
-                            min_by + ry as i32,
-                            min_bz + rz as i32,
-                            t_brick_enter,
-                            t_brick_exit,
-                            last_axis,
-                            t_delta_v,
-                            &mut first_hit_vox,
-                            &mut occupied_vox_len,
-                        );
+            while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
+                if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
+                    if let Some(&slot) = slots.get(lut_idx) {
+                        if let Some(brick) = bricks.get(slot as usize) {
+                            traverse_brick_optical(
+                                brick,
+                                ro,
+                                rd,
+                                inv_d,
+                                step,
+                                t_exit,
+                                min_bx + rx as i32,
+                                min_by + ry as i32,
+                                min_bz + rz as i32,
+                                t_brick_enter,
+                                last_axis,
+                                t_delta_v,
+                                &mut first_hit_vox,
+                                &mut occupied_vox_len,
+                            );
+                        }
                     }
                 }
 
@@ -1893,7 +1965,6 @@ fn trace_optical_depth_clipped(
             && t_brick_enter <= t_exit
         {
             if let Some(brick) = grid.get_brick_xyz(bx as i16, by as i16, bz as i16) {
-                let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
                 traverse_brick_optical(
                     brick,
                     ro,
@@ -1905,7 +1976,6 @@ fn trace_optical_depth_clipped(
                     by,
                     bz,
                     t_brick_enter,
-                    t_brick_exit,
                     last_axis,
                     t_delta_v,
                     &mut first_hit_vox,
@@ -1940,26 +2010,34 @@ fn trace_optical_depth_clipped(
 ///
 /// Uses 4-ray packet DDA (`raycast_any_hit_packet4_upward`) with 4-lane golden-angle
 /// rotation recurrences when the grid has a dense LUT.
-/// Returns `1.0` in unobstructed sky / empty grids and `0.0` inside an enclosed box.
+/// Returns `0.0` if `n_rays == 0` or `origin` contains any non-finite coordinate,
+/// `1.0` in unobstructed sky / empty grids, and `0.0` inside an enclosed box.
 pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f32 {
-    if grid.is_empty() || n_rays == 0 {
-        return 1.0;
+    if n_rays == 0 || !vec3_finite(origin) {
+        return 0.0;
     }
-    if !(origin[0] + origin[1] + origin[2]).is_finite() {
+    if grid.is_empty() {
         return 1.0;
     }
 
     let (bmin_w, bmax_w) = grid.bbox_world_m();
-    let dx = (bmax_w[0] - bmin_w[0])
-        .max((origin[0] - bmin_w[0]).abs())
-        .max((bmax_w[0] - origin[0]).abs());
-    let dy = (bmax_w[1] - bmin_w[1])
-        .max((origin[1] - bmin_w[1]).abs())
-        .max((bmax_w[1] - origin[1]).abs());
-    let dz = (bmax_w[2] - bmin_w[2])
-        .max((origin[2] - bmin_w[2]).abs())
-        .max((bmax_w[2] - origin[2]).abs());
-    let max_dist_m = sqrt_f32(dx * dx + dy * dy + dz * dz) + grid.voxel_size_m() * 4.0 + 1.0;
+    let dx = (f64::from(bmax_w[0]) - f64::from(bmin_w[0]))
+        .max((f64::from(origin[0]) - f64::from(bmin_w[0])).abs())
+        .max((f64::from(bmax_w[0]) - f64::from(origin[0])).abs());
+    let dy = (f64::from(bmax_w[1]) - f64::from(bmin_w[1]))
+        .max((f64::from(origin[1]) - f64::from(bmin_w[1])).abs())
+        .max((f64::from(bmax_w[1]) - f64::from(origin[1])).abs());
+    let dz = (f64::from(bmax_w[2]) - f64::from(bmin_w[2]))
+        .max((f64::from(origin[2]) - f64::from(bmin_w[2])).abs())
+        .max((f64::from(bmax_w[2]) - f64::from(origin[2])).abs());
+    let span_sq = dx * dx + dy * dy + dz * dz;
+    let max_dist_m = if span_sq.is_finite() {
+        f64::from(sqrt_f32(span_sq.min(f64::from(f32::MAX)) as f32))
+            + f64::from(grid.voxel_size_m()) * 4.0
+            + 1.0
+    } else {
+        f64::from(f32::MAX)
+    };
 
     // Hoist voxel-space origin, AABB, and dense LUT lookup once outside the ray loop.
     let o = grid.origin_xyz_m();
@@ -1969,7 +2047,10 @@ pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f
         (origin[1] - o[1]) * inv_v,
         (origin[2] - o[2]) * inv_v,
     ];
-    let max_t_vox = max_dist_m * inv_v;
+    if !vec3_finite(ro) {
+        return 1.0;
+    }
+    let max_t_vox = (max_dist_m * f64::from(inv_v)).min(f64::from(f32::MAX)) as f32;
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
     let max_b = [i32::from(bb[3]), i32::from(bb[4]), i32::from(bb[5])];
@@ -2119,7 +2200,14 @@ pub fn compute_spray_penetration(
     cfg: &NozzleConfig,
 ) -> SprayPenetration {
     let n_rays = cfg.n_rays;
-    if n_rays == 0 || !cfg.max_dist_m.is_finite() || cfg.max_dist_m <= 0.0 {
+    if n_rays == 0
+        || !cfg.max_dist_m.is_finite()
+        || cfg.max_dist_m <= 0.0
+        || !vec3_finite(cfg.origin_m)
+        || !vec3_finite(cfg.aim_dir)
+        || !cfg.fan_half_angle_rad.is_finite()
+        || !cfg.extinction_coeff.is_finite()
+    {
         return SprayPenetration::default();
     }
 
@@ -2129,7 +2217,7 @@ pub fn compute_spray_penetration(
     if !aim_len2.is_finite() || aim_len2 <= 1e-24 {
         return SprayPenetration::default();
     }
-    if !(cfg.origin_m[0] + cfg.origin_m[1] + cfg.origin_m[2]).is_finite() || grid.is_empty() {
+    if grid.is_empty() {
         return SprayPenetration {
             hit_fraction: 0.0,
             mean_first_hit_m: 0.0,
@@ -2172,7 +2260,10 @@ pub fn compute_spray_penetration(
         (cfg.origin_m[1] - o[1]) * inv_v,
         (cfg.origin_m[2] - o[2]) * inv_v,
     ];
-    let max_t_vox = cfg.max_dist_m * inv_v;
+    if !vec3_finite(ro) {
+        return SprayPenetration::default();
+    }
+    let max_t_vox = (cfg.max_dist_m * inv_v).min(f32::MAX);
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
     let max_b = [i32::from(bb[3]), i32::from(bb[4]), i32::from(bb[5])];
@@ -2284,16 +2375,42 @@ pub fn compute_spray_penetration(
 /// when `effective_volume_m3 > gap_threshold_m3`, else `0.0 L/ha`.
 pub fn compute_spray_map(trees: &[TreeSprayInput], cfg: &SprayMapConfig) -> Vec<SprayCell> {
     let mut cells = Vec::with_capacity(trees.len());
-    let ref_ok = cfg.ref_volume_m3.is_finite() && cfg.ref_volume_m3 > 0.0;
-    let alpha_void = cfg.alpha_void.clamp(0.0, 1.0);
-    let min_dose = cfg.min_l_ha.max(0.0);
-    let max_dose = cfg.max_l_ha.max(min_dose);
-    let base_l_ha = cfg.base_l_ha.max(0.0);
+    let cfg_ok = cfg.ref_volume_m3.is_finite()
+        && cfg.ref_volume_m3 > 0.0
+        && cfg.base_l_ha.is_finite()
+        && cfg.base_l_ha >= 0.0
+        && cfg.alpha_void.is_finite()
+        && cfg.min_l_ha.is_finite()
+        && cfg.max_l_ha.is_finite()
+        && cfg.gap_threshold_m3.is_finite();
+    let alpha_void = if cfg.alpha_void.is_finite() {
+        f64::from(cfg.alpha_void).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let min_dose = if cfg.min_l_ha.is_finite() {
+        f64::from(cfg.min_l_ha).max(0.0)
+    } else {
+        0.0
+    };
+    let max_dose = if cfg.max_l_ha.is_finite() {
+        f64::from(cfg.max_l_ha).max(min_dose)
+    } else {
+        min_dose
+    };
+    let base_l_ha = if cfg.base_l_ha.is_finite() {
+        f64::from(cfg.base_l_ha).max(0.0)
+    } else {
+        0.0
+    };
+    let ref_vol = f64::from(cfg.ref_volume_m3);
+    let gap_threshold = f64::from(cfg.gap_threshold_m3).max(0.0);
 
     for t in trees {
-        let is_gap = !ref_ok
+        let is_gap = !cfg_ok
             || !t.effective_volume_m3.is_finite()
-            || t.effective_volume_m3 <= cfg.gap_threshold_m3;
+            || t.effective_volume_m3 <= 0.0
+            || f64::from(t.effective_volume_m3) <= gap_threshold;
         if is_gap {
             cells.push(SprayCell {
                 tree_id: t.tree_id,
@@ -2304,20 +2421,29 @@ pub fn compute_spray_map(trees: &[TreeSprayInput], cfg: &SprayMapConfig) -> Vec<
             });
         } else {
             let porosity = if t.porosity_ratio.is_finite() {
-                t.porosity_ratio.clamp(0.0, 1.0)
+                f64::from(t.porosity_ratio).clamp(0.0, 1.0)
             } else {
                 0.0
             };
-            let raw = base_l_ha
-                * (t.effective_volume_m3 / cfg.ref_volume_m3)
-                * (1.0 - alpha_void * porosity);
-            let dose_l_ha = raw.clamp(min_dose, max_dose);
+            let porosity_factor = (1.0 - alpha_void * porosity).max(0.0);
+            let raw = if porosity_factor == 0.0 || base_l_ha == 0.0 {
+                0.0
+            } else {
+                (base_l_ha * (f64::from(t.effective_volume_m3) / ref_vol)) * porosity_factor
+            };
+            let dose_f64 = if raw.is_finite() {
+                raw.clamp(min_dose, max_dose)
+            } else {
+                max_dose
+            };
+            let dose_l_ha = dose_f64 as f32;
+            let shutoff = !dose_l_ha.is_finite() || dose_l_ha <= 0.0;
             cells.push(SprayCell {
                 tree_id: t.tree_id,
                 x_m: t.x_m,
                 y_m: t.y_m,
-                dose_l_ha,
-                shutoff: dose_l_ha <= 0.0,
+                dose_l_ha: if shutoff { 0.0 } else { dose_l_ha },
+                shutoff,
             });
         }
     }

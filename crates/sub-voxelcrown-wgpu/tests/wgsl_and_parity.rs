@@ -5,9 +5,9 @@ use sub_voxelcrown_core::{
     SparseBrickGrid,
 };
 use sub_voxelcrown_wgpu::{
-    voxelize_points_gpu, voxelize_points_with, GpuBrickGrid, GpuContext, GpuRay, GpuWorkspace,
-    CANOPY_NEIGHBORS_WGSL, DDA_RAYCAST_WGSL, SHADER_MODULES, SPRAY_PENETRATION_WGSL,
-    SVF_HEMISPHERE_WGSL, VOXELIZE_WGSL,
+    encode_voxelize_into, voxelize_points_gpu, voxelize_points_with, GpuBrickGrid, GpuContext,
+    GpuRay, GpuWorkspace, WgpuError, CANOPY_NEIGHBORS_WGSL, DDA_RAYCAST_WGSL, SHADER_MODULES,
+    SPRAY_PENETRATION_WGSL, SVF_HEMISPHERE_WGSL, VOXELIZE_WGSL,
 };
 
 #[test]
@@ -67,10 +67,11 @@ fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
 fn try_gpu_context(test_name: &str) -> Option<GpuContext> {
     match GpuContext::new_blocking() {
         Ok(ctx) => Some(ctx),
-        Err(err) => {
-            eprintln!("[skip] {test_name}: no wgpu adapter available ({err})");
+        Err(WgpuError::NoAdapter) => {
+            eprintln!("[skip] {test_name}: no wgpu adapter available");
             None
         }
+        Err(err) => panic!("{test_name}: unexpected wgpu initialization error: {err}"),
     }
 }
 
@@ -294,6 +295,17 @@ fn gpu_svf_matches_cpu() {
             "porous crown SVF mismatch at {o:?}: gpu={g}, cpu={c}"
         );
     }
+
+    // 5. High ray count (n_rays = 6000, covering i = 5363) verifies zero golden-angle drift.
+    let hi_origin = [0.35_f32, -0.25, 1.1];
+    let gpu_hi_svf = gpu_crown
+        .compute_svf_batch(&ctx, &[hi_origin], 6_000)
+        .unwrap()[0];
+    let cpu_hi_svf = compute_svf(&crown_grid, hi_origin, 6_000);
+    assert!(
+        (gpu_hi_svf - cpu_hi_svf).abs() < 1e-3,
+        "high-ray-count SVF mismatch (n_rays=6000): gpu={gpu_hi_svf}, cpu={cpu_hi_svf}"
+    );
 }
 
 #[test]
@@ -770,4 +782,279 @@ fn gpu_workspace_reuse_across_sizes_matches_cpu() {
     let (occ_b, intr_b, bnd_b) = cpu_count_voxel_stats(&grid_b);
     assert_eq!(ws.allocation_count(), allocs_stats);
     assert_eq!((stats_b.occupied, stats_b.interior, stats_b.boundary), (occ_b, intr_b, bnd_b));
+}
+
+#[test]
+fn svf_golden_angle_fixed_point_stays_sub_microradian() {
+    // Mirrors `svf_hemisphere.wgsl` constants and fractional turn reduction.
+    const GOLDEN_TURN_U32: u32 = 0x61C8_8646;
+    const INV_TWO_POW_32: f32 = 2.328_306_4e-10;
+    const GOLDEN_TURN_REM: f32 = 1.170_601_4e-10;
+    const TAU32: f32 = std::f32::consts::TAU;
+
+    let golden_frac_f64 = (3.0_f64 - 5.0_f64.sqrt()) * 0.5;
+    let tau64 = std::f64::consts::TAU;
+    let mut max_err = 0.0_f64;
+
+    for i in (0u32..=65_535).chain([100_000, 500_000, 1_000_000]) {
+        let turn_hi = (i.wrapping_mul(GOLDEN_TURN_U32) as f32) * INV_TWO_POW_32;
+        let frac = (turn_hi + (i as f32) * GOLDEN_TURN_REM).fract();
+        let phi = f64::from(frac * TAU32);
+        let expected = ((f64::from(i) * golden_frac_f64).fract()) * tau64;
+        let mut diff = (phi - expected).abs() % tau64;
+        if diff > std::f64::consts::PI {
+            diff = tau64 - diff;
+        }
+        if diff > max_err {
+            max_err = diff;
+        }
+    }
+    assert!(
+        max_err < 1e-5,
+        "golden angle drift exceeded 1e-5 rad: max_err={max_err:.3e}"
+    );
+}
+
+#[test]
+fn gpu_dda_empty_z_slice_skip_and_large_coords_match_cpu() {
+    let Some(ctx) = try_gpu_context("gpu_dda_empty_z_slice_skip_and_large_coords_match_cpu") else {
+        return;
+    };
+
+    // Counterexample 1: 1 m voxels, origin (0.5, 0.5, 0.5), dir +Z, max_dist = 0.5,
+    // occupied (0, 0, 1) with and without unrelated (7, 7, 0) (triggers empty Z-slice skip
+    // when (7, 7, 0) is absent vs normal stepping when present).
+    let pts_skip = [[0.5_f32, 0.5, 1.5]];
+    let pts_noskip = [[0.5_f32, 0.5, 1.5], [7.5, 7.5, 0.5]];
+    let grid_skip =
+        SparseBrickGrid::from_points_with_origin(&pts_skip, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let grid_noskip =
+        SparseBrickGrid::from_points_with_origin(&pts_noskip, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let gpu_skip = GpuBrickGrid::upload(&ctx, &grid_skip).unwrap();
+    let gpu_noskip = GpuBrickGrid::upload(&ctx, &grid_noskip).unwrap();
+
+    let ray_z = GpuRay::new([0.5, 0.5, 0.5], [0.0, 0.0, 1.0], 0.5);
+    // Large finite coordinates where f32 `t_max_vx + t_delta_vx == t_max_vx` must terminate cleanly.
+    let ray_large = GpuRay::new(
+        [-33_554_436.0, 0.5, -25_165_830.0],
+        [0.8, 0.0, 0.6],
+        1.0e8,
+    );
+    let batch = [ray_z, ray_large];
+
+    let hits_skip = gpu_skip.raycast_batch(&ctx, &batch).unwrap();
+    let hits_noskip = gpu_noskip.raycast_batch(&ctx, &batch).unwrap();
+
+    let g_skip = hits_skip[0]
+        .to_ray_hit()
+        .expect("empty-Z-slice skip must still hit (0, 0, 1) at exact max_dist = 0.5");
+    let g_noskip = hits_noskip[0]
+        .to_ray_hit()
+        .expect("non-skip grid must hit (0, 0, 1) at exact max_dist = 0.5");
+    let c_skip = raycast_dda(&grid_skip, ray_z.origin, ray_z.dir, ray_z.max_dist_m)
+        .expect("CPU empty-Z-slice skip must hit (0, 0, 1)");
+    let c_noskip = raycast_dda(&grid_noskip, ray_z.origin, ray_z.dir, ray_z.max_dist_m)
+        .expect("CPU non-skip must hit (0, 0, 1)");
+
+    assert_eq!(g_skip.voxel, [0, 0, 1]);
+    assert_eq!(g_skip.normal, [0, 0, -1]);
+    assert!((g_skip.distance_m - 0.5).abs() < 1e-5);
+    assert_eq!(g_skip.voxel, g_noskip.voxel);
+    assert_eq!(g_skip.normal, g_noskip.normal);
+    assert_eq!(g_skip.voxel, c_skip.voxel);
+    assert_eq!(g_noskip.voxel, c_noskip.voxel);
+
+    // Counterexample 2: exact diagonal tie (`t_max_vx == t_max_vz`) through empty Z-slice 0.
+    let pts_tie_skip = [[3.5_f32, 3.5, 1.5], [4.5, 3.5, 1.5]];
+    let pts_tie_noskip = [[3.5_f32, 3.5, 1.5], [4.5, 3.5, 1.5], [7.5, 7.5, 0.5]];
+    let grid_tie_skip =
+        SparseBrickGrid::from_points_with_origin(&pts_tie_skip, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let grid_tie_noskip =
+        SparseBrickGrid::from_points_with_origin(&pts_tie_noskip, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let gpu_tie_skip = GpuBrickGrid::upload(&ctx, &grid_tie_skip).unwrap();
+    let gpu_tie_noskip = GpuBrickGrid::upload(&ctx, &grid_tie_noskip).unwrap();
+
+    let ray_tie = GpuRay::new([3.5, 3.5, 0.5], [1.0, 0.0, 1.0], 5.0);
+    let hit_tie_skip = gpu_tie_skip.raycast_batch(&ctx, &[ray_tie]).unwrap()[0]
+        .to_ray_hit()
+        .expect("tie skip hit");
+    let hit_tie_noskip = gpu_tie_noskip.raycast_batch(&ctx, &[ray_tie]).unwrap()[0]
+        .to_ray_hit()
+        .expect("tie non-skip hit");
+    let cpu_tie_skip = raycast_dda(&grid_tie_skip, ray_tie.origin, ray_tie.dir, ray_tie.max_dist_m)
+        .expect("CPU tie skip hit");
+    let cpu_tie_noskip =
+        raycast_dda(&grid_tie_noskip, ray_tie.origin, ray_tie.dir, ray_tie.max_dist_m)
+            .expect("CPU tie non-skip hit");
+
+    assert_eq!(hit_tie_skip.voxel, hit_tie_noskip.voxel);
+    assert_eq!(hit_tie_skip.normal, hit_tie_noskip.normal);
+    assert_eq!(hit_tie_skip.voxel, cpu_tie_skip.voxel);
+    assert_eq!(hit_tie_noskip.voxel, cpu_tie_noskip.voxel);
+}
+
+#[test]
+fn gpu_dda_svf_spray_reject_non_finite_without_hang() {
+    let Some(ctx) = try_gpu_context("gpu_dda_svf_spray_reject_non_finite_without_hang") else {
+        return;
+    };
+
+    let pts = [[0.5_f32, 0.5, 0.5], [0.5, 0.5, 1.5]];
+    let grid = SparseBrickGrid::from_points_with_origin(&pts, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let gpu_grid = GpuBrickGrid::upload(&ctx, &grid).unwrap();
+
+    let rays = [
+        GpuRay::new([f32::NAN, 0.5, 0.5], [1.0, 0.0, 0.0], 5.0),
+        GpuRay::new([f32::INFINITY, 0.5, 0.5], [-1.0, 0.0, 0.0], 5.0),
+        GpuRay::new([f32::NEG_INFINITY, 0.5, 0.5], [1.0, 0.0, 0.0], 5.0),
+        GpuRay::new([-1.0, 0.5, 0.5], [f32::NAN, 0.0, 0.0], 5.0),
+        GpuRay::new([-1.0, 0.5, 0.5], [f32::INFINITY, 0.0, 0.0], 5.0),
+        GpuRay::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], f32::NAN),
+        GpuRay::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], f32::INFINITY),
+        GpuRay::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0),
+        GpuRay::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], -2.0),
+        GpuRay::new([-1.0, 0.5, 0.5], [0.0, 0.0, 0.0], 5.0),
+        // Control valid hit in the same dispatch to prove clean completion.
+        GpuRay::new([-1.0, 0.5, 0.5], [1.0, 0.0, 0.0], 5.0),
+    ];
+
+    let hits = gpu_grid.raycast_batch(&ctx, &rays).unwrap();
+    for (i, h) in hits[..rays.len() - 1].iter().enumerate() {
+        assert_eq!(h.hit, 0, "invalid ray {i} must return miss (hit == 0)");
+    }
+    let valid_hit = hits
+        .last()
+        .unwrap()
+        .to_ray_hit()
+        .expect("control ray must hit (0, 0, 0)");
+    assert_eq!(valid_hit.voxel, [0, 0, 0]);
+
+    // SVF non-finite origins and n_rays == 0 return 0.0 cleanly (matching CPU).
+    let svf_vals = gpu_grid
+        .compute_svf_batch(
+            &ctx,
+            &[
+                [f32::NAN, 0.5, 0.5],
+                [f32::INFINITY, 0.5, 0.5],
+                [0.5, f32::NEG_INFINITY, 0.5],
+                [0.5, 0.5, 5.0],
+            ],
+            64,
+        )
+        .unwrap();
+    assert_eq!(svf_vals[0], 0.0);
+    assert_eq!(svf_vals[1], 0.0);
+    assert_eq!(svf_vals[2], 0.0);
+    assert!((svf_vals[3] - 1.0).abs() < 1e-6);
+
+    let svf_zero_rays = gpu_grid
+        .compute_svf_batch(&ctx, &[[0.5, 0.5, 5.0]], 0)
+        .unwrap();
+    assert_eq!(svf_zero_rays[0], 0.0);
+
+    // Spray non-finite configs return cleanly without hanging.
+    let nan_origin_cfg = NozzleConfig {
+        origin_m: [f32::NAN, 0.0, 0.5],
+        aim_dir: [1.0, 0.0, 0.0],
+        fan_half_angle_rad: 0.2,
+        n_rays: 16,
+        max_dist_m: 4.0,
+        extinction_coeff: 1.5,
+    };
+    let sp_nan = gpu_grid
+        .compute_spray_penetration(&ctx, &nan_origin_cfg)
+        .unwrap();
+    assert_eq!(sp_nan.hit_fraction, 0.0);
+    assert_eq!(sp_nan.exit_transmission, 1.0);
+
+    let nan_dist_cfg = NozzleConfig {
+        origin_m: [-1.0, 0.5, 0.5],
+        max_dist_m: f32::NAN,
+        ..nan_origin_cfg
+    };
+    let sp_nan_dist = gpu_grid
+        .compute_spray_penetration(&ctx, &nan_dist_cfg)
+        .unwrap();
+    assert_eq!(sp_nan_dist.rays_cast, 0);
+}
+
+#[test]
+fn gpu_voxelize_decimal_boundaries_and_non_finite_rejection() {
+    let Some(ctx) = try_gpu_context("gpu_voxelize_decimal_boundaries_and_non_finite_rejection")
+    else {
+        return;
+    };
+
+    // Non-finite point rejection across all host entry points.
+    let mut ws = GpuWorkspace::new();
+    for bad_pt in [
+        [f32::NAN, 0.5, 0.5],
+        [0.5, f32::INFINITY, 0.5],
+        [0.5, 0.5, f32::NEG_INFINITY],
+    ] {
+        let pts = [[0.15_f32, 0.15, 0.15], bad_pt];
+        assert!(matches!(
+            voxelize_points_gpu(&ctx, &pts, [0.0, 0.0, 0.0], 0.1, [2, 2, 2]),
+            Err(WgpuError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            voxelize_points_with(&ctx, &pts, [0.0, 0.0, 0.0], 0.1, [2, 2, 2], &mut ws),
+            Err(WgpuError::InvalidInput(_))
+        ));
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-vox-non-finite"),
+            });
+        assert!(matches!(
+            encode_voxelize_into(&ctx, &mut enc, &pts, [0.0, 0.0, 0.0], 0.1, [2, 2, 2], &mut ws),
+            Err(WgpuError::InvalidInput(_))
+        ));
+    }
+
+    // Decimal boundary parity against CPU `f64` voxelization, explicitly including
+    // `x = 0.5, voxel_size_m = 0.1` and other non-dyadic decimal multiples.
+    for &(origin, vs) in &[
+        ([0.0_f32, 0.0, 0.0], 0.1_f32),
+        ([0.0_f32, 0.0, 0.0], 0.05_f32),
+        ([0.0_f32, 0.0, 0.0], 0.2_f32),
+        ([-0.3_f32, 0.1, -0.2], 0.1_f32),
+        ([-0.3_f32, 0.1, -0.2], 0.15_f32),
+    ] {
+        let lut_dims = [3u32, 2, 2];
+        let mut pts = vec![
+            [origin[0] + 0.5, origin[1] + 0.5, origin[2] + 0.5],
+            [origin[0] + 1.0, origin[1] + 0.7, origin[2] + 0.9],
+            [origin[0] + 1.3, origin[1] + 1.4, origin[2] + 1.5],
+        ];
+        for k in 0..20 {
+            let kf = k as f32;
+            pts.push([
+                origin[0] + kf * vs,
+                origin[1] + (kf * 0.5) * vs,
+                origin[2] + ((k % 12) as f32) * vs,
+            ]);
+        }
+
+        let cpu_grid = SparseBrickGrid::from_points_with_origin(&pts, origin, vs).unwrap();
+        let gpu_bricks =
+            voxelize_points_with(&ctx, &pts, origin, vs, lut_dims, &mut ws).unwrap();
+
+        let [nx, ny, nz] = lut_dims;
+        for bz in 0..nz {
+            for by in 0..ny {
+                for bx in 0..nx {
+                    let slot = ((bz * ny + by) * nx + bx) as usize;
+                    let expected = cpu_grid
+                        .get_brick(BrickCoord::new(bx as i16, by as i16, bz as i16))
+                        .copied()
+                        .unwrap_or(Brick64::EMPTY);
+                    assert_eq!(
+                        gpu_bricks[slot].slices, expected.slices,
+                        "decimal boundary mismatch for origin={origin:?}, vs={vs}, brick=({bx},{by},{bz})"
+                    );
+                }
+            }
+        }
+    }
 }

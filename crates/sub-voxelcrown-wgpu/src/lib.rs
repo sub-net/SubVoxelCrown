@@ -281,7 +281,7 @@ struct SprayParams {
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct VoxelizeParams {
     origin_xyz_m: [f32; 3],
-    inv_voxel_size: f32,
+    voxel_size_m: f32,
     lut_dims_xyz: [u32; 3],
     point_count: u32,
     dispatch_row_stride: u32,
@@ -453,7 +453,11 @@ fn plan_spray_dispatch(grid_empty: bool, cfg: &NozzleConfig) -> Result<SprayPlan
     let n_rays_u32 = u32::try_from(n_rays)
         .map_err(|_| WgpuError::InvalidInput("spray ray count exceeds u32::MAX"))?;
 
-    if !(cfg.origin_m[0] + cfg.origin_m[1] + cfg.origin_m[2]).is_finite() || grid_empty {
+    if !cfg.origin_m[0].is_finite()
+        || !cfg.origin_m[1].is_finite()
+        || !cfg.origin_m[2].is_finite()
+        || grid_empty
+    {
         return Ok(SprayPlan::Unobstructed {
             rays_cast: n_rays_u32,
         });
@@ -830,9 +834,21 @@ impl GpuContext {
 /// voxelization passes, or 6-neighbor voxel statistics against a [`GpuBrickGrid`].
 ///
 /// Buffers grow monotonically using power-of-two capacity steps; shrinking batch sizes
-/// reuse existing allocations with zero stale-data leakage. Reuse one workspace across
-/// sequential submissions, or allocate separate workspaces for concurrent in-flight
-/// submissions.
+/// reuse existing allocations with zero stale-data leakage.
+///
+/// # Single-Submit-Per-Workspace Contract
+///
+/// Every `encode_*_into` method stages uniform and input uploads via `wgpu::Queue::write_buffer`,
+/// which executes *before* the next `queue.submit(...)`, and writes results into a single
+/// workspace-owned output buffer per operation. Therefore:
+/// - Encode **at most one** pass of a given operation (`raycast`, `svf`, `spray`, `voxelize`,
+///   or `voxel_stats`) per `queue.submit(...)` on a given [`GpuWorkspace`]. Calling the same
+///   `encode_*_into` twice before submitting overwrites the staged uniform/input buffer of the
+///   first pass before it executes.
+/// - Submit (and finish consuming any workspace output buffer) between sequential reuses of the
+///   same operation on one workspace, or allocate separate [`GpuWorkspace`] instances (or use the
+///   caller-owned `encode_*_pass` methods) for multi-encode command buffers and pipelined
+///   in-flight submissions.
 #[derive(Default)]
 pub struct GpuWorkspace {
     context_id: u64,
@@ -1625,6 +1641,13 @@ impl GpuBrickGrid {
     ///
     /// After submission, the first `rays.len()` [`GpuRayHit`] records reside in
     /// [`GpuWorkspace::hits_buffer`]. Portable across native backends and `wasm32-unknown-unknown`.
+    ///
+    /// # Single-Submit Rule
+    ///
+    /// Uses `queue.write_buffer` into `ws`'s reusable buffers; callers **must** submit `encoder`
+    /// before calling `encode_raycast_into` again on the same `ws`, or use separate
+    /// [`GpuWorkspace`] instances / [`Self::encode_raycast_pass`] for multiple raycast passes in
+    /// one submission.
     pub fn encode_raycast_into(
         &self,
         ctx: &GpuContext,
@@ -1786,6 +1809,13 @@ impl GpuBrickGrid {
     /// `encoder` using reusable buffers and a cached bind group inside `ws`.
     ///
     /// Portable across native backends and `wasm32-unknown-unknown`.
+    ///
+    /// # Single-Submit Rule
+    ///
+    /// Uses `queue.write_buffer` into `ws`'s reusable buffers; callers **must** submit `encoder`
+    /// before calling `encode_svf_into` again on the same `ws`, or use separate
+    /// [`GpuWorkspace`] instances / [`Self::encode_svf_pass`] for multiple SVF passes in one
+    /// submission.
     pub fn encode_svf_into(
         &self,
         ctx: &GpuContext,
@@ -1966,6 +1996,13 @@ impl GpuBrickGrid {
     ///
     /// Returns the number of fan rays written into [`GpuWorkspace::spray_rays_buffer`].
     /// Portable across native backends and `wasm32-unknown-unknown`.
+    ///
+    /// # Single-Submit Rule
+    ///
+    /// Uses `queue.write_buffer` into `ws`'s reusable parameter buffer; callers **must** submit
+    /// `encoder` before calling `encode_spray_penetration_into` again on the same `ws`, or use
+    /// separate [`GpuWorkspace`] instances / [`Self::encode_spray_penetration_pass`] for multiple
+    /// spray passes in one submission.
     pub fn encode_spray_penetration_into(
         &self,
         ctx: &GpuContext,
@@ -2127,6 +2164,13 @@ impl GpuBrickGrid {
     /// reusable buffers and a cached bind group inside `ws`.
     ///
     /// Portable across native backends and `wasm32-unknown-unknown`.
+    ///
+    /// # Single-Submit Rule
+    ///
+    /// Uses `queue.write_buffer` into `ws`'s reusable dispatch buffer; callers **must** submit
+    /// `encoder` before calling `encode_voxel_stats_into` again on the same `ws`, or use
+    /// separate [`GpuWorkspace`] instances / [`Self::encode_voxel_stats_pass`] for multiple
+    /// stats passes in one submission.
     pub fn encode_voxel_stats_into(
         &self,
         ctx: &GpuContext,
@@ -2332,9 +2376,10 @@ impl GpuBrickGrid {
                 encoder.copy_buffer_to_buffer(out_buf, 0, readback_buf, 0, out_bytes);
                 let sub = ctx.queue.submit(Some(encoder.finish()));
 
-                let ray_results: Vec<GpuSprayRayResult> =
-                    readback_pod_vec(&ctx.device, readback_buf, out_bytes, Some(sub))?;
-                Ok(aggregate_spray_ray_results(&ray_results, k_ext))
+                readback_mapped(&ctx.device, readback_buf, out_bytes, Some(sub), |data| {
+                    let ray_results: &[GpuSprayRayResult] = bytemuck::cast_slice(data);
+                    Ok(aggregate_spray_ray_results(ray_results, k_ext))
+                })
             }
         }
     }
@@ -2369,11 +2414,12 @@ impl GpuBrickGrid {
         encoder.copy_buffer_to_buffer(stats_buf, 0, readback_buf, 0, stats_bytes);
         let sub = ctx.queue.submit(Some(encoder.finish()));
 
-        let vals: Vec<GpuVoxelStats> =
-            readback_pod_vec(&ctx.device, readback_buf, stats_bytes, Some(sub))?;
-        vals.into_iter()
-            .next()
-            .ok_or(WgpuError::ReadbackFailed("missing voxel stats record"))
+        readback_mapped(&ctx.device, readback_buf, stats_bytes, Some(sub), |data| {
+            let vals: &[GpuVoxelStats] = bytemuck::cast_slice(data);
+            vals.first()
+                .copied()
+                .ok_or(WgpuError::ReadbackFailed("missing voxel stats record"))
+        })
     }
 }
 
@@ -2403,7 +2449,7 @@ pub fn encode_voxelize_pass(
     let (wg_x, wg_y, row_stride) = compute_dispatch_grid(point_count, WG_SIZE_256);
     let params = VoxelizeParams {
         origin_xyz_m: origin,
-        inv_voxel_size: 1.0 / voxel_size_m,
+        voxel_size_m,
         lut_dims_xyz: lut_dims,
         point_count,
         dispatch_row_stride: row_stride,
@@ -2450,8 +2496,17 @@ pub fn encode_voxelize_pass(
 /// Upload `points`, clear the active dense brick range, and encode a zero-readback GPU
 /// voxelization pass into `encoder` using reusable buffers and a cached bind group inside `ws`.
 ///
+/// Validates that all point coordinates are finite before encoding (returning
+/// [`WgpuError::InvalidInput`] on any `NaN` or `±Inf` coordinate).
 /// After submission, the dense bricks reside in [`GpuWorkspace::voxelize_bricks_buffer`].
 /// Portable across native backends and `wasm32-unknown-unknown`.
+///
+/// # Single-Submit Rule
+///
+/// Uses `queue.write_buffer` into `ws`'s reusable parameter and point buffers; callers **must**
+/// submit `encoder` before calling `encode_voxelize_into` again on the same `ws`, or use separate
+/// [`GpuWorkspace`] instances / [`encode_voxelize_pass`] for multiple voxelization passes in one
+/// submission.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_voxelize_into(
     ctx: &GpuContext,
@@ -2463,6 +2518,11 @@ pub fn encode_voxelize_into(
     ws: &mut GpuWorkspace,
 ) -> Result<(), WgpuError> {
     let total_bricks = validate_voxelize_args(origin, voxel_size_m, lut_dims)?;
+    for &[x, y, z] in points {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return Err(WgpuError::InvalidInput("point coordinates must be finite"));
+        }
+    }
     let brick_bytes = (total_bricks as u64)
         .checked_mul((WORDS_PER_BRICK * size_of::<u32>()) as u64)
         .ok_or(WgpuError::InvalidInput("brick output buffer size overflow"))?;
@@ -2480,7 +2540,7 @@ pub fn encode_voxelize_into(
     let (wg_x, wg_y, row_stride) = compute_dispatch_grid(point_count, WG_SIZE_256);
     let params = VoxelizeParams {
         origin_xyz_m: origin,
-        inv_voxel_size: 1.0 / voxel_size_m,
+        voxel_size_m,
         lut_dims_xyz: lut_dims,
         point_count,
         dispatch_row_stride: row_stride,
@@ -2590,17 +2650,23 @@ pub fn voxelize_points_with(
     encoder.copy_buffer_to_buffer(bricks_buf, 0, readback_buf, 0, brick_bytes);
     let sub = ctx.queue.submit(Some(encoder.finish()));
 
-    let words: Vec<u32> = readback_pod_vec(&ctx.device, readback_buf, brick_bytes, Some(sub))?;
-    bricks_from_u32_words(&words)
+    readback_mapped(&ctx.device, readback_buf, brick_bytes, Some(sub), |data| {
+        let words: &[u32] = bytemuck::cast_slice(data);
+        bricks_from_u32_words(words)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn readback_pod_vec<T: Pod>(
+fn readback_mapped<R, F>(
     device: &wgpu::Device,
     readback_buf: &wgpu::Buffer,
     byte_len: u64,
     submission: Option<wgpu::SubmissionIndex>,
-) -> Result<Vec<T>, WgpuError> {
+    decode: F,
+) -> Result<R, WgpuError>
+where
+    F: FnOnce(&[u8]) -> Result<R, WgpuError>,
+{
     let slice = readback_buf.slice(..byte_len);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -2637,12 +2703,24 @@ fn readback_pod_vec<T: Pod>(
             }
             let _guard = UnmapGuard { buf: readback_buf };
             let data = slice.get_mapped_range();
-            let typed: &[T] = bytemuck::cast_slice(&data);
-            Ok(typed.to_vec())
+            decode(&data)
         }
         Ok(Err(_)) => Err(WgpuError::ReadbackFailed("buffer map_async failed")),
         Err(e) => Err(e),
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn readback_pod_vec<T: Pod>(
+    device: &wgpu::Device,
+    readback_buf: &wgpu::Buffer,
+    byte_len: u64,
+    submission: Option<wgpu::SubmissionIndex>,
+) -> Result<Vec<T>, WgpuError> {
+    readback_mapped(device, readback_buf, byte_len, submission, |data| {
+        let typed: &[T] = bytemuck::cast_slice(data);
+        Ok(typed.to_vec())
+    })
 }
 
 #[cfg(test)]

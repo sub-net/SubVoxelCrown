@@ -39,10 +39,62 @@ pub const SVC1_METRICS_LEN: usize = 24;
 /// Maximum bricks permitted during decoding to bound memory against crafted headers.
 pub const SVC1_MAX_BRICKS: u32 = 2_000_000;
 
+/// Maximum total decoded grid memory (`coords + bricks + index + lookup`) permitted during decode.
+const SVC1_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum decoded-to-compressed amplification ratio permitted above 1,024 bricks.
+const SVC1_MAX_AMPLIFICATION: usize = 1_024;
+
+/// Mathematical upper bound on binary rANS decisions per 16-bit renormalization word.
+/// Every `SVC1` v1 context probability is clamped to `[8, 4088]`, so each 16-bit renorm
+/// step carries at most `log2(65408) / log2(4096 / 4088) ~= 5672` decisions.
+const MAX_DECISIONS_PER_RENORM_WORD: u64 = 5_700;
+
+/// Maximum `u16` decisions buffered in a single-pass compressed encode (~8 MiB).
+/// Grids above this threshold use checkpointed reverse encoding (~4.2 MiB peak ops buffer).
+const ENCODER_SINGLE_PASS_OPS_LIMIT: usize = 4_194_304;
+const ENCODER_CHECKPOINT_BRICKS: usize = 4_096;
+
 const SUPPORTED_FLAGS_MASK: u8 = SVC1_FLAG_COMPRESSED_RANS | SVC1_FLAG_HAS_METRICS;
 const CODEC_MODE_CTX_BRANS: u8 = 0x01;
 const STREAM_MODE_RAW: u8 = 0;
 const STREAM_MODE_RANS4: u8 = 1;
+
+#[inline]
+fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)
+        .map_err(|_| Error::AllocationLimitExceeded)?;
+    Ok(v)
+}
+
+fn estimate_decoded_bytes(brick_count: usize) -> Result<usize, Error> {
+    if brick_count == 0 {
+        return Ok(0);
+    }
+    let coords_bytes = brick_count
+        .checked_mul(core::mem::size_of::<BrickCoord>())
+        .ok_or(Error::AllocationLimitExceeded)?;
+    let bricks_bytes = brick_count
+        .checked_mul(core::mem::size_of::<Brick64>())
+        .ok_or(Error::AllocationLimitExceeded)?;
+    let index_bytes = brick_count
+        .checked_mul(core::mem::size_of::<(BrickCoord, u32)>())
+        .ok_or(Error::AllocationLimitExceeded)?;
+    let lookup_cap = brick_count
+        .checked_mul(2)
+        .and_then(|v| v.checked_next_power_of_two())
+        .ok_or(Error::AllocationLimitExceeded)?
+        .max(16);
+    let lookup_bytes = lookup_cap
+        .checked_mul(core::mem::size_of::<u64>() + core::mem::size_of::<u32>())
+        .ok_or(Error::AllocationLimitExceeded)?;
+    coords_bytes
+        .checked_add(bricks_bytes)
+        .and_then(|s| s.checked_add(index_bytes))
+        .and_then(|s| s.checked_add(lookup_bytes))
+        .ok_or(Error::AllocationLimitExceeded)
+}
 
 const COL0: u64 = 0x0101_0101_0101_0101;
 const COL7: u64 = 0x8080_8080_8080_8080;
@@ -178,10 +230,14 @@ fn encode_svc1_inner(
     };
 
     let mut out = if compressed {
-        let mut buf = Vec::with_capacity(SVC1_HEADER_LEN + grid.brick_count() * 24 + metrics_extra);
+        let initial_cap = SVC1_HEADER_LEN
+            .checked_add(grid.brick_count().min(65_536) * 24)
+            .and_then(|v| v.checked_add(metrics_extra))
+            .ok_or(Error::AllocationLimitExceeded)?;
+        let mut buf = try_vec_with_capacity(initial_cap)?;
         buf.extend_from_slice(&header);
         if brick_count > 0 {
-            encode_compressed_payload(grid, &mut buf);
+            encode_compressed_payload(grid, &mut buf)?;
         }
         buf
     } else {
@@ -189,7 +245,11 @@ fn encode_svc1_inner(
             .brick_count()
             .checked_mul(70)
             .ok_or(Error::AllocationLimitExceeded)?;
-        let mut buf = Vec::with_capacity(SVC1_HEADER_LEN + payload_len + metrics_extra);
+        let total_len = SVC1_HEADER_LEN
+            .checked_add(payload_len)
+            .and_then(|v| v.checked_add(metrics_extra))
+            .ok_or(Error::AllocationLimitExceeded)?;
+        let mut buf = try_vec_with_capacity(total_len)?;
         buf.extend_from_slice(&header);
         for c in grid.coords() {
             buf.extend_from_slice(&c.x.to_le_bytes());
@@ -203,6 +263,8 @@ fn encode_svc1_inner(
     };
 
     if let Some(m) = metrics {
+        out.try_reserve(SVC1_METRICS_LEN)
+            .map_err(|_| Error::AllocationLimitExceeded)?;
         out.extend_from_slice(&m.voxel_volume_m3.to_le_bytes());
         out.extend_from_slice(&m.hull_volume_m3.to_le_bytes());
         out.extend_from_slice(&m.porosity_ratio.to_le_bytes());
@@ -348,7 +410,7 @@ pub fn decode_svc1_with_metrics(
     }
 
     let grid = if hdr.is_compressed() {
-        let decoded = decode_compressed_payload(payload, n)?;
+        let decoded = decode_compressed_payload(payload, n, hdr.occupied_voxels, hdr.bbox_bricks)?;
         if decoded.occupied_voxels != hdr.occupied_voxels {
             return Err(Error::OccupiedCountMismatch);
         }
@@ -364,7 +426,7 @@ pub fn decode_svc1_with_metrics(
             decoded.occupied_voxels,
             decoded.dense_lut,
             decoded.lookup,
-        )
+        )?
     } else {
         let (coords, bricks) = decode_raw_payload(payload, n)?;
         let grid = SparseBrickGrid::from_sorted_bricks(
@@ -417,8 +479,11 @@ fn decode_raw_payload(
     if payload.len() > total {
         return Err(Error::TrailingBytes);
     }
+    if estimate_decoded_bytes(brick_count)? > SVC1_MAX_DECODED_BYTES {
+        return Err(Error::AllocationLimitExceeded);
+    }
 
-    let mut coords = Vec::with_capacity(brick_count);
+    let mut coords = try_vec_with_capacity(brick_count)?;
     for i in 0..brick_count {
         let o = i * 6;
         let x = i16::from_le_bytes([payload[o], payload[o + 1]]);
@@ -428,7 +493,7 @@ fn decode_raw_payload(
     }
 
     let mask_slice = &payload[coords_bytes..];
-    let mut bricks = Vec::with_capacity(brick_count);
+    let mut bricks = try_vec_with_capacity(brick_count)?;
     for i in 0..brick_count {
         let chunk: &[u8; 64] = mask_slice[i * 64..i * 64 + 64].try_into().unwrap();
         bricks.push(Brick64::from_le_bytes(chunk));
@@ -479,11 +544,18 @@ fn encode_substream(raw: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(data);
 }
 
-fn decode_substream(
-    input: &[u8],
+struct SubstreamFrame<'a> {
+    mode: u8,
+    uncomp_len: usize,
+    data: &'a [u8],
+}
+
+fn parse_substream_frame<'a>(
+    input: &'a [u8],
     pos: &mut usize,
+    min_uncompressed: usize,
     max_uncompressed: usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<SubstreamFrame<'a>, Error> {
     let hdr_end = pos.checked_add(9).ok_or(Error::TruncatedInput)?;
     if hdr_end > input.len() {
         return Err(Error::TruncatedInput);
@@ -495,6 +567,9 @@ fn decode_substream(
 
     if uncomp_len > max_uncompressed {
         return Err(Error::AllocationLimitExceeded);
+    }
+    if uncomp_len < min_uncompressed {
+        return Err(Error::CorruptCompressedStream("coord stream truncated"));
     }
     let data_end = pos.checked_add(comp_len).ok_or(Error::TruncatedInput)?;
     if data_end > input.len() {
@@ -508,9 +583,26 @@ fn decode_substream(
             if comp_len != uncomp_len {
                 return Err(Error::CorruptCompressedStream("raw substream length"));
             }
-            Ok(data.to_vec())
         }
-        STREAM_MODE_RANS4 => decode_rans4(data, uncomp_len),
+        STREAM_MODE_RANS4 => {}
+        _ => return Err(Error::CorruptCompressedStream("unknown substream mode")),
+    }
+
+    Ok(SubstreamFrame {
+        mode,
+        uncomp_len,
+        data,
+    })
+}
+
+fn decode_substream_frame(frame: SubstreamFrame<'_>) -> Result<Vec<u8>, Error> {
+    match frame.mode {
+        STREAM_MODE_RAW => {
+            let mut out = try_vec_with_capacity(frame.uncomp_len)?;
+            out.extend_from_slice(frame.data);
+            Ok(out)
+        }
+        STREAM_MODE_RANS4 => decode_rans4(frame.data, frame.uncomp_len),
         _ => Err(Error::CorruptCompressedStream("unknown substream mode")),
     }
 }
@@ -636,31 +728,35 @@ fn decode_bit_checked(state: &mut u32, rem: &mut &[u8], prob_one: u16) -> Result
     Ok(bit)
 }
 
-fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
+#[inline]
+fn count_brick_range_ops(bricks: &[Brick64]) -> Result<usize, Error> {
+    let mut total_ops = 0usize;
+    for brick in bricks {
+        let mut non_empty = 0usize;
+        for &s in &brick.slices {
+            non_empty += usize::from(s != 0);
+        }
+        total_ops = total_ops
+            .checked_add(8 + non_empty * 64)
+            .ok_or(Error::AllocationLimitExceeded)?;
+    }
+    Ok(total_ops)
+}
+
+fn process_brick_range<const EMIT: bool>(
+    grid: &SparseBrickGrid,
+    start: usize,
+    end: usize,
+    ctx_z: &mut [u16; 2],
+    ctx_v: &mut [u16; 32],
+    mut enc: Option<&mut BinaryRansEncoder>,
+) {
     let coords = grid.coords();
     let bricks = grid.bricks();
-
-    // 1. Delta-coded 48-bit Morton keys.
-    let mut coord_bytes = Vec::with_capacity(6 + coords.len() * 2);
-    let first_key = coords[0].morton_key();
-    coord_bytes.extend_from_slice(&first_key.to_le_bytes()[0..6]);
-    let mut prev_key = first_key;
-    for &c in &coords[1..] {
-        let k = c.morton_key();
-        let delta = k - prev_key;
-        encode_varint_u64(delta, &mut coord_bytes);
-        prev_key = k;
-    }
-
-    // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
-    // Morton monotonicity guarantees (x-1, y, z), (x, y-1, z), and (x, y, z-1) always precede c.
-    let mut ctx_z: [u16; 2] = [1600, 3200];
-    let mut ctx_v: [u16; 32] = initial_ctx_v();
-    let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 520);
     let mut ops_buf = [0u16; 64];
 
-    for (bi, brick) in bricks.iter().enumerate() {
-        let c = coords[bi];
+    for (bi, brick) in bricks[start..end].iter().enumerate() {
+        let c = coords[start + bi];
         let left_brick = c
             .x
             .checked_sub(1)
@@ -679,7 +775,11 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
         for (z, &slice) in brick.slices.iter().enumerate() {
             let z_ne = slice != 0;
             let p_z = ctx_z[prev_z_ne];
-            enc.push(z_ne, p_z);
+            if EMIT {
+                if let Some(ref mut e) = enc {
+                    e.push(z_ne, p_z);
+                }
+            }
             let pair_z = UPDATE_PAIR[p_z as usize];
             ctx_z[prev_z_ne] = if z_ne {
                 (pair_z >> 16) as u16
@@ -710,10 +810,14 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                     // All 8 voxels in this row are 0 with v_ctx == 0.
                     let mut p0 = ctx_v[0];
                     if p0 == 8 {
-                        row_ops.copy_from_slice(&[4088u16; 8]);
+                        if EMIT {
+                            row_ops.copy_from_slice(&[4088u16; 8]);
+                        }
                     } else {
                         for slot in row_ops.iter_mut() {
-                            *slot = 4096 - p0;
+                            if EMIT {
+                                *slot = 4096 - p0;
+                            }
                             p0 = UPDATE_PAIR[p0 as usize] as u16;
                         }
                         ctx_v[0] = p0;
@@ -728,13 +832,13 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                 let r3 = (((m3 >> shift) & 0xFF) as u32) << 3;
                 let r4 = (((m4 >> shift) & 0xFF) as u32) << 4;
 
-                row_ops[0] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op0 = encode_voxel_bit(
+                    ctx_v,
                     ((r0 & 1) | (r1 & 2) | (r2 & 4) | (r3 & 8) | (r4 & 16)) as usize,
                     (sr & 1) != 0,
                 );
-                row_ops[1] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op1 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 1) & 1)
                         | ((r1 >> 1) & 2)
                         | ((r2 >> 1) & 4)
@@ -742,8 +846,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 1) & 16)) as usize,
                     ((sr >> 1) & 1) != 0,
                 );
-                row_ops[2] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op2 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 2) & 1)
                         | ((r1 >> 2) & 2)
                         | ((r2 >> 2) & 4)
@@ -751,8 +855,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 2) & 16)) as usize,
                     ((sr >> 2) & 1) != 0,
                 );
-                row_ops[3] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op3 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 3) & 1)
                         | ((r1 >> 3) & 2)
                         | ((r2 >> 3) & 4)
@@ -760,8 +864,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 3) & 16)) as usize,
                     ((sr >> 3) & 1) != 0,
                 );
-                row_ops[4] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op4 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 4) & 1)
                         | ((r1 >> 4) & 2)
                         | ((r2 >> 4) & 4)
@@ -769,8 +873,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 4) & 16)) as usize,
                     ((sr >> 4) & 1) != 0,
                 );
-                row_ops[5] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op5 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 5) & 1)
                         | ((r1 >> 5) & 2)
                         | ((r2 >> 5) & 4)
@@ -778,8 +882,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 5) & 16)) as usize,
                     ((sr >> 5) & 1) != 0,
                 );
-                row_ops[6] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op6 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 6) & 1)
                         | ((r1 >> 6) & 2)
                         | ((r2 >> 6) & 4)
@@ -787,8 +891,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 6) & 16)) as usize,
                     ((sr >> 6) & 1) != 0,
                 );
-                row_ops[7] = encode_voxel_bit(
-                    &mut ctx_v,
+                let op7 = encode_voxel_bit(
+                    ctx_v,
                     (((r0 >> 7) & 1)
                         | ((r1 >> 7) & 2)
                         | ((r2 >> 7) & 4)
@@ -796,21 +900,121 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                         | ((r4 >> 7) & 16)) as usize,
                     ((sr >> 7) & 1) != 0,
                 );
+                if EMIT {
+                    row_ops[0] = op0;
+                    row_ops[1] = op1;
+                    row_ops[2] = op2;
+                    row_ops[3] = op3;
+                    row_ops[4] = op4;
+                    row_ops[5] = op5;
+                    row_ops[6] = op6;
+                    row_ops[7] = op7;
+                }
             }
-            enc.push_packed_slice(&ops_buf);
+            if EMIT {
+                if let Some(ref mut e) = enc {
+                    e.push_packed_slice(&ops_buf);
+                }
+            }
             prev_slice = slice;
             prev_z_ne = 1;
         }
     }
+}
+
+fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) -> Result<(), Error> {
+    encode_compressed_payload_with_limit(
+        grid,
+        out,
+        ENCODER_SINGLE_PASS_OPS_LIMIT,
+        ENCODER_CHECKPOINT_BRICKS,
+    )
+}
+
+fn encode_compressed_payload_with_limit(
+    grid: &SparseBrickGrid,
+    out: &mut Vec<u8>,
+    single_pass_ops_limit: usize,
+    checkpoint_bricks: usize,
+) -> Result<(), Error> {
+    let coords = grid.coords();
+    let bricks = grid.bricks();
+
+    // 1. Delta-coded 48-bit Morton keys.
+    let coord_init_cap = 6usize
+        .checked_add(coords.len().min(65_536) * 2)
+        .ok_or(Error::AllocationLimitExceeded)?;
+    let mut coord_bytes = try_vec_with_capacity(coord_init_cap)?;
+    let first_key = coords[0].morton_key();
+    coord_bytes.extend_from_slice(&first_key.to_le_bytes()[0..6]);
+    let mut prev_key = first_key;
+    for &c in &coords[1..] {
+        let k = c.morton_key();
+        let delta = k - prev_key;
+        encode_varint_u64(delta, &mut coord_bytes);
+        prev_key = k;
+    }
+
+    // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
+    // Exact decision count avoids 520 * bricks.len() over-allocation; huge grids switch
+    // to checkpointed reverse chunk encoding to cap peak encoder memory at ~4.2 MiB.
+    let total_ops = count_brick_range_ops(bricks)?;
+    let mut ctx_z: [u16; 2] = [1600, 3200];
+    let mut ctx_v: [u16; 32] = initial_ctx_v();
 
     out.push(CODEC_MODE_CTX_BRANS);
     encode_substream(&coord_bytes, out);
     let len_pos = out.len();
     out.extend_from_slice(&0u32.to_le_bytes());
     let stream_start = out.len();
-    enc.finish_into(out);
-    let mask_len = (out.len() - stream_start) as u32;
+
+    if total_ops <= single_pass_ops_limit {
+        let mut enc = BinaryRansEncoder::try_with_capacity(total_ops)?;
+        process_brick_range::<true>(
+            grid,
+            0,
+            bricks.len(),
+            &mut ctx_z,
+            &mut ctx_v,
+            Some(&mut enc),
+        );
+        enc.try_finish_into(out)?;
+    } else {
+        let chunk_bricks = checkpoint_bricks.max(1);
+        let num_chunks = bricks.len().div_ceil(chunk_bricks);
+        let mut checkpoints: Vec<([u16; 2], [u16; 32])> = try_vec_with_capacity(num_chunks)?;
+        let mut max_chunk_ops = 0usize;
+        for chunk_idx in 0..num_chunks {
+            let start = chunk_idx * chunk_bricks;
+            let end = (start + chunk_bricks).min(bricks.len());
+            checkpoints.push((ctx_z, ctx_v));
+            let chunk_ops = count_brick_range_ops(&bricks[start..end])?;
+            if chunk_ops > max_chunk_ops {
+                max_chunk_ops = chunk_ops;
+            }
+            if chunk_idx + 1 < num_chunks {
+                process_brick_range::<false>(grid, start, end, &mut ctx_z, &mut ctx_v, None);
+            }
+        }
+
+        let mut enc = BinaryRansEncoder::try_with_capacity(max_chunk_ops)?;
+        let mut x = RANS_L;
+        let mut words_rev: Vec<u16> = try_vec_with_capacity(total_ops.min(1 << 20) / 16 + 64)?;
+        for chunk_idx in (0..num_chunks).rev() {
+            let start = chunk_idx * chunk_bricks;
+            let end = (start + chunk_bricks).min(bricks.len());
+            let (mut cz, mut cv) = checkpoints[chunk_idx];
+            enc.clear();
+            process_brick_range::<true>(grid, start, end, &mut cz, &mut cv, Some(&mut enc));
+            enc.encode_ops_reverse(&mut x, &mut words_rev)?;
+        }
+        BinaryRansEncoder::finish_words_into(x, &words_rev, out)?;
+    }
+
+    let mask_len =
+        u32::try_from(out.len() - stream_start).map_err(|_| Error::AllocationLimitExceeded)?;
     out[len_pos..len_pos + 4].copy_from_slice(&mask_len.to_le_bytes());
+    Ok(())
 }
 
 struct DecodedCompressed {
@@ -825,6 +1029,8 @@ struct DecodedCompressed {
 fn decode_compressed_payload(
     payload: &[u8],
     brick_count: usize,
+    expected_occupied_voxels: u32,
+    expected_bbox: [i16; 6],
 ) -> Result<DecodedCompressed, Error> {
     if payload.is_empty() {
         return Err(Error::TruncatedInput);
@@ -834,7 +1040,12 @@ fn decode_compressed_payload(
         return Err(Error::CorruptCompressedStream("unknown codec mode"));
     }
 
+    // 1. Validate both coord and mask framing + rANS header + memory/amplification bounds
+    // BEFORE allocating any decoded buffers.
     let mut pos = 1usize;
+    let min_coord_bytes = 6usize
+        .checked_add(brick_count - 1)
+        .ok_or(Error::AllocationLimitExceeded)?;
     let max_coord_bytes = 6usize
         .checked_add(
             (brick_count - 1)
@@ -842,7 +1053,7 @@ fn decode_compressed_payload(
                 .ok_or(Error::AllocationLimitExceeded)?,
         )
         .ok_or(Error::AllocationLimitExceeded)?;
-    let coord_bytes = decode_substream(payload, &mut pos, max_coord_bytes)?;
+    let coord_frame = parse_substream_frame(payload, &mut pos, min_coord_bytes, max_coord_bytes)?;
 
     let len_end = pos.checked_add(4).ok_or(Error::TruncatedInput)?;
     if len_end > payload.len() {
@@ -858,8 +1069,36 @@ fn decode_compressed_payload(
         return Err(Error::TrailingBytes);
     }
     let mask_stream = &payload[pos..mask_end];
+    let (mut state, mut rem) = BinaryRansDecoder::new(mask_stream)?.into_parts();
 
-    // Reconstruct Morton-sorted brick coordinates and compute exact bbox in one pass.
+    // Information-theoretic lower bound on binary rANS mask stream length:
+    // every brick emits >= 8 Z-slice decisions and every non-empty Z-slice emits 64 voxel decisions.
+    let renorm_words = ((mask_stream.len() - 4) / 2) as u64;
+    let min_decisions = (brick_count as u64)
+        .saturating_mul(8)
+        .saturating_add(u64::from(expected_occupied_voxels).div_ceil(64).saturating_mul(64));
+    let max_decisions = renorm_words
+        .saturating_add(1)
+        .saturating_mul(MAX_DECISIONS_PER_RENORM_WORD);
+    if min_decisions > max_decisions {
+        return Err(Error::CorruptCompressedStream(
+            "mask stream too short for brick count",
+        ));
+    }
+
+    // Hard decoded memory budget and compressed-to-decoded amplification guard.
+    let decoded_bytes = estimate_decoded_bytes(brick_count)?;
+    if decoded_bytes > SVC1_MAX_DECODED_BYTES {
+        return Err(Error::AllocationLimitExceeded);
+    }
+    if brick_count > 1_024
+        && decoded_bytes > payload.len().saturating_mul(SVC1_MAX_AMPLIFICATION)
+    {
+        return Err(Error::AllocationLimitExceeded);
+    }
+
+    // 2. Decode Morton-sorted brick coordinates and validate bbox before allocating lookup/bricks.
+    let coord_bytes = decode_substream_frame(coord_frame)?;
     if coord_bytes.len() < 6 {
         return Err(Error::CorruptCompressedStream("coord stream truncated"));
     }
@@ -870,7 +1109,7 @@ fn decode_compressed_payload(
         return Err(Error::CorruptCompressedStream("morton key out of range"));
     }
 
-    let mut coords = Vec::with_capacity(brick_count);
+    let mut coords = try_vec_with_capacity(brick_count)?;
     let c0 = BrickCoord::from_morton_key(cur_key);
     let mut min_x = c0.x;
     let mut min_y = c0.y;
@@ -918,18 +1157,20 @@ fn decode_compressed_payload(
     }
 
     let bbox_bricks = [min_x, min_y, min_z, max_x, max_y, max_z];
+    if bbox_bricks != expected_bbox {
+        return Err(Error::InvalidBbox);
+    }
     let dense_lut = DenseBrickLut::try_from_bbox_and_coords(bbox_bricks, &coords);
     let lookup = if dense_lut.is_some() {
         BrickLookup::empty()
     } else {
-        BrickLookup::from_coords(&coords)
+        BrickLookup::try_from_coords(&coords)?
     };
 
-    // Reconstruct brick bitmasks via lockstep cross-brick Morton-causal binary rANS decoder.
+    // 3. Reconstruct brick bitmasks via lockstep cross-brick Morton-causal binary rANS decoder.
     let mut ctx_z: [u16; 2] = [1600, 3200];
     let mut ctx_v: [u16; 32] = initial_ctx_v();
-    let (mut state, mut rem) = BinaryRansDecoder::new(mask_stream)?.into_parts();
-    let mut bricks: Vec<Brick64> = Vec::with_capacity(brick_count);
+    let mut bricks: Vec<Brick64> = try_vec_with_capacity(brick_count.min(4_096))?;
     let mut occupied_voxels = 0u64;
 
     for (bi, &c) in coords.iter().enumerate() {
@@ -1229,6 +1470,12 @@ fn decode_compressed_payload(
             prev_slice = slice;
             prev_z_ne = 1;
         }
+        if bricks.len() == bricks.capacity() {
+            let grow = (brick_count - bricks.len()).min(bricks.capacity().max(4_096));
+            bricks
+                .try_reserve(grow)
+                .map_err(|_| Error::AllocationLimitExceeded)?;
+        }
         bricks.push(brick);
     }
 
@@ -1453,5 +1700,37 @@ mod tests {
         let wire = encode_svc1(&grid, true).unwrap();
         let dec = decode_svc1(&wire).unwrap();
         assert_eq!(dec, grid);
+    }
+
+    #[test]
+    fn checkpointed_encoder_matches_single_pass_bit_exact() {
+        let mut voxels = Vec::new();
+        for b in 0..45i32 {
+            let bx = (b % 5) * 8;
+            let by = ((b / 5) % 3) * 8;
+            let bz = (b / 15) * 8;
+            for k in 0..16i32 {
+                let lx = (k * 3 + b) & 7;
+                let ly = (k * 5 + b * 2) & 7;
+                let lz = (k + b) & 7;
+                voxels.push([bx + lx, by + ly, bz + lz]);
+            }
+        }
+        let grid = SparseBrickGrid::from_voxels(&voxels, [0.0, 0.0, 0.0], 0.05).unwrap();
+        assert!(grid.brick_count() >= 40);
+
+        let mut single_pass = Vec::new();
+        encode_compressed_payload_with_limit(&grid, &mut single_pass, usize::MAX, 4_096)
+            .expect("single-pass encode");
+
+        for chunk_bricks in [1usize, 3, 7, 16] {
+            let mut checkpointed = Vec::new();
+            encode_compressed_payload_with_limit(&grid, &mut checkpointed, 0, chunk_bricks)
+                .expect("checkpointed encode");
+            assert_eq!(
+                checkpointed, single_pass,
+                "checkpointed encoder diverged for chunk_bricks={chunk_bricks}"
+            );
+        }
     }
 }

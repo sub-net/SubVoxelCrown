@@ -207,3 +207,54 @@ fn parallel_batch_apis_match_sequential_bit_exact() {
         Error::NonFinitePoint
     );
 }
+
+#[test]
+fn signed_zero_points_produce_canonical_origin_and_bit_exact_svc1() {
+    let pos_zero_bits = 0.0_f32.to_bits();
+    for n in [1usize, 4, 8, 9, 16, 17, 33] {
+        let mut pts_neg_first = Vec::with_capacity(n);
+        let mut pts_pos_first = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = if i == 0 {
+                -0.0_f32
+            } else if i == n - 1 {
+                0.0_f32
+            } else {
+                (i as f32) * 0.07
+            };
+            let y = if i == 0 {
+                0.0_f32
+            } else if i == n / 2 {
+                -0.0_f32
+            } else {
+                (i as f32) * 0.09
+            };
+            let z = if i == n - 1 {
+                -0.0_f32
+            } else if i == 0 {
+                0.0_f32
+            } else {
+                (i as f32) * 0.05
+            };
+            pts_neg_first.push([x, y, z]);
+            pts_pos_first.push([
+                if x == 0.0 { 0.0 } else { x },
+                if y == 0.0 { 0.0 } else { y },
+                if z == 0.0 { 0.0 } else { z },
+            ]);
+        }
+
+        let g_neg = SparseBrickGrid::from_points(&pts_neg_first, 0.05).expect("neg zero grid");
+        let g_pos = SparseBrickGrid::from_points(&pts_pos_first, 0.05).expect("pos zero grid");
+
+        // Origin must canonicalize -0.0 -> +0.0 across scalar, SSE2, AVX2, NEON, and WASM128.
+        assert_eq!(g_neg.origin_xyz_m().map(f32::to_bits), [pos_zero_bits; 3]);
+        assert_eq!(g_pos.origin_xyz_m().map(f32::to_bits), [pos_zero_bits; 3]);
+        assert_eq!(g_neg, g_pos);
+
+        // Serialized SVC1 bytes and CRC32C must match bit-for-bit.
+        let wire_neg = encode_svc1(&g_neg, true).expect("encode neg");
+        let wire_pos = encode_svc1(&g_pos, true).expect("encode pos");
+        assert_eq!(wire_neg, wire_pos);
+    }
+}

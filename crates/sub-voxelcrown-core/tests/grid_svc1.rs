@@ -333,6 +333,65 @@ fn svc1_adversarial_rejection_suite() {
     missing_metrics[5] |= SVC1_FLAG_HAS_METRICS;
     recompute_header_crc(&mut missing_metrics);
     assert!(decode_svc1(&missing_metrics).is_err());
+
+    // 14. Compressed memory-amplification bombs (single-symbol rANS coord stream claiming
+    // huge brick_count with tiny/empty/padded mask payloads) must reject cleanly without
+    // allocating huge buffers.
+    let build_compressed_bomb = |brick_count: u32, occupied_voxels: u32, mask_stream: &[u8]| {
+        let mut buf = vec![0u8; SVC1_HEADER_LEN];
+        buf[0..4].copy_from_slice(&SVC1_MAGIC);
+        buf[4] = 1;
+        buf[5] = SVC1_FLAG_COMPRESSED_RANS;
+        buf[8..12].copy_from_slice(&0.05f32.to_le_bytes());
+        buf[24..28].copy_from_slice(&brick_count.to_le_bytes());
+        buf[28..32].copy_from_slice(&occupied_voxels.to_le_bytes());
+        // Valid non-inverted bbox.
+        buf[32..34].copy_from_slice(&(-32768i16).to_le_bytes());
+        buf[34..36].copy_from_slice(&(-32768i16).to_le_bytes());
+        buf[36..38].copy_from_slice(&(-32768i16).to_le_bytes());
+        buf[38..40].copy_from_slice(&32767i16.to_le_bytes());
+        buf[40..42].copy_from_slice(&32767i16.to_le_bytes());
+        buf[42..44].copy_from_slice(&32767i16.to_le_bytes());
+        recompute_header_crc(&mut buf);
+
+        // CODEC_MODE_CTX_BRANS (0x01)
+        buf.push(0x01);
+        // Single-symbol rANS4 coord substream repeating 0x01 (delta = 1 per brick).
+        let uncomp_len = 6u32 + (brick_count - 1);
+        let single_sym_rans = encode_rans4(&[0x01u8; 64]);
+        assert_eq!(single_sym_rans.len(), 34);
+        buf.push(1); // STREAM_MODE_RANS4
+        buf.extend_from_slice(&uncomp_len.to_le_bytes());
+        buf.extend_from_slice(&(single_sym_rans.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&single_sym_rans);
+
+        buf.extend_from_slice(&(mask_stream.len() as u32).to_le_bytes());
+        buf.extend_from_slice(mask_stream);
+        buf
+    };
+
+    // 14a. Empty mask stream on 1.5M bricks rejected before coord/brick allocation.
+    let bomb_empty_mask = build_compressed_bomb(1_500_000, 1_500_000, &[]);
+    assert_eq!(
+        decode_svc1(&bomb_empty_mask).unwrap_err(),
+        Error::CorruptCompressedStream("brans state truncated")
+    );
+
+    // 14b. Minimal valid 4-byte rANS state claiming 1.5M bricks rejected by entropy lower bound.
+    let bomb_tiny_mask = build_compressed_bomb(1_500_000, 1_500_000, &(1u32 << 16).to_le_bytes());
+    assert_eq!(
+        decode_svc1(&bomb_tiny_mask).unwrap_err(),
+        Error::CorruptCompressedStream("mask stream too short for brick count")
+    );
+
+    // 14c. 6 KiB padded mask claiming 2M empty bricks rejected by amplification budget.
+    let mut padded_mask = vec![0u8; 6_004];
+    padded_mask[0..4].copy_from_slice(&(1u32 << 16).to_le_bytes());
+    let bomb_padded_mask = build_compressed_bomb(2_000_000, 0, &padded_mask);
+    assert_eq!(
+        decode_svc1(&bomb_padded_mask).unwrap_err(),
+        Error::AllocationLimitExceeded
+    );
 }
 
 #[test]

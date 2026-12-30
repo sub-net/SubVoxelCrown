@@ -247,6 +247,15 @@ int main(void) {
            (double)caliper.caliper_rmse_m,
            (unsigned)caliper.valid_slices);
 
+    /* 5b. Wide Z-span caliper guard (must reject with ERR_ARG, no OOM abort) */
+    rc = sub_voxelcrown_fit_caliper(pts, point_count, 0.0f, 1.0e8f, &caliper);
+    if (rc != SUB_VOXELCROWN_ERR_ARG) {
+        fprintf(stderr, "smoke: expected SUB_VOXELCROWN_ERR_ARG for wide Z span, got %d\n", rc);
+        sub_voxelcrown_grid_free(grid);
+        free(pts);
+        return 1;
+    }
+
     /* 6. SVC1 compressed wire round-trip */
     rc = sub_voxelcrown_encode_svc1(grid, true, &svc_bytes, &svc_len);
     if (rc != SUB_VOXELCROWN_OK || !svc_bytes || svc_len < 48U ||

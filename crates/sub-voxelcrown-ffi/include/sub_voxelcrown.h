@@ -1,7 +1,7 @@
 /*
  * SubVoxelCrown C99 FFI header
  * Copyright (c) 2026 Sub-Net e.U. and SubVoxelCrown contributors
- * SPDX-License-Identifier: MIT
+ * License: MIT-NC (see LICENSE)
  *
  * Right-handed metric Z-up coordinate system (+X East, +Y North, +Z Up).
  * Sparse 8x8x8 bitmask bricks use 64 bytes per brick (uint64_t slices[8]):

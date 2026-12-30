@@ -121,6 +121,33 @@ fn non_finite_flag(x: f32) -> u32 {
     u32::from((x.to_bits() & 0x7F80_0000) == 0x7F80_0000)
 }
 
+/// Canonicalize IEEE-754 `-0.0` to `+0.0` so signed-zero tie rules across
+/// scalar, SSE2, AVX2, NEON, and WASM128 produce identical bit patterns.
+#[inline(always)]
+fn canonicalize_zero(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn canonicalize_bounds(min: [f32; 3], max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    (
+        [
+            canonicalize_zero(min[0]),
+            canonicalize_zero(min[1]),
+            canonicalize_zero(min[2]),
+        ],
+        [
+            canonicalize_zero(max[0]),
+            canonicalize_zero(max[1]),
+            canonicalize_zero(max[2]),
+        ],
+    )
+}
+
 #[inline]
 pub(crate) fn minmax_bounds_f32_scalar(points: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
     if points.is_empty() {
@@ -160,7 +187,10 @@ pub(crate) fn minmax_bounds_f32_scalar(points: &[[f32; 3]]) -> Option<([f32; 3],
     if bad_bits != 0 {
         return None;
     }
-    Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+    Some(canonicalize_bounds(
+        [min_x, min_y, min_z],
+        [max_x, max_y, max_z],
+    ))
 }
 
 #[inline(always)]
@@ -861,7 +891,10 @@ mod x86 {
         if tail_bad != 0 {
             return None;
         }
-        Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        Some(super::canonicalize_bounds(
+            [min_x, min_y, min_z],
+            [max_x, max_y, max_z],
+        ))
     }
 
     #[target_feature(enable = "sse2")]
@@ -982,7 +1015,10 @@ mod x86 {
         if tail_bad != 0 {
             return None;
         }
-        Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        Some(super::canonicalize_bounds(
+            [min_x, min_y, min_z],
+            [max_x, max_y, max_z],
+        ))
     }
 
     #[target_feature(enable = "avx2")]
@@ -1912,7 +1948,10 @@ mod neon {
         if tail_bad != 0 {
             return None;
         }
-        Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        Some(super::canonicalize_bounds(
+            [min_x, min_y, min_z],
+            [max_x, max_y, max_z],
+        ))
     }
 
     #[target_feature(enable = "neon")]
@@ -2302,7 +2341,10 @@ mod wasm {
         if tail_bad != 0 {
             return None;
         }
-        Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        Some(super::canonicalize_bounds(
+            [min_x, min_y, min_z],
+            [max_x, max_y, max_z],
+        ))
     }
 
     pub(super) fn quantize_chunk8_f32_wasm(
@@ -2606,6 +2648,47 @@ mod tests {
                     pts[pos][axis] = bad;
                     assert_eq!(minmax_bounds_f32(&pts), None);
                     assert_eq!(minmax_bounds_f32_scalar(&pts), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minmax_bounds_canonicalizes_signed_zero_across_backends() {
+        let pos_zero_bits = 0.0_f32.to_bits();
+        for n in [1, 2, 3, 4, 7, 8, 9, 15, 16, 17] {
+            for neg_first in [true, false] {
+                let mut pts = vec![[1.0_f32, -1.0_f32, 0.5_f32]; n];
+                // Place mixed -0.0 and +0.0 as both minimum (X, Z) and maximum (Y).
+                pts[0] = if neg_first {
+                    [-0.0_f32, -0.0_f32, -0.0_f32]
+                } else {
+                    [0.0_f32, 0.0_f32, 0.0_f32]
+                };
+                if n > 1 {
+                    pts[n - 1] = if neg_first {
+                        [0.0_f32, 0.0_f32, 0.0_f32]
+                    } else {
+                        [-0.0_f32, -0.0_f32, -0.0_f32]
+                    };
+                }
+                if n > 8 {
+                    pts[8] = [-0.0_f32, -0.0_f32, -0.0_f32];
+                }
+
+                let got = minmax_bounds_f32(&pts).expect("finite bounds");
+                let expected = minmax_bounds_f32_scalar(&pts).expect("scalar bounds");
+                assert_eq!(got.0.map(f32::to_bits), expected.0.map(f32::to_bits));
+                assert_eq!(got.1.map(f32::to_bits), expected.1.map(f32::to_bits));
+                assert_eq!(got.0[0].to_bits(), pos_zero_bits);
+                assert_eq!(got.0[2].to_bits(), pos_zero_bits);
+                assert_eq!(got.1[1].to_bits(), pos_zero_bits);
+
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    let sse = unsafe { x86::minmax_bounds_f32_sse2(&pts) }.expect("sse2 bounds");
+                    assert_eq!(sse.0.map(f32::to_bits), expected.0.map(f32::to_bits));
+                    assert_eq!(sse.1.map(f32::to_bits), expected.1.map(f32::to_bits));
                 }
             }
         }
