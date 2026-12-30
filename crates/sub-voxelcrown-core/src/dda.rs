@@ -17,10 +17,6 @@ use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
 use crate::math::{exp_f64, sin_cos_f32, sqrt_f32};
 
-/// Minimum dense LUT slot count (`> 32 KB` `slots: &[u32]`, exceeding L1d) to gate
-/// brick lookups with the compact 1-bit `occ_bits` bitset before touching `slots`.
-const OCC_BITS_MIN_SLOTS: usize = 8_192;
-
 /// `cos(pi * (3 - sqrt(5)))` for trig-free Fibonacci hemisphere stepping.
 const COS_GOLDEN_ANGLE: f64 = -0.737_368_878_078_319_7;
 /// `sin(pi * (3 - sqrt(5)))` for trig-free Fibonacci hemisphere stepping.
@@ -468,133 +464,16 @@ fn traverse_brick_hit_core(
     FineHitRaw::Miss
 }
 
-#[cold]
-#[inline(never)]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn raycast_dda_dense_raw_occ(
+fn raycast_dda_dense(
     bricks: &[Brick64],
     lut: &DenseLutRef<'_>,
-    ro: [f32; 3],
-    rd: [f32; 3],
-    inv_d: [f32; 3],
-    step: [i32; 3],
-    t_enter: f32,
-    t_exit: f32,
-    enter_axis: i8,
-    mut rx: u32,
-    mut ry: u32,
-    mut rz: u32,
-    t_delta_v: [f32; 3],
-    mut t_max_bx: f32,
-    mut t_max_by: f32,
-    mut t_max_bz: f32,
-) -> Option<(f32, [i32; 3], i8)> {
-    let [sx, sy, sz] = step;
-    let t_delta_bx = 8.0 * t_delta_v[0];
-    let t_delta_by = 8.0 * t_delta_v[1];
-    let t_delta_bz = 8.0 * t_delta_v[2];
-    let min_bx = i32::from(lut.min_b[0]);
-    let min_by = i32::from(lut.min_b[1]);
-    let min_bz = i32::from(lut.min_b[2]);
-    let [nx, ny, nz] = lut.dims;
-    let nx_u32 = nx as u32;
-    let ny_u32 = ny as u32;
-    let nz_u32 = nz as u32;
-    let usx = sx as u32;
-    let usy = sy as u32;
-    let usz = sz as u32;
-    let stride_x = (sx as isize) as usize;
-    let stride_y = ((sy as isize) * (nx as isize)) as usize;
-    let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
-    let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
-    let slots = lut.slots;
-    let occ_bits = lut.occ_bits;
-    let mut t_brick_enter = t_enter;
-    let mut last_axis = enter_axis;
-
-    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
-        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
-            if let Some(&slot) = slots.get(lut_idx) {
-                if let Some(brick) = bricks.get(slot as usize) {
-                    let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
-                    let bx = min_bx + rx as i32;
-                    let by = min_by + ry as i32;
-                    let bz = min_bz + rz as i32;
-                    if let FineHitRaw::Hit {
-                        t_cur,
-                        lx,
-                        ly,
-                        lz,
-                        axis,
-                    } = traverse_brick_hit_core(
-                        brick,
-                        ro,
-                        rd,
-                        inv_d,
-                        step,
-                        bx,
-                        by,
-                        bz,
-                        t_brick_enter,
-                        t_brick_exit,
-                        last_axis,
-                        t_delta_v,
-                    ) {
-                        return Some((t_cur, [bx * 8 + lx, by * 8 + ly, bz * 8 + lz], axis));
-                    }
-                }
-            }
-        }
-
-        if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
-            t_brick_enter = t_max_bx;
-            if t_brick_enter > t_exit {
-                break;
-            }
-            t_max_bx += t_delta_bx;
-            rx = rx.wrapping_add(usx);
-            if rx >= nx_u32 {
-                break;
-            }
-            lut_idx = lut_idx.wrapping_add(stride_x);
-            last_axis = 0;
-        } else if t_max_by <= t_max_bz {
-            t_brick_enter = t_max_by;
-            if t_brick_enter > t_exit {
-                break;
-            }
-            t_max_by += t_delta_by;
-            ry = ry.wrapping_add(usy);
-            if ry >= ny_u32 {
-                break;
-            }
-            lut_idx = lut_idx.wrapping_add(stride_y);
-            last_axis = 1;
-        } else {
-            t_brick_enter = t_max_bz;
-            if t_brick_enter > t_exit {
-                break;
-            }
-            t_max_bz += t_delta_bz;
-            rz = rz.wrapping_add(usz);
-            if rz >= nz_u32 {
-                break;
-            }
-            lut_idx = lut_idx.wrapping_add(stride_z);
-            last_axis = 2;
-        }
-    }
-
-    None
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn raycast_dda_dense_raw(
-    bricks: &[Brick64],
-    lut: &DenseLutRef<'_>,
+    voxel_size_m: f32,
     min_b: [i32; 3],
     max_b: [i32; 3],
+    origin: [f32; 3],
+    max_dist_m: f32,
     ro: [f32; 3],
     rd: [f32; 3],
     inv_d: [f32; 3],
@@ -602,7 +481,7 @@ fn raycast_dda_dense_raw(
     t_enter: f32,
     t_exit: f32,
     enter_axis: i8,
-) -> Option<(f32, [i32; 3], i8)> {
+) -> Option<RayHit> {
     let [sx, sy, sz] = step;
 
     let bx0 = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
@@ -649,27 +528,6 @@ fn raycast_dda_dense_raw(
     }
 
     let slots = lut.slots;
-    if slots.len() > OCC_BITS_MIN_SLOTS {
-        return raycast_dda_dense_raw_occ(
-            bricks,
-            lut,
-            ro,
-            rd,
-            inv_d,
-            step,
-            t_enter,
-            t_exit,
-            enter_axis,
-            rx,
-            ry,
-            rz,
-            t_delta_v,
-            t_max_bx,
-            t_max_by,
-            t_max_bz,
-        );
-    }
-
     let usx = sx as u32;
     let usy = sy as u32;
     let usz = sz as u32;
@@ -708,7 +566,17 @@ fn raycast_dda_dense_raw(
                     last_axis,
                     t_delta_v,
                 ) {
-                    return Some((t_cur, [bx * 8 + lx, by * 8 + ly, bz * 8 + lz], axis));
+                    return finish_ray_hit(
+                        t_cur,
+                        t_exit,
+                        origin,
+                        rd,
+                        step,
+                        voxel_size_m,
+                        max_dist_m,
+                        [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
+                        axis,
+                    );
                 }
             }
         }
@@ -925,11 +793,14 @@ pub fn raycast_dda(
     }
 
     if let Some(lut) = grid.dense_lut() {
-        let (t_cur, voxel, axis) = raycast_dda_dense_raw(
+        raycast_dda_dense(
             grid.bricks(),
             &lut,
+            grid.voxel_size_m(),
             min_b,
             max_b,
+            origin,
+            max_dist_m,
             ro,
             rd,
             inv_d,
@@ -937,17 +808,6 @@ pub fn raycast_dda(
             t_enter,
             t_exit,
             enter_axis,
-        )?;
-        finish_ray_hit(
-            t_cur,
-            t_exit,
-            origin,
-            rd,
-            step,
-            grid.voxel_size_m(),
-            max_dist_m,
-            voxel,
-            axis,
         )
     } else {
         raycast_dda_hash(
@@ -1217,33 +1077,22 @@ pub fn raycast_dda_packet4(
         while active_mask != 0 {
             let j = active_mask.trailing_zeros() as usize;
             active_mask &= active_mask - 1;
-            let rd_j = [rdx[j], rdy[j], rdz[j]];
-            let step_j = [sx[j], sy[j], sz[j]];
-            if let Some((t_cur, voxel, axis)) = raycast_dda_dense_raw(
+            results[j] = raycast_dda_dense(
                 bricks,
                 &lut,
+                voxel_size_m,
                 min_b,
                 max_b,
+                origins[j],
+                max_dist_m,
                 [rox[j], roy[j], roz[j]],
-                rd_j,
+                [rdx[j], rdy[j], rdz[j]],
                 [inv_dx[j], inv_dy[j], inv_dz[j]],
-                step_j,
+                [sx[j], sy[j], sz[j]],
                 t_enter[j],
                 t_exit[j],
                 enter_axis[j],
-            ) {
-                results[j] = finish_ray_hit(
-                    t_cur,
-                    t_exit[j],
-                    origins[j],
-                    rd_j,
-                    step_j,
-                    voxel_size_m,
-                    max_dist_m,
-                    voxel,
-                    axis,
-                );
-            }
+            );
         }
     } else {
         while active_mask != 0 {
@@ -1967,135 +1816,66 @@ fn trace_optical_depth_clipped(
             let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
             let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
 
-            if slots.len() > OCC_BITS_MIN_SLOTS {
-                let occ_bits = lut.occ_bits;
-                while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
-                    if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
-                        if let Some(&slot) = slots.get(lut_idx) {
-                            if let Some(brick) = bricks.get(slot as usize) {
-                                let t_brick_exit =
-                                    t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
-                                traverse_brick_optical(
-                                    brick,
-                                    ro,
-                                    rd,
-                                    inv_d,
-                                    step,
-                                    t_exit,
-                                    min_bx + rx as i32,
-                                    min_by + ry as i32,
-                                    min_bz + rz as i32,
-                                    t_brick_enter,
-                                    t_brick_exit,
-                                    last_axis,
-                                    t_delta_v,
-                                    &mut first_hit_vox,
-                                    &mut occupied_vox_len,
-                                );
-                            }
-                        }
-                    }
-
-                    if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
-                        t_brick_enter = t_max_bx;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_bx += t_delta_bx;
-                        rx = rx.wrapping_add(usx);
-                        if rx >= nx_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_x);
-                        last_axis = 0;
-                    } else if t_max_by <= t_max_bz {
-                        t_brick_enter = t_max_by;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_by += t_delta_by;
-                        ry = ry.wrapping_add(usy);
-                        if ry >= ny_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_y);
-                        last_axis = 1;
-                    } else {
-                        t_brick_enter = t_max_bz;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_bz += t_delta_bz;
-                        rz = rz.wrapping_add(usz);
-                        if rz >= nz_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_z);
-                        last_axis = 2;
+            while let Some(&slot) = slots.get(lut_idx) {
+                if slot != DenseLutRef::EMPTY {
+                    if let Some(brick) = bricks.get(slot as usize) {
+                        let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
+                        traverse_brick_optical(
+                            brick,
+                            ro,
+                            rd,
+                            inv_d,
+                            step,
+                            t_exit,
+                            min_bx + rx as i32,
+                            min_by + ry as i32,
+                            min_bz + rz as i32,
+                            t_brick_enter,
+                            t_brick_exit,
+                            last_axis,
+                            t_delta_v,
+                            &mut first_hit_vox,
+                            &mut occupied_vox_len,
+                        );
                     }
                 }
-            } else {
-                while let Some(&slot) = slots.get(lut_idx) {
-                    if slot != DenseLutRef::EMPTY {
-                        if let Some(brick) = bricks.get(slot as usize) {
-                            let t_brick_exit = t_max_bx.min(t_max_by).min(t_max_bz).min(t_exit);
-                            traverse_brick_optical(
-                                brick,
-                                ro,
-                                rd,
-                                inv_d,
-                                step,
-                                t_exit,
-                                min_bx + rx as i32,
-                                min_by + ry as i32,
-                                min_bz + rz as i32,
-                                t_brick_enter,
-                                t_brick_exit,
-                                last_axis,
-                                t_delta_v,
-                                &mut first_hit_vox,
-                                &mut occupied_vox_len,
-                            );
-                        }
-                    }
 
-                    if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
-                        t_brick_enter = t_max_bx;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_bx += t_delta_bx;
-                        rx = rx.wrapping_add(usx);
-                        if rx >= nx_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_x);
-                        last_axis = 0;
-                    } else if t_max_by <= t_max_bz {
-                        t_brick_enter = t_max_by;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_by += t_delta_by;
-                        ry = ry.wrapping_add(usy);
-                        if ry >= ny_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_y);
-                        last_axis = 1;
-                    } else {
-                        t_brick_enter = t_max_bz;
-                        if t_brick_enter > t_exit {
-                            break;
-                        }
-                        t_max_bz += t_delta_bz;
-                        rz = rz.wrapping_add(usz);
-                        if rz >= nz_u32 {
-                            break;
-                        }
-                        lut_idx = lut_idx.wrapping_add(stride_z);
-                        last_axis = 2;
+                if t_max_bx <= t_max_by && t_max_bx <= t_max_bz {
+                    t_brick_enter = t_max_bx;
+                    if t_brick_enter > t_exit {
+                        break;
                     }
+                    t_max_bx += t_delta_bx;
+                    rx = rx.wrapping_add(usx);
+                    if rx >= nx_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_x);
+                    last_axis = 0;
+                } else if t_max_by <= t_max_bz {
+                    t_brick_enter = t_max_by;
+                    if t_brick_enter > t_exit {
+                        break;
+                    }
+                    t_max_by += t_delta_by;
+                    ry = ry.wrapping_add(usy);
+                    if ry >= ny_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_y);
+                    last_axis = 1;
+                } else {
+                    t_brick_enter = t_max_bz;
+                    if t_brick_enter > t_exit {
+                        break;
+                    }
+                    t_max_bz += t_delta_bz;
+                    rz = rz.wrapping_add(usz);
+                    if rz >= nz_u32 {
+                        break;
+                    }
+                    lut_idx = lut_idx.wrapping_add(stride_z);
+                    last_axis = 2;
                 }
             }
         }
