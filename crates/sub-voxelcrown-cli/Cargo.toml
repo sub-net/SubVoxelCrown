@@ -15,5 +15,10 @@ categories = ["command-line-utilities", "science", "algorithms"]
 name = "sub-voxelcrown"
 path = "src/main.rs"
 
+[features]
+default = ["simd", "parallel"]
+simd = ["sub-voxelcrown-core/simd"]
+parallel = ["sub-voxelcrown-core/parallel"]
+
 [dependencies]
 sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }

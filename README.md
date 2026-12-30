@@ -1,18 +1,30 @@
 # SubVoxelCrown
 
-**SubVoxelCrown** is a pure-Rust `#![no_std]` + `alloc` sparse `8×8×8` bitmask (`[u64; 8]`) 3D canopy voxelizer, adaptive effective-volume and porosity estimator, Fast GICP trunk-caliper fitter, and two-level 3D Amanatides-Woo DDA raycaster for Sky-View Factor (SVF) and variable-rate spray penetration analysis.
+**SubVoxelCrown** is a pure-Rust `#![no_std]` + `alloc` sparse `8×8×8` bitmask (`[u64; 8]`) 3D canopy voxelizer, adaptive effective-volume and porosity estimator, Fast GICP trunk-caliper fitter, two-level 3D Amanatides-Woo DDA raycaster (scalar and 4-ray packet), optional SIMD + `rayon` batch engine, and portable baseline WGSL GPU compute crate for Sky-View Factor (SVF) and variable-rate spray penetration analysis.
 
 - **Canonical repository:** <https://git.exil.es/algo/SubVoxelCrown>
 - **License:** MIT — see [LICENSE](LICENSE)
 
-## Crates
+## Workspace Crates
 
 | Crate | Artifact | Purpose |
 |---|---|---|
-| `sub-voxelcrown-core` | `sub_voxelcrown_core` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]` sparse `8×8×8` bitmask voxel grid, `SVC1` wire codec, adaptive Canopy Effective Volume (`EV`) estimator, Fast GICP registration, trunk caliper fitter, 3D DDA raycaster, and variable-rate `L/ha` spray mapper. |
-| `sub-voxelcrown-cli` | `sub-voxelcrown` | Command-line interface (`voxelize`, `metrics`, `caliper`, `raycast`, `spray-map`, `bench`). |
-| `sub-voxelcrown-ffi` | `libsub_voxelcrown` | Panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`), header `include/sub_voxelcrown.h`, ELF SONAME `libsub_voxelcrown.so.0`, and `sub-voxelcrown.pc` pkg-config metadata. |
-| `sub-voxelcrown-wasm` | `sub_voxelcrown_wasm` | `wasm-bindgen` bindings for browser-side `SVC1` brick decoding and canopy metrics inspection. |
+| `sub-voxelcrown-core` | `sub_voxelcrown_core` | `#![no_std]` + `alloc` sparse `8×8×8` bitmask voxel grid, `SVC1` wire codec, adaptive Canopy Effective Volume (`EV`) estimator, Fast GICP registration, trunk caliper fitter, 3D DDA raycaster (`raycast_dda`, `raycast_dda_packet4`), variable-rate `L/ha` spray mapper, optional `simd` acceleration, and optional `parallel` (`rayon`) batch APIs. |
+| `sub-voxelcrown-cli` | `sub-voxelcrown` | Command-line interface (`voxelize`, `metrics`, `caliper`, `raycast`, `spray-map`, `bench`) with `simd` and `parallel` enabled by default. |
+| `sub-voxelcrown-ffi` | `libsub_voxelcrown` | Panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`), header `include/sub_voxelcrown.h`, ELF SONAME `libsub_voxelcrown.so.0`, and `sub-voxelcrown.pc` pkg-config metadata (`simd` enabled by default). |
+| `sub-voxelcrown-wasm` | `sub_voxelcrown_wasm` | `wasm-bindgen` bindings for browser-side `SVC1` brick decoding, encoding, and canopy metrics inspection (optional `simd` feature for WebAssembly `simd128`). |
+| `sub-voxelcrown-wgpu` | `sub_voxelcrown_wgpu` | Portable `#![forbid(unsafe_code)]` WGSL GPU compute engine (`wgpu` 24) validating all shaders under `naga::valid::Capabilities::empty()` for Vulkan, Metal, DX12, and WebGPU (`wasm32-unknown-unknown`). |
+
+## Feature Matrix (`sub-voxelcrown-core`)
+
+`sub-voxelcrown-core` defaults to strict `#![no_std]` + `alloc` with zero `unsafe` code (`#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]`), compiling cleanly for bare-metal (`x86_64-unknown-none`) and WebAssembly (`wasm32-unknown-unknown`).
+
+| Feature | Default | `no_std` | `unsafe_code` | What it enables |
+|---|---|---|---|---|
+| *(none / default)* | Yes | Yes (`alloc`) | `forbid` | Pure safe scalar engine across all algorithms and sequential batch helpers. |
+| `std` | No | No | `forbid` | Standard library support, `std::error::Error`, and runtime CPU feature detection when combined with `simd`. |
+| `simd` | No | Yes | Scoped to `simd.rs` (`deny(unsafe_op_in_unsafe_fn)`) | Bit-exact SIMD acceleration for bounds, 8-point voxel quantization, and SoA nearest-neighbor scans: runtime AVX2 (`x86_64` with `std`) / compile-time AVX2 / SSE4.1 / SSE2 (`x86_64`), NEON (`aarch64`), `simd128` (`wasm32`), with scalar fallback. Inspect active backend via `simd_backend_name()`. |
+| `parallel` | No | No (`std`) | `forbid` (unless `simd`) | Deterministic `rayon` multi-core execution for `voxelize_batch`, `compute_metrics_batch`, `raycast_batch`, `compute_svf_batch`, and `align_gicp_batch`. |
 
 ## Coordinate System & Sparse `8×8×8` Brick Layout
 
@@ -31,6 +43,8 @@ Dense 3D grids waste memory on empty air around vegetation crowns, while convex 
   - `bit_idx = ly * 8 + lx` (`0..64`)
   - Occupied test: `((brick.slices[lz] >> (ly * 8 + lx)) & 1) != 0`
   - Occupied voxel count: sum of `POPCNT` across all 8 `u64` slices
+- Portable 32-bit GPU view (`sub-voxelcrown-wgpu`):
+  - Each little-endian `Brick64` (`[u64; 8]`, 64 bytes) maps directly to `[u32; 16]`: `u32_idx = lz * 2 + (bit_idx >> 5)`, `u32_bit = bit_idx & 31`, requiring no 64-bit integer shader extensions in baseline WGSL.
 
 Because `Brick64` is `#[repr(C)]` (`[u64; 8]`, 64 bytes per brick) with Morton-sorted `BrickCoord` entries, brick buffers interoperate zero-copy with external 64-byte sparse voxel engines and GPU compute shaders.
 
@@ -53,38 +67,44 @@ Header (48 bytes fixed, little-endian):
 
 Payload (brick_count entries):
   Brick Coords: [i16; 3] * brick_count (Morton-sorted; delta-coded when compressed)
-  Brick Masks:  [[u64; 8]] * brick_count (64 B/brick raw, or entropy-coded when compressed)
+  Brick Masks:  [[u64; 8]] * brick_count (64 B/brick raw, or context-coded rANS when compressed)
 ```
 
 The decoder strictly validates magic, version, CRC32C, positive finite `voxel_size_m`, finite origin, buffer length bounds against `brick_count`, strict Morton ordering (rejecting unsorted or duplicate coordinates), and exact `occupied_voxels` parity.
 
-## Algorithms & Scientific References
+## Algorithms, Performance Architecture & Scientific References
 
 1. **Adaptive Canopy Effective Volume (`EV`) & Porosity Coefficient**
    - **Reference:** Ma, Wang, Ma & Jiang (2025), *Calculation method of canopy effective volume for fruit tree based on LiDAR point cloud data*, *Frontiers in Plant Science*, DOI `10.3389/fpls.2025.1679027` (`PMC12670177`).
-   - **Method:** Estimates adaptive voxel edge length `voxel_size_m = clamp(d_nn, 0.02, 0.15)` m from canopy nearest-neighbor spacing, sets macro-partition scale `P = 5 * voxel_size_m`, integrates horizontal slice-wise 2D alpha-shape outer envelopes (`alpha = 2.5 * P`, falling back to 2D convex hull for `< 4` points per slice), and removes internal air voids via sparse `8×8×8` occupancy with boundary-voxel partial occupancy weighting (`0.5` weight for surface voxels with `< 6` occupied 6-neighbors).
+   - **Method:** Estimates adaptive voxel edge length `voxel_size_m = clamp(d_nn, 0.02, 0.15)` m from canopy nearest-neighbor spacing using SIMD-accelerated SoA cell scans, sets macro-partition scale `P = 5 * voxel_size_m`, integrates horizontal slice-wise 2D alpha-shape outer envelopes (`alpha = 2.5 * P`, falling back to 2D convex hull for `< 4` points per slice), and removes internal air voids via sparse `8×8×8` occupancy with SWAR 6-neighbor bitwise interior/boundary voxel classification (`0.5` weight for surface voxels with `< 6` occupied 6-neighbors).
    - **Outputs:** `voxel_volume_m3` (effective solid volume), `hull_volume_m3`, `porosity_ratio`, `leaf_wall_area_m2`, `canopy_height_m`, `crown_diameter_m`.
 
 2. **Fast GICP Multi-Temporal Registration & Cylindrical Trunk Caliper**
    - **Reference:** Fast Generalized ICP dormant-to-canopy LiDAR fusion & trunk caliper estimation (`arXiv:2507.01912`, 2025).
-   - **Method:** Isolates the stem band (`z in [z_ground + 0.15 m, z_ground + 0.90 m]` by default), computes regularized per-point `3×3` local covariances with eigenvalues clamped to `(epsilon, 1.0, 1.0)` along the surface normal, and solves Gauss-Newton `SE(3)` updates in pure `#![no_std]` Rust (`6×6` damped Cholesky / LDL^T). Horizontal stem slices (every `0.05 m`) are fitted via deterministic RANSAC + Pratt/Taubin algebraic circle fitting, taking the median diameter across valid slices.
+   - **Method:** Isolates the stem band (`z in [z_ground + 0.15 m, z_ground + 0.90 m]` by default), indexes points in a tight-AABB 32-byte BVH with warm-started nearest-neighbor search and SIMD SoA leaf distance kernels, computes regularized per-point `3×3` local covariances with eigenvalues clamped to `(epsilon, 1.0, 1.0)` along the surface normal, and solves Gauss-Newton `SE(3)` updates in pure `#![no_std]` Rust (`6×6` damped Cholesky / LDL^T). Horizontal stem slices (every `0.05 m`) are fitted via deterministic RANSAC + Pratt/Taubin algebraic circle fitting, taking the median diameter across valid slices.
 
-3. **Two-Level 3D Bitmask DDA Raycaster (SVF & Spray Penetration)**
-   - Traverses coarse brick coordinates `(bx, by, bz)` via hash/Morton lookup and steps local `8×8×8` bitmasks with empty Z-slice fast-skip (`brick.slices[lz] == 0`), allocating zero heap memory per ray.
+3. **Two-Level 3D Bitmask DDA Raycaster (Single-Ray, 4-Ray Packet, SVF & Spray Penetration)**
+   - Traverses coarse brick coordinates `(bx, by, bz)` via dense brick LUT (or hash fallback for ultra-sparse worlds) and steps local `8×8×8` bitmasks with empty Z-slice fast-skip (`brick.slices[lz] == 0`), allocating zero heap memory per ray.
+   - **4-Ray Coherent Packet DDA (`raycast_dda_packet4`):** Amortizes grid/LUT setup and AABB slab clipping across 4 rays per batch with bit-exact parity against scalar `raycast_dda`.
    - **Sky-View Factor (`compute_svf`):** Casts deterministic Fibonacci-hemisphere rays upward from a query point to compute visible sky fraction in `[0.0, 1.0]`.
    - **Nozzle Spray Penetration & Variable-Rate Prescription (`compute_spray_penetration`, `compute_spray_map`):** Models side-row nozzle fan attenuation (Beer-Lambert optical depth, first-hit depth, exit transmission) and maps tree effective volume and porosity to variable-rate dosage in `L/ha` with automatic `0.0 L/ha` shutoff over empty canopy gaps:
      `dose_l_ha = clamp(base_l_ha * (effective_volume_m3 / ref_volume_m3) * (1.0 - alpha_void * porosity_ratio), min_l_ha, max_l_ha)`.
+
+4. **Multi-Core `rayon` Batching & Portable WGSL GPU Compute**
+   - **CPU multi-core (`--features parallel`):** Deterministic `rayon` batch APIs (`voxelize_batch`, `compute_metrics_batch`, `raycast_batch`, `compute_svf_batch`, `align_gicp_batch`) scale orchard-row processing across all CPU cores while matching sequential output bit-for-bit.
+   - **Portable GPU compute (`sub-voxelcrown-wgpu`):** Four baseline WGSL compute shaders (`dda_raycast.wgsl`, `svf_hemisphere.wgsl`, `voxelize.wgsl`, `canopy_neighbors.wgsl`) validated offline against `naga::valid::Capabilities::empty()` (no subgroups, `<= 6` storage buffers, no 64-bit atomics) for portable execution on Vulkan, Metal, DX12, and WebGPU.
 
 ## Usage
 
 ### Rust (`sub-voxelcrown-core`)
 
-`sub-voxelcrown-core` compiles with `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`, including on `wasm32-unknown-unknown` and `x86_64-unknown-none`.
+`sub-voxelcrown-core` compiles with `#![no_std]` + `alloc` by default, or with `--features "std,simd,parallel"` for full workstation/server throughput.
 
 ```rust
+use sub_voxelcrown_core::parallel::{compute_metrics_batch, compute_svf_batch};
 use sub_voxelcrown_core::{
     adaptive_voxel_size, compute_canopy_metrics, compute_svf, decode_svc1, encode_svc1,
-    fit_trunk_caliper, raycast_dda, SparseBrickGrid,
+    fit_trunk_caliper, raycast_dda, raycast_dda_packet4, simd_backend_name, SparseBrickGrid,
 };
 
 let voxel_size_m = adaptive_voxel_size(&points);
@@ -94,15 +114,48 @@ let caliper = fit_trunk_caliper(&points, 0.15, 0.90)?;
 
 // Zero-copy 64-byte [u64; 8] brick slice access
 let bricks = grid.bricks();
+let backend = simd_backend_name(); // e.g. "avx2", "sse4.1", "sse2", "neon", "simd128", "scalar"
 
 // Compact SVC1 wire round-trip
 let bytes = encode_svc1(&grid, true)?;
 let restored = decode_svc1(&bytes)?;
 
-// 3D bitmask DDA raycast & hemispherical Sky-View Factor
+// 3D bitmask DDA raycast (single ray, 4-ray packet, and hemispherical SVF)
 let hit = raycast_dda(&restored, [-2.5, 0.0, 1.8], [1.0, 0.0, 0.0], 10.0);
+let hits4 = raycast_dda_packet4(
+    &restored,
+    [[-2.5, 0.0, 1.8]; 4],
+    [[1.0, 0.0, 0.0], [1.0, 0.05, 0.0], [1.0, -0.05, 0.0], [1.0, 0.0, 0.05]],
+    10.0,
+);
 let svf = compute_svf(&restored, [0.0, 0.0, 0.5], 256);
+
+// Multi-core rayon batching (deterministic sequential fallback without `parallel` feature)
+let batch_metrics = compute_metrics_batch(&[&points], voxel_size_m)?;
+let batch_svf = compute_svf_batch(&restored, &[[0.0, 0.0, 0.5], [0.2, 0.0, 0.5]], 256);
 ```
+
+### Portable GPU Compute (`sub-voxelcrown-wgpu`)
+
+`sub-voxelcrown-wgpu` compiles with `#![forbid(unsafe_code)]` on both native platforms and `wasm32-unknown-unknown`, and every WGSL shader is verified offline with `naga::valid::Capabilities::empty()` during `cargo test -p sub-voxelcrown-wgpu`.
+
+```rust
+use sub_voxelcrown_core::SparseBrickGrid;
+use sub_voxelcrown_wgpu::{GpuBrickGrid, GpuContext, GpuRay};
+
+let ctx = GpuContext::new_blocking()?; // or GpuContext::from_device_queue(device, queue) on native/WebGPU
+let gpu_grid = GpuBrickGrid::upload(&ctx, &grid)?;
+
+// Batch 3D bitmask DDA raycasting on GPU
+let rays = [GpuRay::new([-2.5, 0.0, 1.8], [1.0, 0.0, 0.0], 10.0)];
+let hits = gpu_grid.raycast_batch(&ctx, &rays)?;
+
+// Batch hemispherical Sky-View Factor (SVF) and SWAR interior/boundary voxel stats
+let svfs = gpu_grid.compute_svf_batch(&ctx, &[[0.0, 0.0, 0.5]], 256)?;
+let stats = gpu_grid.compute_voxel_stats(&ctx)?;
+```
+
+For zero-readback render or compute pipelines (including WebGPU in browsers), use `encode_raycast_pass`, `encode_svf_pass`, `encode_voxel_stats_pass`, and `encode_voxelize_pass` directly on a `wgpu::CommandEncoder`.
 
 ### CLI (`sub-voxelcrown`)
 
@@ -127,8 +180,9 @@ sub-voxelcrown raycast --input tree.svc1 --origin -3,0,1.5 --dir 1,0,0 --max-dis
 # Generate variable-rate L/ha spray prescription cells
 sub-voxelcrown spray-map --synthetic --trees 8 --json
 
-# Run deterministic performance benchmarks
+# Run deterministic performance benchmarks (reports active SIMD backend, packet DDA, and rayon batching)
 sub-voxelcrown bench
+sub-voxelcrown bench --json
 ```
 
 ### C99 FFI (`libsub_voxelcrown`)
@@ -174,9 +228,10 @@ if (sub_voxelcrown_grid_from_points(points_xyz, point_count, 0.05f, &grid) == SU
 
 ```bash
 cargo check -p sub-voxelcrown-wasm --target wasm32-unknown-unknown
+cargo check -p sub-voxelcrown-wgpu --target wasm32-unknown-unknown
 ```
 
-Exported functions:
+Exported functions from `sub-voxelcrown-wasm`:
 
 - `version() -> string`
 - `decode_svc1_bricks(bytes: Uint8Array)` — returns `{ voxelSizeM, originXyzM, brickCount, occupiedVoxels, bboxBricks, brickCoords, brickCoordsU32, brickMasksU64, brickMasksU32 }` for instanced WebGL/WebGPU crown inspection
@@ -208,8 +263,9 @@ Validated by `cargo test --locked --workspace` and `sub-voxelcrown bench` in CI:
 | Trunk caliper fit | `<= 5.5 mm` RMSE across `0.06–0.18 m` trunks | `arXiv:2507.01912` RANSAC + Pratt/Taubin |
 | Sky-View Factor (`SVF`) | `1.0` empty, `0.0` enclosed box, `0.48–0.52` half-wall | Fibonacci-hemisphere 3D DDA |
 | Voxelization + `EV` throughput | `< 4 ms` per `25,000`-point tree (`0.05 m` voxels, single-core release) | `sub-voxelcrown bench` |
-| 3D DDA raycast throughput | `>= 2M rays/s` through a `200`-brick crown (single-core release) | `sub-voxelcrown bench` |
-| Brick memory / wire footprint | `64 B/brick` raw; `<= 25 B/brick` compressed `SVC1` on porous foliage | `SVC1` bit-packed/entropy codec |
+| 3D DDA raycast throughput | `>= 2M rays/s` single-ray; `>= 4M rays/s` 4-ray packet with bit-exact hit parity | `sub-voxelcrown bench` |
+| Brick memory / wire footprint | `64 B/brick` raw; `<= 25 B/brick` compressed `SVC1` on porous foliage | `SVC1` bit-packed/rANS codec |
+| WGSL GPU shader portability | 4/4 compute shaders pass `naga::valid::Capabilities::empty()` | `cargo test -p sub-voxelcrown-wgpu` |
 
 ## License
 

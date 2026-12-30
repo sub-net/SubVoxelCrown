@@ -6,8 +6,8 @@ use sub_voxelcrown_core::canopy::{
     slice_convex_hull_volume, CanopyConfig,
 };
 use sub_voxelcrown_core::dda::{
-    compute_spray_map, compute_spray_penetration, compute_svf, raycast_dda, NozzleConfig,
-    SprayMapConfig, TreeSprayInput,
+    compute_spray_map, compute_spray_penetration, compute_svf, raycast_dda, raycast_dda_packet4,
+    NozzleConfig, RayHit, SprayMapConfig, TreeSprayInput,
 };
 use sub_voxelcrown_core::grid::SparseBrickGrid;
 use sub_voxelcrown_core::synth::{generate_porous_crown, SplitMix64, SyntheticTreeConfig};
@@ -590,4 +590,259 @@ fn dda_hash_fallback_origin_inside_and_lwa_exact_parity() {
         wide_metrics.leaf_wall_area_m2,
         expected_lwa
     );
+}
+
+fn assert_ray_hit_bit_exact(a: Option<RayHit>, b: Option<RayHit>, ctx: &str) {
+    match (a, b) {
+        (None, None) => {}
+        (Some(ha), Some(hb)) => {
+            assert_eq!(
+                ha.distance_m.to_bits(),
+                hb.distance_m.to_bits(),
+                "{ctx}: distance_m bit mismatch ({} vs {})",
+                ha.distance_m,
+                hb.distance_m
+            );
+            assert_eq!(
+                [
+                    ha.position_m[0].to_bits(),
+                    ha.position_m[1].to_bits(),
+                    ha.position_m[2].to_bits()
+                ],
+                [
+                    hb.position_m[0].to_bits(),
+                    hb.position_m[1].to_bits(),
+                    hb.position_m[2].to_bits()
+                ],
+                "{ctx}: position_m bit mismatch ({:?} vs {:?})",
+                ha.position_m,
+                hb.position_m
+            );
+            assert_eq!(ha.voxel, hb.voxel, "{ctx}: voxel mismatch");
+            assert_eq!(ha.normal, hb.normal, "{ctx}: normal mismatch");
+        }
+        (x, y) => panic!("{ctx}: hit presence mismatch ({x:?} vs {y:?})"),
+    }
+}
+
+#[test]
+fn raycast_dda_packet4_bit_exact_parity_dense_cardinal_and_hash() {
+    // 1. Porous crown dense-LUT parity across 256 Fibonacci hemisphere rays (hits + misses + partial packets).
+    let crown = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0x4444_4100_0000_0200,
+        point_count: 12_000,
+        crown_center_m: [0.0, 0.0, 2.2],
+        crown_radii_m: [1.1, 1.1, 1.2],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    });
+    let grid = SparseBrickGrid::from_points(&crown.points, 0.05).unwrap();
+    let golden = core::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let origin = [0.0f32, 0.0, 0.6];
+
+    let mut packet_hits = 0usize;
+    let mut scalar_hits = 0usize;
+    for pkt in 0..64 {
+        let mut origins = [origin; 4];
+        let mut dirs = [[0.0f32; 3]; 4];
+        for j in 0..4 {
+            let k = pkt * 4 + j;
+            let z = (k as f32 + 0.5) / 256.0;
+            let r = (1.0 - z * z).max(0.0).sqrt();
+            let theta = golden * (k as f32);
+            dirs[j] = [r * theta.cos(), r * theta.sin(), z];
+            // Vary one origin slightly on odd packets to exercise multi-origin packets.
+            if (pkt & 1) == 1 {
+                origins[j][0] += (j as f32 - 1.5) * 0.15;
+            }
+        }
+        let p4 = raycast_dda_packet4(&grid, origins, dirs, 12.0);
+        for j in 0..4 {
+            let s1 = raycast_dda(&grid, origins[j], dirs[j], 12.0);
+            assert_ray_hit_bit_exact(p4[j], s1, "dense crown packet4");
+            packet_hits += usize::from(p4[j].is_some());
+            scalar_hits += usize::from(s1.is_some());
+        }
+    }
+    assert_eq!(packet_hits, scalar_hits);
+    assert!(packet_hits > 40 && packet_hits < 240);
+
+    // 2. Mixed edge-case packet: non-unit hit, AABB miss, zero-dir invalid, NaN origin.
+    let mixed_origins = [
+        origin,
+        [100.0, 100.0, 100.0],
+        origin,
+        [f32::NAN, 0.0, 0.0],
+    ];
+    let mixed_dirs = [
+        [0.0, 0.0, 3.5],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mixed_p4 = raycast_dda_packet4(&grid, mixed_origins, mixed_dirs, 12.0);
+    for j in 0..4 {
+        let s1 = raycast_dda(&grid, mixed_origins[j], mixed_dirs[j], 12.0);
+        assert_ray_hit_bit_exact(mixed_p4[j], s1, "mixed edge packet4");
+    }
+
+    // 3. All 6 cardinal directions (±X, ±Y, ±Z) against asymmetric landmarks.
+    let voxels = [[1, 0, 0], [0, 2, 0], [0, 0, 3], [10, 1, 9]];
+    let v = 0.25_f32;
+    let lgrid = SparseBrickGrid::from_voxels(&voxels, [1.0, -2.0, 0.5], v).unwrap();
+    let cardinals: &[([f32; 3], usize)] = &[
+        ([1.0, 0.0, 0.0], 0),
+        ([-1.0, 0.0, 0.0], 0),
+        ([0.0, 1.0, 0.0], 1),
+        ([0.0, -1.0, 0.0], 1),
+        ([0.0, 0.0, 1.0], 2),
+        ([0.0, 0.0, -1.0], 2),
+    ];
+    for &(dir, axis) in cardinals {
+        let mut origins = [[0.0f32; 3]; 4];
+        let dirs = [dir; 4];
+        for (j, &target) in voxels.iter().enumerate() {
+            let center = lgrid.voxel_to_world_center(target[0], target[1], target[2]);
+            let vmin = lgrid.voxel_to_world_min(target[0], target[1], target[2]);
+            let mut ro = center;
+            ro[axis] = if dir[axis] > 0.0 {
+                vmin[axis] - 5.0 * v
+            } else {
+                vmin[axis] + v + 5.0 * v
+            };
+            origins[j] = ro;
+        }
+        let p4 = raycast_dda_packet4(&lgrid, origins, dirs, 20.0);
+        for j in 0..4 {
+            let s1 = raycast_dda(&lgrid, origins[j], dirs[j], 20.0);
+            assert!(s1.is_some(), "expected cardinal hit for landmark {j}");
+            assert_ray_hit_bit_exact(p4[j], s1, "6-cardinal packet4");
+        }
+    }
+
+    // 4. Wide sparse hash-fallback grid (> 32,768 dense LUT cap).
+    let mut wide_vox = Vec::new();
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                wide_vox.push([x, y, z]);
+            }
+        }
+    }
+    wide_vox.push([312, 312, 312]);
+    let wide_grid = SparseBrickGrid::from_voxels(&wide_vox, [0.0, 0.0, 0.0], 0.25).unwrap();
+    let far_c = wide_grid.voxel_to_world_center(312, 312, 312);
+    let inside_c = wide_grid.voxel_to_world_center(2, 2, 2);
+    let w_origins = [
+        [-1.0, 0.3, 0.3],
+        [far_c[0] - 2.0, far_c[1], far_c[2]],
+        inside_c,
+        [-5.0, -5.0, -5.0],
+    ];
+    let w_dirs = [
+        [1.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0],
+        [0.6, 0.8, 0.0],
+        [-1.0, 0.0, 0.0],
+    ];
+    let w_p4 = raycast_dda_packet4(&wide_grid, w_origins, w_dirs, 10.0);
+    for j in 0..4 {
+        let s1 = raycast_dda(&wide_grid, w_origins[j], w_dirs[j], 10.0);
+        assert_ray_hit_bit_exact(w_p4[j], s1, "hash-fallback packet4");
+    }
+}
+
+#[test]
+fn swar_six_neighbor_cross_brick_and_hash_exact_parity() {
+    // Solid 10x10x10 block spanning 2x2x2 bricks (crosses x=7/8, y=7/8, z=7/8 brick faces).
+    let mut dense_vox = Vec::with_capacity(1_000);
+    for z in 0..10 {
+        for y in 0..10 {
+            for x in 0..10 {
+                dense_vox.push([x, y, z]);
+            }
+        }
+    }
+    let dense_grid = SparseBrickGrid::from_voxels(&dense_vox, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let m_dense = compute_canopy_metrics(&dense_grid, &[]);
+    // Interior is 8x8x8 = 512; boundary is 1000 - 512 = 488.
+    let expected_dense = ((512.0 + 0.5 * 488.0) * 0.1_f64.powi(3)) as f32;
+    assert!(
+        (m_dense.voxel_volume_m3 - expected_dense).abs() < 1e-6,
+        "cross-brick SWAR dense mismatch: got {}, expected {}",
+        m_dense.voxel_volume_m3,
+        expected_dense
+    );
+
+    // Same 10x10x10 cross-brick block plus distant voxel forcing hash-fallback path.
+    dense_vox.push([312, 312, 312]);
+    let hash_grid = SparseBrickGrid::from_voxels(&dense_vox, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let mut brute_interior = 0u32;
+    let mut brute_boundary = 0u32;
+    for [vx, vy, vz] in hash_grid.iter_occupied_voxels() {
+        if hash_grid.occupied_neighbor_count_6(vx, vy, vz) == 6 {
+            brute_interior += 1;
+        } else {
+            brute_boundary += 1;
+        }
+    }
+    assert_eq!(brute_interior, 512);
+    assert_eq!(brute_boundary, 489);
+    let m_hash = compute_canopy_metrics(&hash_grid, &[]);
+    let expected_hash =
+        ((f64::from(brute_interior) + 0.5 * f64::from(brute_boundary)) * 0.1_f64.powi(3)) as f32;
+    assert!(
+        (m_hash.voxel_volume_m3 - expected_hash).abs() < 1e-6,
+        "cross-brick SWAR hash mismatch: got {}, expected {}",
+        m_hash.voxel_volume_m3,
+        expected_hash
+    );
+}
+
+#[test]
+fn adaptive_voxel_size_large_cloud_duplicates_and_non_finite() {
+    // 25k-point large cloud triggers 1,024-query stratified SIMD SoA path.
+    let crown = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 0xABCD_1234,
+        point_count: 25_000,
+        crown_center_m: [0.0, 0.0, 2.0],
+        crown_radii_m: [0.75, 0.75, 0.85],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    });
+    let d_large = adaptive_voxel_size(&crown.points);
+    assert!(
+        (0.02..=0.06).contains(&d_large),
+        "unexpected large-cloud d_nn: {d_large:.5}"
+    );
+
+    // Exact duplicates + non-finite entries in a 3D cube should still return exact 0.06 m spacing.
+    let mut with_dups = Vec::new();
+    for z in 0..3 {
+        for y in 0..3 {
+            for x in 0..3 {
+                let p = [x as f32 * 0.06, y as f32 * 0.06, z as f32 * 0.06];
+                with_dups.push(p);
+                with_dups.push(p); // exact duplicate
+            }
+        }
+    }
+    with_dups.push([f32::NAN, 1.0, 2.0]);
+    with_dups.push([f32::INFINITY, 0.0, 0.0]);
+    let d_dup = adaptive_voxel_size(&with_dups);
+    assert!(
+        (d_dup - 0.06).abs() < 1e-3,
+        "expected 0.06 m ignoring exact duplicates and non-finite, got {d_dup:.5}"
+    );
+
+    // Pure duplicates -> MIN_ADAPTIVE_VOXEL_M (0.02 m).
+    with_dups.clear();
+    for _ in 0..16 {
+        with_dups.push([1.0, 2.0, 3.0]);
+    }
+    assert!((adaptive_voxel_size(&with_dups) - 0.02).abs() < 1e-6);
 }

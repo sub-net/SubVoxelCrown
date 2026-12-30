@@ -1,0 +1,24 @@
+[package]
+name = "sub-voxelcrown-wgpu"
+description = "Portable wgpu WGSL GPU compute backend for SubVoxelCrown sparse 8x8x8 bitmask voxel grids"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "lidar", "canopy", "wgpu", "wgsl"]
+categories = ["algorithms", "graphics", "science"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-voxelcrown-core = { version = "0.1.0", path = "../sub-voxelcrown-core", default-features = false }
+wgpu = "24"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-voxelcrown-core = { version = "0.1.0", path = "../sub-voxelcrown-core", features = ["std"] }

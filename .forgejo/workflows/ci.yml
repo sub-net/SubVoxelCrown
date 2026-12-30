@@ -17,12 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check core (no_std)
+      - name: Check core (no_std, std, simd, parallel) and wgpu
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --no-default-features -p sub-voxelcrown-core
           cargo check --locked -p sub-voxelcrown-core
+          cargo check --locked -p sub-voxelcrown-core --features "std,simd,parallel"
+          cargo check --locked -p sub-voxelcrown-wgpu
 
       - name: Check bare-metal and wasm32 targets (when available)
         run: |
@@ -37,6 +39,7 @@ jobs:
           if printf '%s\n' "${targets}" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features -p sub-voxelcrown-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-voxelcrown-wasm --target wasm32-unknown-unknown
+            cargo check --locked -p sub-voxelcrown-wgpu --target wasm32-unknown-unknown
             cargo clippy --locked -p sub-voxelcrown-wasm --target wasm32-unknown-unknown -- -D warnings
           else
             echo "note: wasm32-unknown-unknown target not installed on runner; skipping wasm32 check"
@@ -47,12 +50,15 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Test workspace
+      - name: Test workspace, SIMD/parallel, and wgpu WGSL validation
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p sub-voxelcrown-core --features "std,simd,parallel" --no-fail-fast
+          cargo test --locked -p sub-voxelcrown-wgpu --no-fail-fast
 
       - name: Build release CLI and FFI artifacts
         run: |

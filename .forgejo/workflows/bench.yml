@@ -68,9 +68,18 @@ jobs:
 
           ev = data["voxel_ev"]
           dda = data["dda"]
+          pkt4 = data["dda_packet4"]
+          par = data["parallel_batch"]
           svc1 = data["svc1"]
           gicp = data["gicp_caliper"]
           plot = data["large_plot"]
+
+          simd_backend = data.get("simd_backend")
+          parallel_enabled = data.get("parallel_enabled")
+          if not isinstance(simd_backend, str) or not simd_backend:
+              failures.append(f"simd_backend={simd_backend!r} (expected non-empty string)")
+          if parallel_enabled is not True:
+              failures.append(f"parallel_enabled={parallel_enabled!r} (expected True with default CLI features)")
 
           # DoD performance and accuracy gates
           check_lt("voxel_ev.median_ms", ev["median_ms"], 4.0, " ms")
@@ -82,6 +91,20 @@ jobs:
           check_ge("dda.mrays_per_sec", dda["mrays_per_sec"], 2.0, " M rays/s")
           check_lt("dda.svf_256_ms", dda["svf_256_ms"], 0.2, " ms")
           check_finite_pos("dda.spray_penetration_ms", dda["spray_penetration_ms"])
+
+          check_ge("dda_packet4.mrays_per_sec", pkt4["mrays_per_sec"], 4.0, " M rays/s")
+          if pkt4.get("parity_ok") is not True or pkt4.get("hits") != pkt4.get("scalar_hits"):
+              failures.append(
+                  f"dda_packet4 parity mismatch: parity_ok={pkt4.get('parity_ok')!r}, "
+                  f"hits={pkt4.get('hits')!r}, scalar_hits={pkt4.get('scalar_hits')!r}"
+              )
+
+          check_ge("parallel_batch.trees", par["trees"], 16)
+          check_finite_pos("parallel_batch.metrics_ms", par["metrics_ms"])
+          check_finite_pos("parallel_batch.metrics_trees_per_sec", par["metrics_trees_per_sec"])
+          check_ge("parallel_batch.svf_origins", par["svf_origins"], 64)
+          check_finite_pos("parallel_batch.svf_ms", par["svf_ms"])
+          check_finite_pos("parallel_batch.svf_mrays_per_sec", par["svf_mrays_per_sec"])
 
           check_le("svc1.compressed_bytes_per_brick", svc1["compressed_bytes_per_brick"], 25.0, " B/brick")
           check_finite_pos("svc1.raw_encode_ms", svc1["raw_encode_ms"])
@@ -104,11 +127,14 @@ jobs:
           check_ge("large_plot.dda_m_rays_per_s", plot["dda_m_rays_per_s"], 1.0, " M rays/s")
 
           print("=== DoD Threshold Verification ===")
+          print(f"runtime_features               : simd_backend={simd_backend}, parallel_enabled={parallel_enabled}")
           print(f"voxel_ev.median_ms             : {ev['median_ms']:.3f} ms (< 4.0 ms) [{ev['trees_per_sec']:.1f} trees/s]")
           print(f"voxel_ev split                 : voxelize={ev['voxelize_ms']:.3f} ms, metrics={ev['canopy_metrics_ms']:.3f} ms, adaptive={ev['adaptive_voxel_ms']:.3f} ms")
           print(f"dda.mrays_per_sec              : {dda['mrays_per_sec']:.3f} M rays/s (>= 2.0 M rays/s)")
+          print(f"dda_packet4.mrays_per_sec      : {pkt4['mrays_per_sec']:.3f} M rays/s (>= 4.0 M rays/s, hits={pkt4['hits']}/{pkt4['scalar_hits']}, parity_ok={pkt4['parity_ok']})")
           print(f"dda.svf_256_ms                 : {dda['svf_256_ms']:.4f} ms (< 0.2 ms)")
           print(f"dda.spray_penetration_ms       : {dda['spray_penetration_ms']:.4f} ms")
+          print(f"parallel_batch                 : metrics_16={par['metrics_ms']:.3f} ms ({par['metrics_trees_per_sec']:.1f} trees/s), svf_64x{par['svf_rays_per_origin']}={par['svf_ms']:.3f} ms ({par['svf_mrays_per_sec']:.3f} M rays/s)")
           print(f"svc1.compressed_bytes_per_brick: {svc1['compressed_bytes_per_brick']:.2f} B/brick (<= 25.0 B/brick)")
           print(f"svc1 raw enc/dec               : {svc1['raw_encode_ms']:.4f} / {svc1['raw_decode_ms']:.4f} ms ({svc1['raw_encode_mb_per_s']:.1f} / {svc1['raw_decode_mb_per_s']:.1f} MB/s)")
           print(f"svc1 comp enc/dec              : {svc1['compressed_encode_ms']:.3f} / {svc1['compressed_decode_ms']:.3f} ms ({svc1['compressed_encode_mb_per_s']:.1f} / {svc1['compressed_decode_mb_per_s']:.1f} MB/s)")

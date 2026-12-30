@@ -5,6 +5,7 @@ members = [
     "crates/sub-voxelcrown-cli",
     "crates/sub-voxelcrown-ffi",
     "crates/sub-voxelcrown-wasm",
+    "crates/sub-voxelcrown-wgpu",
 ]
 
 [workspace.package]

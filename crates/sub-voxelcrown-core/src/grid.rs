@@ -312,79 +312,11 @@ impl SparseBrickGrid {
             return Self::empty([0.0, 0.0, 0.0], voxel_size_m);
         }
 
-        // 4-lane unrolled min/max + finite pass to break FP latency chains and enable SIMD.
-        let mut min_x4 = [f32::INFINITY; 4];
-        let mut min_y4 = [f32::INFINITY; 4];
-        let mut min_z4 = [f32::INFINITY; 4];
-        let mut max_x4 = [f32::NEG_INFINITY; 4];
-        let mut max_y4 = [f32::NEG_INFINITY; 4];
-        let mut max_z4 = [f32::NEG_INFINITY; 4];
-        let mut acc4 = [0.0_f32; 4];
-
-        let mut chunks = points.chunks_exact(4);
-        for chunk in chunks.by_ref() {
-            for lane in 0..4 {
-                let [x, y, z] = chunk[lane];
-                acc4[lane] += x + y + z;
-                if x < min_x4[lane] {
-                    min_x4[lane] = x;
-                }
-                if y < min_y4[lane] {
-                    min_y4[lane] = y;
-                }
-                if z < min_z4[lane] {
-                    min_z4[lane] = z;
-                }
-                if x > max_x4[lane] {
-                    max_x4[lane] = x;
-                }
-                if y > max_y4[lane] {
-                    max_y4[lane] = y;
-                }
-                if z > max_z4[lane] {
-                    max_z4[lane] = z;
-                }
-            }
-        }
-        for &[x, y, z] in chunks.remainder() {
-            acc4[0] += x + y + z;
-            if x < min_x4[0] {
-                min_x4[0] = x;
-            }
-            if y < min_y4[0] {
-                min_y4[0] = y;
-            }
-            if z < min_z4[0] {
-                min_z4[0] = z;
-            }
-            if x > max_x4[0] {
-                max_x4[0] = x;
-            }
-            if y > max_y4[0] {
-                max_y4[0] = y;
-            }
-            if z > max_z4[0] {
-                max_z4[0] = z;
-            }
-        }
-        if !acc4[0].is_finite()
-            || !acc4[1].is_finite()
-            || !acc4[2].is_finite()
-            || !acc4[3].is_finite()
-        {
-            for &[x, y, z] in points {
-                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                    return Err(Error::NonFinitePoint);
-                }
-            }
-        }
-
-        let min_x = min_x4[0].min(min_x4[1]).min(min_x4[2].min(min_x4[3]));
-        let min_y = min_y4[0].min(min_y4[1]).min(min_y4[2].min(min_y4[3]));
-        let min_z = min_z4[0].min(min_z4[1]).min(min_z4[2].min(min_z4[3]));
-        let max_x = max_x4[0].max(max_x4[1]).max(max_x4[2].max(max_x4[3]));
-        let max_y = max_y4[0].max(max_y4[1]).max(max_y4[2].max(max_y4[3]));
-        let max_z = max_z4[0].max(max_z4[1]).max(max_z4[2].max(max_z4[3]));
+        let Some(([min_x, min_y, min_z], [max_x, max_y, max_z])) =
+            crate::simd::minmax_bounds_f32(points)
+        else {
+            return Err(Error::NonFinitePoint);
+        };
 
         let origin_xyz_m = [min_x, min_y, min_z];
         let inv = 1.0_f64 / f64::from(voxel_size_m);
@@ -447,15 +379,23 @@ impl SparseBrickGrid {
             let mut raw_coords: Vec<BrickCoord> = Vec::with_capacity(lut_len.min(512));
             let mut raw_bricks: Vec<Brick64> = Vec::with_capacity(lut_len.min(512));
 
-            let mut pchunks = points.chunks_exact(4);
-            for chunk in pchunks.by_ref() {
-                let mut vxyz = [[0u32; 3]; 4];
-                for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
-                    dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
-                    dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
-                    dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
-                }
-                for [vx, vy, vz] in vxyz {
+            let mut vxs = [0u32; 64];
+            let mut vys = [0u32; 64];
+            let mut vzs = [0u32; 64];
+            for chunk in points.chunks(64) {
+                let len = chunk.len();
+                crate::simd::quantize_batch_f64_nonneg(
+                    chunk,
+                    [ox, oy, oz],
+                    inv,
+                    &mut vxs[..len],
+                    &mut vys[..len],
+                    &mut vzs[..len],
+                );
+                for k in 0..len {
+                    let vx = vxs[k];
+                    let vy = vys[k];
+                    let vz = vzs[k];
                     let bx = (vx >> 3) as usize;
                     let by = (vy >> 3) as usize;
                     let bz = (vz >> 3) as usize;
@@ -475,29 +415,6 @@ impl SparseBrickGrid {
                     raw_bricks[idx as usize].slices[(vz & 7) as usize] |=
                         1u64 << (((vy & 7) << 3) | (vx & 7));
                 }
-            }
-            for &[px, py, pz] in pchunks.remainder() {
-                let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
-                let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
-                let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
-                let bx = (vx >> 3) as usize;
-                let by = (vy >> 3) as usize;
-                let bz = (vz >> 3) as usize;
-                let slot = bz * stride_z + by * nbx + bx;
-                let mut idx = lut[slot];
-                if idx == EMPTY_SLOT {
-                    idx = alloc_brick_slot(
-                        &mut lut,
-                        slot,
-                        bx,
-                        by,
-                        bz,
-                        &mut raw_coords,
-                        &mut raw_bricks,
-                    );
-                }
-                raw_bricks[idx as usize].slices[(vz & 7) as usize] |=
-                    1u64 << (((vy & 7) << 3) | (vx & 7));
             }
             let dense_lut = DenseBrickLut::from_raw_slots(lut, [0, 0, 0], [nbx, nby, nbz]);
             return Self::finalize_unsorted(
@@ -531,34 +448,16 @@ impl SparseBrickGrid {
         let shift_y = bx_p2.trailing_zeros();
         let shift_z = shift_y + by_p2.trailing_zeros();
         let cap = bx_p2 * by_p2 * bz_p2;
-        let cap_mask = cap - 1;
 
         let mut dense = vec![Brick64::EMPTY; cap];
-        let dense_slice = &mut dense[..cap];
-
-        let mut pchunks = points.chunks_exact(4);
-        for chunk in pchunks.by_ref() {
-            let mut vxyz = [[0u32; 3]; 4];
-            for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
-                dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
-                dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
-                dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
-            }
-            for [vx, vy, vz] in vxyz {
-                let slot = (((vz >> 3) << shift_z) | ((vy >> 3) << shift_y) | (vx >> 3)) as usize
-                    & cap_mask;
-                dense_slice[slot].slices[(vz & 7) as usize] |=
-                    1u64 << (((vy & 7) << 3) | (vx & 7));
-            }
-        }
-        for &[px, py, pz] in pchunks.remainder() {
-            let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
-            let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
-            let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
-            let slot = (((vz >> 3) << shift_z) | ((vy >> 3) << shift_y) | (vx >> 3)) as usize
-                & cap_mask;
-            dense_slice[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
-        }
+        crate::simd::scatter_small_dense_f64(
+            points,
+            [ox, oy, oz],
+            inv,
+            shift_y,
+            shift_z,
+            &mut dense[..cap],
+        );
 
         let max_dim = nbx.max(nby).max(nbz);
         let morton_limit: usize = if max_dim <= 2 {
@@ -653,33 +552,14 @@ impl SparseBrickGrid {
     ) -> Result<Self, Error> {
         let stride_z = nbx * nby;
         let mut dense = vec![Brick64::EMPTY; lut_len];
-        let dense_slice = &mut dense[..lut_len];
-
-        let mut pchunks = points.chunks_exact(4);
-        for chunk in pchunks.by_ref() {
-            let mut vxyz = [[0u32; 3]; 4];
-            for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
-                dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
-                dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
-                dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
-            }
-            for [vx, vy, vz] in vxyz {
-                let slot = ((vz >> 3) as usize) * stride_z
-                    + ((vy >> 3) as usize) * nbx
-                    + ((vx >> 3) as usize);
-                dense_slice[slot].slices[(vz & 7) as usize] |=
-                    1u64 << (((vy & 7) << 3) | (vx & 7));
-            }
-        }
-        for &[px, py, pz] in pchunks.remainder() {
-            let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
-            let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
-            let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
-            let slot = ((vz >> 3) as usize) * stride_z
-                + ((vy >> 3) as usize) * nbx
-                + ((vx >> 3) as usize);
-            dense_slice[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
-        }
+        crate::simd::scatter_medium_dense_f64(
+            points,
+            [ox, oy, oz],
+            inv,
+            nbx,
+            stride_z,
+            &mut dense[..lut_len],
+        );
 
         let mut order: Vec<(u64, u32)> = Vec::with_capacity(lut_len / 2);
         let mut slot = 0usize;

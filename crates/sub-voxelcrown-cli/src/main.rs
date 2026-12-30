@@ -8,6 +8,8 @@ use std::io::{self, Write};
 use std::process;
 use std::time::Instant;
 
+use sub_voxelcrown_core::dda::raycast_dda_packet4;
+use sub_voxelcrown_core::parallel::{compute_metrics_batch, compute_svf_batch};
 use sub_voxelcrown_core::synth::{
     generate_tree_point_cloud, generate_trunk_cloud, SplitMix64, SyntheticTreeConfig,
     SyntheticTrunkConfig,
@@ -15,8 +17,8 @@ use sub_voxelcrown_core::synth::{
 use sub_voxelcrown_core::{
     adaptive_voxel_size, align_gicp, compute_canopy_metrics, compute_spray_map,
     compute_spray_penetration, compute_svf, decode_svc1, encode_svc1, extract_trunk_band,
-    fit_trunk_caliper, raycast_dda, GicpConfig, NozzleConfig, Se3Transform, SparseBrickGrid,
-    SprayMapConfig, TreeSprayInput, BRICK_BYTES,
+    fit_trunk_caliper, raycast_dda, simd_backend_name, GicpConfig, NozzleConfig, Se3Transform,
+    SparseBrickGrid, SprayMapConfig, TreeSprayInput, BRICK_BYTES,
 };
 
 fn main() {
@@ -836,6 +838,8 @@ fn generate_large_plot_points() -> Vec<[f32; 3]> {
 }
 
 struct BenchMetrics {
+    simd_backend: &'static str,
+    parallel_enabled: bool,
     tree_points: usize,
     tree_bricks: usize,
     last_ev: f32,
@@ -855,6 +859,17 @@ struct BenchMetrics {
     spray_rays: u32,
     spray_hit_fraction: f32,
     spray_interception: f32,
+    pkt4_rays_per_batch: usize,
+    pkt4_hits: u64,
+    pkt4_parity_ok: bool,
+    pkt4_mrays_per_sec: f64,
+    par_trees: usize,
+    par_metrics_ms: f64,
+    par_metrics_trees_per_sec: f64,
+    par_svf_origins: usize,
+    par_svf_rays_per_origin: usize,
+    par_svf_ms: f64,
+    par_svf_mrays_per_sec: f64,
     svc_raw_bytes: usize,
     svc_comp_bytes: usize,
     raw_b_per_brick: f64,
@@ -892,7 +907,9 @@ struct BenchMetrics {
 impl BenchMetrics {
     fn format_json(&self) -> String {
         format!(
-            "{{\"voxel_ev\":{{\"points\":{},\"bricks\":{},\"ev_m3\":{:.5},\"median_ms\":{:.3},\"trees_per_sec\":{:.1},\"voxelize_ms\":{:.3},\"canopy_metrics_ms\":{:.3},\"adaptive_voxel_ms\":{:.3},\"adaptive_voxel_size_m\":{:.5}}},\"dda\":{{\"bricks\":{},\"rays_per_batch\":{},\"hits\":{},\"mrays_per_sec\":{:.3},\"svf_256_ms\":{:.4},\"svf\":{:.4},\"spray_penetration_ms\":{:.4},\"spray_hit_fraction\":{:.4},\"spray_interception\":{:.4}}},\"svc1\":{{\"bricks\":{},\"raw_bytes\":{},\"compressed_bytes\":{},\"raw_bytes_per_brick\":{:.2},\"compressed_bytes_per_brick\":{:.2},\"raw_encode_ms\":{:.4},\"raw_encode_kbricks_per_s\":{:.1},\"raw_encode_mb_per_s\":{:.1},\"raw_decode_ms\":{:.4},\"raw_decode_kbricks_per_s\":{:.1},\"raw_decode_mb_per_s\":{:.1},\"compressed_encode_ms\":{:.3},\"compressed_encode_kbricks_per_s\":{:.1},\"compressed_encode_mb_per_s\":{:.1},\"compressed_decode_ms\":{:.3},\"compressed_decode_kbricks_per_s\":{:.1},\"compressed_decode_mb_per_s\":{:.1}}},\"gicp_caliper\":{{\"gicp_ms\":{:.3},\"caliper_ms\":{:.3},\"iterations\":{},\"translation_err_mm\":{:.3},\"caliper_m\":{:.5},\"caliper_err_mm\":{:.3},\"caliper_rmse_mm\":{:.3}}},\"large_plot\":{{\"points\":{},\"bricks\":{},\"voxelize_ms\":{:.3},\"canopy_metrics_ms\":{:.3},\"svc1_compress_ms\":{:.3},\"svc1_decompress_ms\":{:.3},\"compressed_bytes\":{},\"bytes_per_brick\":{:.2},\"dda_m_rays_per_s\":{:.3}}}}}",
+            "{{\"simd_backend\":\"{}\",\"parallel_enabled\":{},\"voxel_ev\":{{\"points\":{},\"bricks\":{},\"ev_m3\":{:.5},\"median_ms\":{:.3},\"trees_per_sec\":{:.1},\"voxelize_ms\":{:.3},\"canopy_metrics_ms\":{:.3},\"adaptive_voxel_ms\":{:.3},\"adaptive_voxel_size_m\":{:.5}}},\"dda\":{{\"bricks\":{},\"rays_per_batch\":{},\"hits\":{},\"mrays_per_sec\":{:.3},\"svf_256_ms\":{:.4},\"svf\":{:.4},\"spray_penetration_ms\":{:.4},\"spray_hit_fraction\":{:.4},\"spray_interception\":{:.4}}},\"dda_packet4\":{{\"bricks\":{},\"rays_per_batch\":{},\"hits\":{},\"scalar_hits\":{},\"parity_ok\":{},\"mrays_per_sec\":{:.3}}},\"parallel_batch\":{{\"trees\":{},\"metrics_ms\":{:.3},\"metrics_trees_per_sec\":{:.1},\"svf_origins\":{},\"svf_rays_per_origin\":{},\"svf_ms\":{:.3},\"svf_mrays_per_sec\":{:.3}}},\"svc1\":{{\"bricks\":{},\"raw_bytes\":{},\"compressed_bytes\":{},\"raw_bytes_per_brick\":{:.2},\"compressed_bytes_per_brick\":{:.2},\"raw_encode_ms\":{:.4},\"raw_encode_kbricks_per_s\":{:.1},\"raw_encode_mb_per_s\":{:.1},\"raw_decode_ms\":{:.4},\"raw_decode_kbricks_per_s\":{:.1},\"raw_decode_mb_per_s\":{:.1},\"compressed_encode_ms\":{:.3},\"compressed_encode_kbricks_per_s\":{:.1},\"compressed_encode_mb_per_s\":{:.1},\"compressed_decode_ms\":{:.3},\"compressed_decode_kbricks_per_s\":{:.1},\"compressed_decode_mb_per_s\":{:.1}}},\"gicp_caliper\":{{\"gicp_ms\":{:.3},\"caliper_ms\":{:.3},\"iterations\":{},\"translation_err_mm\":{:.3},\"caliper_m\":{:.5},\"caliper_err_mm\":{:.3},\"caliper_rmse_mm\":{:.3}}},\"large_plot\":{{\"points\":{},\"bricks\":{},\"voxelize_ms\":{:.3},\"canopy_metrics_ms\":{:.3},\"svc1_compress_ms\":{:.3},\"svc1_decompress_ms\":{:.3},\"compressed_bytes\":{},\"bytes_per_brick\":{:.2},\"dda_m_rays_per_s\":{:.3}}}}}",
+            self.simd_backend,
+            self.parallel_enabled,
             self.tree_points,
             self.tree_bricks,
             self.last_ev,
@@ -911,6 +928,19 @@ impl BenchMetrics {
             self.spray_penetration_ms,
             self.spray_hit_fraction,
             self.spray_interception,
+            self.dda_bricks,
+            self.pkt4_rays_per_batch,
+            self.pkt4_hits,
+            self.hits_total,
+            self.pkt4_parity_ok,
+            self.pkt4_mrays_per_sec,
+            self.par_trees,
+            self.par_metrics_ms,
+            self.par_metrics_trees_per_sec,
+            self.par_svf_origins,
+            self.par_svf_rays_per_origin,
+            self.par_svf_ms,
+            self.par_svf_mrays_per_sec,
             self.dda_bricks,
             self.svc_raw_bytes,
             self.svc_comp_bytes,
@@ -983,6 +1013,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let plot_iters = iters_override.unwrap_or(if is_debug { 1 } else { 5 });
     let plot_warmup = 1usize;
     let plot_rays_per_batch = if is_debug { 10_000usize } else { 100_000usize };
+    let par_iters = iters_override.unwrap_or(if is_debug { 1 } else { 7 });
+    let par_warmup = 1usize;
+    let simd_backend = simd_backend_name();
+    let parallel_enabled = cfg!(feature = "parallel");
 
     // 1. 25,000-point synthetic porous tree: voxelization + EV metrics + granular breakdown
     let tree_cfg = SyntheticTreeConfig {
@@ -1098,6 +1132,47 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         dda_mrays_samples.push((rays_per_batch as f64 / secs) / 1_000_000.0);
     }
     let dda_mrays_per_sec = median_f64(&mut dda_mrays_samples);
+
+    // 2b. 4-ray coherent packet DDA throughput + exact hit-count parity vs scalar
+    let packet_count = rays_per_batch / 4;
+    let pkt4_rays_per_batch = packet_count * 4;
+    let pkt4_origins = [svf_origin; 4];
+    for _ in 0..ray_warmup {
+        let mut hits = 0u64;
+        for p in 0..(packet_count / 4).max(1) {
+            let base = (p * 4) & (DIR_TABLE - 1);
+            let d4 = [dirs[base], dirs[base + 1], dirs[base + 2], dirs[base + 3]];
+            let res = raycast_dda_packet4(&dda_grid, pkt4_origins, d4, 12.0);
+            for h in res {
+                if h.is_some() {
+                    hits += 1;
+                }
+            }
+        }
+        black_box(hits);
+    }
+
+    let mut pkt4_mrays_samples = Vec::with_capacity(ray_batches);
+    let mut pkt4_hits = 0u64;
+    for _ in 0..ray_batches {
+        let t0 = Instant::now();
+        let mut hits = 0u64;
+        for p in 0..packet_count {
+            let base = (p * 4) & (DIR_TABLE - 1);
+            let d4 = [dirs[base], dirs[base + 1], dirs[base + 2], dirs[base + 3]];
+            let res = raycast_dda_packet4(&dda_grid, pkt4_origins, d4, 12.0);
+            for h in res {
+                if h.is_some() {
+                    hits += 1;
+                }
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64().max(1e-9);
+        pkt4_hits = black_box(hits);
+        pkt4_mrays_samples.push((pkt4_rays_per_batch as f64 / secs) / 1_000_000.0);
+    }
+    let pkt4_mrays_per_sec = median_f64(&mut pkt4_mrays_samples);
+    let pkt4_parity_ok = pkt4_hits == hits_total && pkt4_rays_per_batch == rays_per_batch;
 
     let mut svf_val = 0.0f32;
     for _ in 0..svf_warmup {
@@ -1326,7 +1401,69 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
     let plot_dda_mrays_per_s = median_f64(&mut plot_dda_samples);
 
+    // 6. Parallel rayon batch scaling: 16-tree compute_metrics_batch + 64-origin compute_svf_batch
+    const PAR_TREES: usize = 16;
+    const PAR_SVF_ORIGINS: usize = 64;
+    const PAR_SVF_RAYS: usize = 256;
+    let par_clouds_owned: Vec<Vec<[f32; 3]>> = (0..PAR_TREES)
+        .map(|idx| {
+            let scale = 0.90 + 0.05 * ((idx % 4) as f32);
+            let cfg = SyntheticTreeConfig {
+                seed: 0x5041_5242_4154_0001 + idx as u64,
+                point_count: 25_000,
+                crown_radii_m: [0.75 * scale, 0.75 * scale, 0.85 * scale],
+                target_porosity: 0.55,
+                trunk_diameter_m: 0.0,
+                trunk_height_m: 0.0,
+                ..SyntheticTreeConfig::default()
+            };
+            generate_tree_point_cloud(&cfg)
+        })
+        .collect();
+    let par_clouds: Vec<&[[f32; 3]]> = par_clouds_owned.iter().map(Vec::as_slice).collect();
+
+    for _ in 0..par_warmup {
+        let batch =
+            compute_metrics_batch(black_box(&par_clouds), 0.05).map_err(|e| e.to_string())?;
+        black_box(batch.len());
+    }
+    let mut par_metrics_times_ms = Vec::with_capacity(par_iters);
+    for _ in 0..par_iters {
+        let t0 = Instant::now();
+        let batch =
+            compute_metrics_batch(black_box(&par_clouds), 0.05).map_err(|e| e.to_string())?;
+        black_box(batch.len());
+        par_metrics_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let par_metrics_ms = median_f64(&mut par_metrics_times_ms);
+    let par_metrics_trees_per_sec = (PAR_TREES as f64) * 1000.0 / par_metrics_ms.max(1e-6);
+
+    let mut par_svf_origins = Vec::with_capacity(PAR_SVF_ORIGINS);
+    for gy in 0..8usize {
+        for gx in 0..8usize {
+            let ox = -0.7 + (gx as f32) * 0.2;
+            let oy = -0.7 + (gy as f32) * 0.2;
+            par_svf_origins.push([ox, oy, 0.6]);
+        }
+    }
+    for _ in 0..par_warmup {
+        let svfs = compute_svf_batch(black_box(&dda_grid), black_box(&par_svf_origins), PAR_SVF_RAYS);
+        black_box(svfs.len());
+    }
+    let mut par_svf_times_ms = Vec::with_capacity(par_iters);
+    for _ in 0..par_iters {
+        let t0 = Instant::now();
+        let svfs = compute_svf_batch(black_box(&dda_grid), black_box(&par_svf_origins), PAR_SVF_RAYS);
+        black_box(svfs.len());
+        par_svf_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let par_svf_ms = median_f64(&mut par_svf_times_ms);
+    let par_svf_mrays_per_sec =
+        ((PAR_SVF_ORIGINS * PAR_SVF_RAYS) as f64) / (par_svf_ms.max(1e-6) * 1_000.0);
+
     let report = BenchMetrics {
+        simd_backend,
+        parallel_enabled,
         tree_points: tree_pts.len(),
         tree_bricks: tree_grid.brick_count(),
         last_ev,
@@ -1346,6 +1483,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         spray_rays: spray_pen.rays_cast,
         spray_hit_fraction: spray_pen.hit_fraction,
         spray_interception: spray_pen.interception_ratio,
+        pkt4_rays_per_batch,
+        pkt4_hits,
+        pkt4_parity_ok,
+        pkt4_mrays_per_sec,
+        par_trees: PAR_TREES,
+        par_metrics_ms,
+        par_metrics_trees_per_sec,
+        par_svf_origins: PAR_SVF_ORIGINS,
+        par_svf_rays_per_origin: PAR_SVF_RAYS,
+        par_svf_ms,
+        par_svf_mrays_per_sec,
         svc_raw_bytes: svc_raw.len(),
         svc_comp_bytes: svc_comp.len(),
         raw_b_per_brick,
@@ -1383,7 +1531,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     if json {
         println!("{}", report.format_json());
     } else {
-        println!("=== SubVoxelCrown Benchmark ===");
+        println!(
+            "=== SubVoxelCrown Benchmark (simd={}, parallel={}) ===",
+            report.simd_backend, report.parallel_enabled
+        );
         println!(
             "voxel_ev    : points={} bricks={} ev={:.4} m^3 median={:.3} ms ({:.1} trees/s)",
             report.tree_points,
@@ -1409,11 +1560,30 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             report.rays_per_batch
         );
         println!(
+            "dda_packet4 : bricks={} throughput={:.3} M rays/s (hits={}/{}, scalar_hits={}, parity_ok={})",
+            report.dda_bricks,
+            report.pkt4_mrays_per_sec,
+            report.pkt4_hits,
+            report.pkt4_rays_per_batch,
+            report.hits_total,
+            report.pkt4_parity_ok
+        );
+        println!(
             "spray_pen   : median={:.4} ms (rays={}, hit_frac={:.3}, interception={:.3})",
             report.spray_penetration_ms,
             report.spray_rays,
             report.spray_hit_fraction,
             report.spray_interception
+        );
+        println!(
+            "parallel    : metrics_{}={:.3} ms ({:.1} trees/s) svf_{}x{}={:.3} ms ({:.3} M rays/s)",
+            report.par_trees,
+            report.par_metrics_ms,
+            report.par_metrics_trees_per_sec,
+            report.par_svf_origins,
+            report.par_svf_rays_per_origin,
+            report.par_svf_ms,
+            report.par_svf_mrays_per_sec
         );
         println!(
             "svc1_wire   : bricks={} raw={} B ({:.2} B/brick) compressed={} B ({:.2} B/brick)",
@@ -1510,6 +1680,8 @@ mod tests {
     #[test]
     fn bench_json_preserves_legacy_and_adds_new_keys() {
         let sample = BenchMetrics {
+            simd_backend: "avx2",
+            parallel_enabled: true,
             tree_points: 25_000,
             tree_bricks: 120,
             last_ev: 0.91234,
@@ -1529,6 +1701,17 @@ mod tests {
             spray_rays: 64,
             spray_hit_fraction: 0.85,
             spray_interception: 0.62,
+            pkt4_rays_per_batch: 200_000,
+            pkt4_hits: 120_000,
+            pkt4_parity_ok: true,
+            pkt4_mrays_per_sec: 24.0,
+            par_trees: 16,
+            par_metrics_ms: 1.800,
+            par_metrics_trees_per_sec: 8888.9,
+            par_svf_origins: 64,
+            par_svf_rays_per_origin: 256,
+            par_svf_ms: 0.140,
+            par_svf_mrays_per_sec: 117.0,
             svc_raw_bytes: 14_350,
             svc_comp_bytes: 4_024,
             raw_b_per_brick: 70.0,
@@ -1564,6 +1747,8 @@ mod tests {
         };
         let js = sample.format_json();
         for key in [
+            "\"simd_backend\"",
+            "\"parallel_enabled\"",
             "\"voxel_ev\"",
             "\"median_ms\"",
             "\"trees_per_sec\"",
@@ -1574,6 +1759,12 @@ mod tests {
             "\"mrays_per_sec\"",
             "\"svf_256_ms\"",
             "\"spray_penetration_ms\"",
+            "\"dda_packet4\"",
+            "\"scalar_hits\"",
+            "\"parity_ok\"",
+            "\"parallel_batch\"",
+            "\"metrics_trees_per_sec\"",
+            "\"svf_mrays_per_sec\"",
             "\"svc1\"",
             "\"compressed_bytes_per_brick\"",
             "\"raw_encode_ms\"",

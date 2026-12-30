@@ -18,6 +18,9 @@ crate-type = ["lib"]
 [features]
 default = []
 std = []
+simd = []
+parallel = ["std", "dep:rayon"]
 
 [dependencies]
 libm = "0.2"
+rayon = { version = "1.10", optional = true }

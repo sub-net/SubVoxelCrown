@@ -3,10 +3,14 @@
 //! Fast GICP trunk-caliper fitter, and 3D DDA raycaster.
 
 #![cfg_attr(not(feature = "std"), no_std)]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub(crate) mod math;
+pub(crate) mod simd;
 
 pub mod brick;
 pub mod canopy;
@@ -14,6 +18,7 @@ pub mod dda;
 pub mod error;
 pub mod gicp;
 pub mod grid;
+pub mod parallel;
 pub mod rans;
 pub mod svc1;
 pub mod synth;
@@ -25,8 +30,8 @@ pub use canopy::{
     MAX_ADAPTIVE_VOXEL_M, MIN_ADAPTIVE_VOXEL_M, PARTITION_SCALE_MULT,
 };
 pub use dda::{
-    compute_spray_map, compute_spray_penetration, compute_svf, raycast_dda, NozzleConfig, RayHit,
-    SprayCell, SprayMapConfig, SprayPenetration, TreeSprayInput,
+    compute_spray_map, compute_spray_penetration, compute_svf, raycast_dda, raycast_dda_packet4,
+    NozzleConfig, RayHit, SprayCell, SprayMapConfig, SprayPenetration, TreeSprayInput,
 };
 pub use error::Error;
 pub use gicp::{
@@ -34,6 +39,10 @@ pub use gicp::{
     GicpConfig, Se3Transform, DEFAULT_TRUNK_Z_MAX_OFFSET_M, DEFAULT_TRUNK_Z_MIN_OFFSET_M,
 };
 pub use grid::{OccupiedVoxelIter, SparseBrickGrid};
+pub use parallel::{
+    align_gicp_batch, compute_metrics_batch, compute_svf_batch, raycast_batch, voxelize_batch,
+};
+pub use simd::{has_avx2, simd_backend_name};
 pub use svc1::{
     crc32c, decode_svc1, decode_svc1_with_metrics, encode_svc1, encode_svc1_with_metrics,
     read_svc1_header, Svc1Header, Svc1Metrics, SVC1_FLAG_COMPRESSED_RANS, SVC1_FLAG_HAS_METRICS,

@@ -15,5 +15,10 @@ categories = ["science", "algorithms", "api-bindings"]
 name = "sub_voxelcrown"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = ["simd"]
+parallel = ["sub-voxelcrown-core/parallel"]
+simd = ["sub-voxelcrown-core/std", "sub-voxelcrown-core/simd"]
+
 [dependencies]
 sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }

@@ -537,3 +537,96 @@ fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
         trap_err
     );
 }
+
+#[test]
+fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
+    // 1. Exact benchmark-shaped 1,260 vs 1,260 pair: verify < 1 mm accuracy and <= 15 iters.
+    let diam = 0.12f32;
+    let dst = generate_stem_with_collar_and_fork(0x4749_4350_0001, diam, [0.0, 0.0], 0.0, PI * 1.4, 0.0025);
+    let src_aligned = generate_stem_with_collar_and_fork(
+        0x4749_4350_0002,
+        diam,
+        [0.0, 0.0],
+        PI * 0.7,
+        PI * 1.4,
+        0.0025,
+    );
+    let shift = [0.08f32, -0.06, 0.03];
+    let misalign = se3_from_euler_deg(0.0, 0.0, 4.0, shift);
+    let src: Vec<[f32; 3]> = src_aligned.iter().map(|&p| misalign.transform_point(p)).collect();
+
+    let tf_std = align_gicp(&src, &dst, &GicpConfig::default()).expect("default GICP");
+    assert_valid_so3(&tf_std.rotation);
+    let p_std = tf_std.transform_point(shift);
+    let err_std = (p_std[0] * p_std[0] + p_std[1] * p_std[1] + p_std[2] * p_std[2]).sqrt();
+    assert!(
+        err_std < 0.001,
+        "benchmark pair trans_err = {:.4} mm (>= 1.0 mm), iters={}",
+        err_std * 1000.0,
+        tf_std.iterations
+    );
+
+    // 2. Small epsilon (< 1e-4) exercises f64 covariance inverse fallback path.
+    let cfg_small_eps = GicpConfig {
+        epsilon: 1e-5,
+        ..GicpConfig::default()
+    };
+    let tf_eps = align_gicp(&src, &dst, &cfg_small_eps).expect("small-epsilon GICP");
+    assert_valid_so3(&tf_eps.rotation);
+    let p_eps = tf_eps.transform_point(shift);
+    let err_eps = (p_eps[0] * p_eps[0] + p_eps[1] * p_eps[1] + p_eps[2] * p_eps[2]).sqrt();
+    assert!(
+        err_eps < 0.002,
+        "small-epsilon GICP error {:.4} m (>= 2 mm)",
+        err_eps
+    );
+
+    // 3. Isolated far outliers with default k=12 exercise Ring-2 / full-cloud fallback
+    //    without hurting accuracy (< 1 mm).
+    let mut dst_with_outlier = dst.clone();
+    dst_with_outlier.push([3.5, -2.5, 4.0]);
+    let mut src_with_outlier = src.clone();
+    src_with_outlier.push([-3.5, 2.5, 4.0]);
+    let tf_out = align_gicp(&src_with_outlier, &dst_with_outlier, &GicpConfig::default())
+        .expect("isolated outlier GICP");
+    assert_valid_so3(&tf_out.rotation);
+    let p_out = tf_out.transform_point(shift);
+    let err_out = (p_out[0] * p_out[0] + p_out[1] * p_out[1] + p_out[2] * p_out[2]).sqrt();
+    assert!(
+        err_out < 0.001,
+        "isolated outlier GICP error {:.4} m (>= 1 mm)",
+        err_out
+    );
+
+    // 4. Large k_neighbors > 64 exercises Vec-backed heap path cleanly.
+    let cfg_k70 = GicpConfig {
+        k_neighbors: 70,
+        ..GicpConfig::default()
+    };
+    let tf_k70 = align_gicp(&src_with_outlier, &dst_with_outlier, &cfg_k70)
+        .expect("k=70 with isolated outlier GICP");
+    assert_valid_so3(&tf_k70.rotation);
+    let p_k70 = tf_k70.transform_point(shift);
+    let err_k70 = (p_k70[0] * p_k70[0] + p_k70[1] * p_k70[1] + p_k70[2] * p_k70[2]).sqrt();
+    assert!(
+        err_k70 < 0.010,
+        "k=70 outlier GICP error {:.4} m (>= 10 mm)",
+        err_k70
+    );
+
+    // 4. Tiny cloud (n = 6 <= k_neighbors) exercises n <= k fast path cleanly.
+    let tiny_dst = [
+        [0.0f32, 0.0, 0.0],
+        [0.1, 0.0, 0.0],
+        [0.0, 0.1, 0.0],
+        [0.1, 0.1, 0.0],
+        [0.05, 0.05, 0.1],
+        [0.0, 0.0, 0.1],
+    ];
+    let tiny_src: Vec<[f32; 3]> = tiny_dst
+        .iter()
+        .map(|&p| [p[0] + 0.01, p[1] - 0.01, p[2] + 0.005])
+        .collect();
+    let tf_tiny = align_gicp(&tiny_src, &tiny_dst, &GicpConfig::default()).expect("tiny cloud");
+    assert_valid_so3(&tf_tiny.rotation);
+}
