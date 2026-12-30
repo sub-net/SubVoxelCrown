@@ -9,6 +9,7 @@ use crate::error::Error;
 const EMPTY_SLOT: u32 = u32::MAX;
 const EMPTY_KEY: u64 = u64::MAX;
 const MAX_DENSE_LUT: usize = 32_768;
+const MAX_DIRECT_DENSE_BRICKS: usize = 4_096;
 
 #[inline(always)]
 const fn pack_coord_key(bx: i16, by: i16, bz: i16) -> u64 {
@@ -233,6 +234,24 @@ impl DenseLutRef<'_> {
     pub(crate) const EMPTY: u32 = EMPTY_SLOT;
 }
 
+#[cold]
+#[inline(never)]
+fn alloc_brick_slot(
+    lut: &mut [u32],
+    slot: usize,
+    bx: usize,
+    by: usize,
+    bz: usize,
+    raw_coords: &mut Vec<BrickCoord>,
+    raw_bricks: &mut Vec<Brick64>,
+) -> u32 {
+    let idx = raw_bricks.len() as u32;
+    lut[slot] = idx;
+    raw_coords.push(BrickCoord::new(bx as i16, by as i16, bz as i16));
+    raw_bricks.push(Brick64::EMPTY);
+    idx
+}
+
 /// Sparse `8x8x8` bitmask voxel grid stored in Morton-sorted brick order.
 ///
 /// Coordinates follow right-handed metric Z-up (`+X` East, `+Y` North, `+Z` Up).
@@ -293,41 +312,79 @@ impl SparseBrickGrid {
             return Self::empty([0.0, 0.0, 0.0], voxel_size_m);
         }
 
-        // Branch-free, auto-vectorizable min/max + IEEE-754 non-finite detection pass.
-        const EXP_MASK: u32 = 0x7F80_0000;
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut min_z = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut max_z = f32::NEG_INFINITY;
-        let mut non_finite = 0u32;
-        for &[x, y, z] in points {
-            non_finite |= u32::from((x.to_bits() & EXP_MASK) == EXP_MASK)
-                | u32::from((y.to_bits() & EXP_MASK) == EXP_MASK)
-                | u32::from((z.to_bits() & EXP_MASK) == EXP_MASK);
-            if x < min_x {
-                min_x = x;
-            }
-            if y < min_y {
-                min_y = y;
-            }
-            if z < min_z {
-                min_z = z;
-            }
-            if x > max_x {
-                max_x = x;
-            }
-            if y > max_y {
-                max_y = y;
-            }
-            if z > max_z {
-                max_z = z;
+        // 4-lane unrolled min/max + finite pass to break FP latency chains and enable SIMD.
+        let mut min_x4 = [f32::INFINITY; 4];
+        let mut min_y4 = [f32::INFINITY; 4];
+        let mut min_z4 = [f32::INFINITY; 4];
+        let mut max_x4 = [f32::NEG_INFINITY; 4];
+        let mut max_y4 = [f32::NEG_INFINITY; 4];
+        let mut max_z4 = [f32::NEG_INFINITY; 4];
+        let mut acc4 = [0.0_f32; 4];
+
+        let mut chunks = points.chunks_exact(4);
+        for chunk in chunks.by_ref() {
+            for lane in 0..4 {
+                let [x, y, z] = chunk[lane];
+                acc4[lane] += x + y + z;
+                if x < min_x4[lane] {
+                    min_x4[lane] = x;
+                }
+                if y < min_y4[lane] {
+                    min_y4[lane] = y;
+                }
+                if z < min_z4[lane] {
+                    min_z4[lane] = z;
+                }
+                if x > max_x4[lane] {
+                    max_x4[lane] = x;
+                }
+                if y > max_y4[lane] {
+                    max_y4[lane] = y;
+                }
+                if z > max_z4[lane] {
+                    max_z4[lane] = z;
+                }
             }
         }
-        if non_finite != 0 {
-            return Err(Error::NonFinitePoint);
+        for &[x, y, z] in chunks.remainder() {
+            acc4[0] += x + y + z;
+            if x < min_x4[0] {
+                min_x4[0] = x;
+            }
+            if y < min_y4[0] {
+                min_y4[0] = y;
+            }
+            if z < min_z4[0] {
+                min_z4[0] = z;
+            }
+            if x > max_x4[0] {
+                max_x4[0] = x;
+            }
+            if y > max_y4[0] {
+                max_y4[0] = y;
+            }
+            if z > max_z4[0] {
+                max_z4[0] = z;
+            }
         }
+        if !acc4[0].is_finite()
+            || !acc4[1].is_finite()
+            || !acc4[2].is_finite()
+            || !acc4[3].is_finite()
+        {
+            for &[x, y, z] in points {
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err(Error::NonFinitePoint);
+                }
+            }
+        }
+
+        let min_x = min_x4[0].min(min_x4[1]).min(min_x4[2].min(min_x4[3]));
+        let min_y = min_y4[0].min(min_y4[1]).min(min_y4[2].min(min_y4[3]));
+        let min_z = min_z4[0].min(min_z4[1]).min(min_z4[2].min(min_z4[3]));
+        let max_x = max_x4[0].max(max_x4[1]).max(max_x4[2].max(max_x4[3]));
+        let max_y = max_y4[0].max(max_y4[1]).max(max_y4[2].max(max_y4[3]));
+        let max_z = max_z4[0].max(max_z4[1]).max(max_z4[2].max(max_z4[3]));
 
         let origin_xyz_m = [min_x, min_y, min_z];
         let inv = 1.0_f64 / f64::from(voxel_size_m);
@@ -343,33 +400,104 @@ impl SparseBrickGrid {
         let nby = ((max_vy >> 3) + 1) as usize;
         let nbz = ((max_vz >> 3) + 1) as usize;
 
-        // Dense L1-friendly 3D brick-index LUT fast path for typical tree/plot extents.
+        // Tier 1: single-tree L1-resident direct dense brick grid (<= 8x8x8 bricks).
+        // Zero LUT indirection, zero branches/pushes in the point loop, and direct
+        // Morton-order extraction without sorting.
+        if nbx <= 8 && nby <= 8 && nbz <= 8 {
+            return Self::from_points_small_dense(
+                points,
+                origin_xyz_m,
+                voxel_size_m,
+                ox,
+                oy,
+                oz,
+                inv,
+                nbx,
+                nby,
+                nbz,
+            );
+        }
+
         if let Some(lut_len) = nbx
             .checked_mul(nby)
             .and_then(|xy| xy.checked_mul(nbz))
             .filter(|&len| len <= MAX_DENSE_LUT)
         {
+            // Tier 2: L2-resident direct dense brick scatter (<= 4,096 brick slots).
+            // Eliminates per-point LUT lookup, EMPTY_SLOT branching, and raw_bricks reallocs.
+            if lut_len <= MAX_DIRECT_DENSE_BRICKS {
+                return Self::from_points_medium_dense(
+                    points,
+                    origin_xyz_m,
+                    voxel_size_m,
+                    ox,
+                    oy,
+                    oz,
+                    inv,
+                    nbx,
+                    nby,
+                    nbz,
+                    lut_len,
+                );
+            }
+
+            // Tier 3: sparse dense-LUT path (4,097..=32,768 brick slots).
             let stride_z = nbx * nby;
             let mut lut = vec![EMPTY_SLOT; lut_len];
-            let mut raw_coords: Vec<BrickCoord> = Vec::with_capacity(lut_len.min(256));
-            let mut raw_bricks: Vec<Brick64> = Vec::with_capacity(lut_len.min(256));
+            let mut raw_coords: Vec<BrickCoord> = Vec::with_capacity(lut_len.min(512));
+            let mut raw_bricks: Vec<Brick64> = Vec::with_capacity(lut_len.min(512));
 
-            for &[px, py, pz] in points {
-                let vx = ((f64::from(px) - ox) * inv) as usize;
-                let vy = ((f64::from(py) - oy) * inv) as usize;
-                let vz = ((f64::from(pz) - oz) * inv) as usize;
-                let bx = vx >> 3;
-                let by = vy >> 3;
-                let bz = vz >> 3;
+            let mut pchunks = points.chunks_exact(4);
+            for chunk in pchunks.by_ref() {
+                let mut vxyz = [[0u32; 3]; 4];
+                for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
+                    dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
+                    dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
+                    dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
+                }
+                for [vx, vy, vz] in vxyz {
+                    let bx = (vx >> 3) as usize;
+                    let by = (vy >> 3) as usize;
+                    let bz = (vz >> 3) as usize;
+                    let slot = bz * stride_z + by * nbx + bx;
+                    let mut idx = lut[slot];
+                    if idx == EMPTY_SLOT {
+                        idx = alloc_brick_slot(
+                            &mut lut,
+                            slot,
+                            bx,
+                            by,
+                            bz,
+                            &mut raw_coords,
+                            &mut raw_bricks,
+                        );
+                    }
+                    raw_bricks[idx as usize].slices[(vz & 7) as usize] |=
+                        1u64 << (((vy & 7) << 3) | (vx & 7));
+                }
+            }
+            for &[px, py, pz] in pchunks.remainder() {
+                let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
+                let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
+                let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
+                let bx = (vx >> 3) as usize;
+                let by = (vy >> 3) as usize;
+                let bz = (vz >> 3) as usize;
                 let slot = bz * stride_z + by * nbx + bx;
                 let mut idx = lut[slot];
                 if idx == EMPTY_SLOT {
-                    idx = raw_bricks.len() as u32;
-                    lut[slot] = idx;
-                    raw_coords.push(BrickCoord::new(bx as i16, by as i16, bz as i16));
-                    raw_bricks.push(Brick64::EMPTY);
+                    idx = alloc_brick_slot(
+                        &mut lut,
+                        slot,
+                        bx,
+                        by,
+                        bz,
+                        &mut raw_coords,
+                        &mut raw_bricks,
+                    );
                 }
-                raw_bricks[idx as usize].slices[vz & 7] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
+                raw_bricks[idx as usize].slices[(vz & 7) as usize] |=
+                    1u64 << (((vy & 7) << 3) | (vx & 7));
             }
             let dense_lut = DenseBrickLut::from_raw_slots(lut, [0, 0, 0], [nbx, nby, nbz]);
             return Self::finalize_unsorted(
@@ -382,6 +510,248 @@ impl SparseBrickGrid {
         }
 
         Self::from_points_with_origin(points, origin_xyz_m, voxel_size_m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_points_small_dense(
+        points: &[[f32; 3]],
+        origin_xyz_m: [f32; 3],
+        voxel_size_m: f32,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        inv: f64,
+        nbx: usize,
+        nby: usize,
+        nbz: usize,
+    ) -> Result<Self, Error> {
+        let bx_p2 = nbx.next_power_of_two();
+        let by_p2 = nby.next_power_of_two();
+        let bz_p2 = nbz.next_power_of_two();
+        let shift_y = bx_p2.trailing_zeros();
+        let shift_z = shift_y + by_p2.trailing_zeros();
+        let cap = bx_p2 * by_p2 * bz_p2;
+        let cap_mask = cap - 1;
+
+        let mut dense = vec![Brick64::EMPTY; cap];
+        let dense_slice = &mut dense[..cap];
+
+        let mut pchunks = points.chunks_exact(4);
+        for chunk in pchunks.by_ref() {
+            let mut vxyz = [[0u32; 3]; 4];
+            for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
+                dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
+                dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
+                dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
+            }
+            for [vx, vy, vz] in vxyz {
+                let slot = (((vz >> 3) << shift_z) | ((vy >> 3) << shift_y) | (vx >> 3)) as usize
+                    & cap_mask;
+                dense_slice[slot].slices[(vz & 7) as usize] |=
+                    1u64 << (((vy & 7) << 3) | (vx & 7));
+            }
+        }
+        for &[px, py, pz] in pchunks.remainder() {
+            let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
+            let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
+            let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
+            let slot = (((vz >> 3) << shift_z) | ((vy >> 3) << shift_y) | (vx >> 3)) as usize
+                & cap_mask;
+            dense_slice[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
+        }
+
+        let max_dim = nbx.max(nby).max(nbz);
+        let morton_limit: usize = if max_dim <= 2 {
+            8
+        } else if max_dim <= 4 {
+            64
+        } else {
+            512
+        };
+
+        let lut_len = nbx * nby * nbz;
+        let stride_z = nbx * nby;
+        let mut lut = vec![EMPTY_SLOT; lut_len];
+        let mut coords = Vec::with_capacity(lut_len);
+        let mut index = Vec::with_capacity(lut_len);
+        let mut bricks = Vec::with_capacity(lut_len);
+        let mut min_bx = i16::MAX;
+        let mut min_by = i16::MAX;
+        let mut min_bz = i16::MAX;
+        let mut max_bx = i16::MIN;
+        let mut max_by = i16::MIN;
+        let mut max_bz = i16::MIN;
+        let mut occupied_voxels = 0u64;
+
+        for m in 0..morton_limit {
+            let bx = (m & 1) | ((m >> 2) & 2) | ((m >> 4) & 4);
+            let by = ((m >> 1) & 1) | ((m >> 3) & 2) | ((m >> 5) & 4);
+            let bz = ((m >> 2) & 1) | ((m >> 4) & 2) | ((m >> 6) & 4);
+            if bx >= nbx || by >= nby || bz >= nbz {
+                continue;
+            }
+            let b = dense[(bz << shift_z) | (by << shift_y) | bx];
+            if b.is_empty() {
+                continue;
+            }
+            let new_idx = bricks.len() as u32;
+            let c = BrickCoord::new(bx as i16, by as i16, bz as i16);
+            lut[bz * stride_z + by * nbx + bx] = new_idx;
+            if c.x < min_bx {
+                min_bx = c.x;
+            }
+            if c.y < min_by {
+                min_by = c.y;
+            }
+            if c.z < min_bz {
+                min_bz = c.z;
+            }
+            if c.x > max_bx {
+                max_bx = c.x;
+            }
+            if c.y > max_by {
+                max_by = c.y;
+            }
+            if c.z > max_bz {
+                max_bz = c.z;
+            }
+            occupied_voxels += u64::from(b.count_occupied());
+            coords.push(c);
+            index.push((c, new_idx));
+            bricks.push(b);
+        }
+
+        let occupied_voxels =
+            u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
+        let bbox_bricks = [min_bx, min_by, min_bz, max_bx, max_by, max_bz];
+        let dense_lut = DenseBrickLut::from_raw_slots(lut, [0, 0, 0], [nbx, nby, nbz]);
+        Ok(Self::from_sorted_unchecked(
+            origin_xyz_m,
+            voxel_size_m,
+            coords,
+            index,
+            bricks,
+            bbox_bricks,
+            occupied_voxels,
+            Some(dense_lut),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_points_medium_dense(
+        points: &[[f32; 3]],
+        origin_xyz_m: [f32; 3],
+        voxel_size_m: f32,
+        ox: f64,
+        oy: f64,
+        oz: f64,
+        inv: f64,
+        nbx: usize,
+        nby: usize,
+        nbz: usize,
+        lut_len: usize,
+    ) -> Result<Self, Error> {
+        let stride_z = nbx * nby;
+        let mut dense = vec![Brick64::EMPTY; lut_len];
+        let dense_slice = &mut dense[..lut_len];
+
+        let mut pchunks = points.chunks_exact(4);
+        for chunk in pchunks.by_ref() {
+            let mut vxyz = [[0u32; 3]; 4];
+            for (dst, &[px, py, pz]) in vxyz.iter_mut().zip(chunk.iter()) {
+                dst[0] = ((f64::from(px) - ox) * inv) as i32 as u32;
+                dst[1] = ((f64::from(py) - oy) * inv) as i32 as u32;
+                dst[2] = ((f64::from(pz) - oz) * inv) as i32 as u32;
+            }
+            for [vx, vy, vz] in vxyz {
+                let slot = ((vz >> 3) as usize) * stride_z
+                    + ((vy >> 3) as usize) * nbx
+                    + ((vx >> 3) as usize);
+                dense_slice[slot].slices[(vz & 7) as usize] |=
+                    1u64 << (((vy & 7) << 3) | (vx & 7));
+            }
+        }
+        for &[px, py, pz] in pchunks.remainder() {
+            let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
+            let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
+            let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
+            let slot = ((vz >> 3) as usize) * stride_z
+                + ((vy >> 3) as usize) * nbx
+                + ((vx >> 3) as usize);
+            dense_slice[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
+        }
+
+        let mut order: Vec<(u64, u32)> = Vec::with_capacity(lut_len / 2);
+        let mut slot = 0usize;
+        for bz in 0..nbz {
+            for by in 0..nby {
+                for bx in 0..nbx {
+                    if !dense[slot].is_empty() {
+                        let key =
+                            BrickCoord::new(bx as i16, by as i16, bz as i16).morton_key();
+                        order.push((key, slot as u32));
+                    }
+                    slot += 1;
+                }
+            }
+        }
+        sort_morton_order(&mut order);
+
+        let n = order.len();
+        let mut lut = vec![EMPTY_SLOT; lut_len];
+        let mut coords = Vec::with_capacity(n);
+        let mut index = Vec::with_capacity(n);
+        let mut bricks = Vec::with_capacity(n);
+        let mut min_bx = i16::MAX;
+        let mut min_by = i16::MAX;
+        let mut min_bz = i16::MAX;
+        let mut max_bx = i16::MIN;
+        let mut max_by = i16::MIN;
+        let mut max_bz = i16::MIN;
+        let mut occupied_voxels = 0u64;
+
+        for (new_idx, &(key, dense_slot)) in order.iter().enumerate() {
+            let c = BrickCoord::from_morton_key(key);
+            let b = dense[dense_slot as usize];
+            lut[dense_slot as usize] = new_idx as u32;
+            if c.x < min_bx {
+                min_bx = c.x;
+            }
+            if c.y < min_by {
+                min_by = c.y;
+            }
+            if c.z < min_bz {
+                min_bz = c.z;
+            }
+            if c.x > max_bx {
+                max_bx = c.x;
+            }
+            if c.y > max_by {
+                max_by = c.y;
+            }
+            if c.z > max_bz {
+                max_bz = c.z;
+            }
+            occupied_voxels += u64::from(b.count_occupied());
+            coords.push(c);
+            index.push((c, new_idx as u32));
+            bricks.push(b);
+        }
+
+        let occupied_voxels =
+            u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
+        let bbox_bricks = [min_bx, min_by, min_bz, max_bx, max_by, max_bz];
+        let dense_lut = DenseBrickLut::from_raw_slots(lut, [0, 0, 0], [nbx, nby, nbz]);
+        Ok(Self::from_sorted_unchecked(
+            origin_xyz_m,
+            voxel_size_m,
+            coords,
+            index,
+            bricks,
+            bbox_bricks,
+            occupied_voxels,
+            Some(dense_lut),
+        ))
     }
 
     /// Voxelize 3D metric points relative to an explicit grid origin.
@@ -1019,7 +1389,9 @@ mod tests {
         let mut state = 0x1234_5678_9ABC_DEF0u64;
         let mut order: Vec<(u64, u32)> = Vec::with_capacity(2_048);
         for i in 0..2_048u32 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let x = (state >> 48) as i16;
             let y = (state >> 32) as i16;
             let z = (state >> 16) as i16;
@@ -1032,23 +1404,46 @@ mod tests {
     }
 
     #[test]
-    fn dense_lut_retained_and_matches_hash_lookup() {
-        let mut pts = Vec::with_capacity(1_000);
+    fn dense_lut_tiers_match_from_points_with_origin_exact() {
+        // Tier 1 (small <= 8x8x8 bricks)
+        let mut pts_small = Vec::with_capacity(1_000);
         for i in 0..1_000u32 {
             let x = (i % 10) as f32 * 0.15;
             let y = ((i / 10) % 10) as f32 * 0.15;
             let z = (i / 100) as f32 * 0.15;
-            pts.push([x, y, z]);
+            pts_small.push([x, y, z]);
         }
-        let grid = SparseBrickGrid::from_points(&pts, 0.05).unwrap();
-        assert!(grid.dense_lut().is_some());
-        assert!(grid.lookup.keys.is_empty());
-        for (idx, &c) in grid.coords().iter().enumerate() {
-            assert_eq!(grid.get_brick_index(c), Some(idx as u32));
-            assert_eq!(grid.get_brick_xyz(c.x, c.y, c.z), Some(&grid.bricks()[idx]));
+        let g_small = SparseBrickGrid::from_points(&pts_small, 0.05).unwrap();
+        let g_small_ref =
+            SparseBrickGrid::from_points_with_origin(&pts_small, g_small.origin_xyz_m(), 0.05)
+                .unwrap();
+        assert_eq!(g_small, g_small_ref);
+        assert!(g_small.dense_lut().is_some());
+        assert!(g_small.lookup.keys.is_empty());
+        for (idx, &c) in g_small.coords().iter().enumerate() {
+            assert_eq!(g_small.get_brick_index(c), Some(idx as u32));
+            assert_eq!(g_small.get_brick_xyz(c.x, c.y, c.z), Some(&g_small.bricks()[idx]));
         }
-        assert_eq!(grid.get_brick_xyz(-1, 0, 0), None);
-        assert_eq!(grid.get_brick_xyz(100, 0, 0), None);
+        assert_eq!(g_small.get_brick_xyz(-1, 0, 0), None);
+        assert_eq!(g_small.get_brick_xyz(100, 0, 0), None);
+
+        // Tier 2 (medium: > 8 bricks on X, <= 4,096 slots)
+        let mut pts_med = Vec::with_capacity(2_000);
+        for i in 0..2_000u32 {
+            let x = (i % 50) as f32 * 0.12; // 6.0 m -> 15 bricks on X
+            let y = ((i / 50) % 20) as f32 * 0.12; // 2.4 m -> 6 bricks on Y
+            let z = (i / 1_000) as f32 * 0.5;
+            pts_med.push([x, y, z]);
+        }
+        let g_med = SparseBrickGrid::from_points(&pts_med, 0.05).unwrap();
+        let g_med_ref =
+            SparseBrickGrid::from_points_with_origin(&pts_med, g_med.origin_xyz_m(), 0.05)
+                .unwrap();
+        assert_eq!(g_med, g_med_ref);
+        assert!(g_med.dense_lut().is_some());
+        for (idx, &c) in g_med.coords().iter().enumerate() {
+            assert_eq!(g_med.get_brick_index(c), Some(idx as u32));
+        }
     }
 
     #[test]

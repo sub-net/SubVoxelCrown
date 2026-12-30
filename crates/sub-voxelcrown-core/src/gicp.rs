@@ -209,6 +209,7 @@ struct GicpRunResult {
     trans: [f64; 3],
     rmse_m: f64,
     median_dist_m: f64,
+    median_p2pl_m: f64,
     iterations: usize,
     converged: bool,
     matched_count: usize,
@@ -219,8 +220,12 @@ struct GicpScratch {
     raw_pairs: Vec<(u32, u32, [f64; 3], f64)>,
     /// Compact `(src_idx, dst_idx, packed_sym_wM)` — 56 bytes/match.
     matches: Vec<(u32, u32, [f64; 6])>,
-    /// Scratch buffer for median squared distance calculation.
+    /// Scratch buffer for median squared distance / point-to-plane residual calculation.
     d2_scratch: Vec<f64>,
+    /// Scratch buffer for final point-to-plane residuals.
+    p2pl_scratch: Vec<f64>,
+    /// Previous iteration's nearest neighbor in `dst` per source point for warm-started BVH search.
+    prev_nn: Vec<u32>,
 }
 
 impl GicpScratch {
@@ -229,6 +234,8 @@ impl GicpScratch {
             raw_pairs: Vec::with_capacity(n),
             matches: Vec::with_capacity(n),
             d2_scratch: Vec::with_capacity(n),
+            p2pl_scratch: Vec::with_capacity(n),
+            prev_nn: vec![BVH_NONE; n],
         }
     }
 }
@@ -282,16 +289,16 @@ fn align_gicp_internal(
         ]);
     }
 
-    // Build bucketed f32 KD-trees and reorder both clouds into spatial leaf order so
-    // k-NN normal estimation and iterative 1-NN queries have high L1 locality and zero indirection.
-    let (src_tree, src_ord) = KdTree3::build_centered(&src_c, src_c_mean);
-    let (dst_tree, dst_ord) = KdTree3::build_centered(&dst_c, [0.0, 0.0, 0.0]);
+    // Build tight-AABB f32 BVHs and reorder both clouds into spatial leaf order so
+    // k-NN normal estimation and iterative 1-NN queries have high L1 locality and 3D pruning.
+    let (src_tree, src_ord) = Bvh3::build_centered(&src_c, src_c_mean);
+    let (dst_tree, dst_ord) = Bvh3::build_centered(&dst_c, [0.0, 0.0, 0.0]);
 
     let eps = cfg.epsilon as f64;
     let k_src = cfg.k_neighbors.min(src_ord.len());
     let k_dst = cfg.k_neighbors.min(dst_ord.len());
-    let normals_src = compute_scaled_normals(&src_ord, &src_tree, k_src, eps);
-    let normals_dst = compute_scaled_normals(&dst_ord, &dst_tree, k_dst, eps);
+    let normals_src = compute_scaled_normals(&src_tree, k_src, eps);
+    let normals_dst = compute_scaled_normals(&dst_tree, k_dst, eps);
     drop(src_tree);
 
     let rot0 = orthonormalize_rotation(&mat3_f32_to_f64(&initial.rotation));
@@ -320,11 +327,12 @@ fn align_gicp_internal(
 
     // When starting from identity on thin cylindrical structures shifted by more than one
     // diameter, unoriented plane-to-plane GICP can hit an external-tangency local minimum.
-    // Gate fallback on median correspondence distance (robust to partial-overlap arcs) rather
-    // than unweighted full-cloud RMSE, reusing the already-built KD-tree, normals, and scratch.
+    // Gate fallback on convergence, median point-to-plane distance (> 5 mm catches tangency
+    // traps cleanly while staying ~2.5 mm on converged partial-overlap scans), and median
+    // Euclidean distance (> 20 mm), reusing the already-built BVH, normals, and scratch.
     let need_fallback = allow_centroid_fallback
         && match &primary {
-            Ok(res) => !res.converged || res.median_dist_m > 0.012,
+            Ok(res) => !res.converged || res.median_p2pl_m > 0.005 || res.median_dist_m > 0.020,
             Err(_) => true,
         };
 
@@ -385,7 +393,7 @@ fn align_gicp_internal(
 fn run_gicp_centered(
     src_c: &[[f64; 3]],
     dst_c: &[[f64; 3]],
-    dst_tree: &KdTree3,
+    dst_tree: &Bvh3,
     normals_src: &[[f64; 3]],
     normals_dst: &[[f64; 3]],
     mut rot: [[f64; 3]; 3],
@@ -408,6 +416,9 @@ fn run_gicp_centered(
     let mut lambda = 1e-4_f64;
     let mut converged = false;
     let mut iterations = 0usize;
+    let mut last_step_moved = true;
+    scratch.prev_nn.fill(BVH_NONE);
+    let mut bvh_stack = [(0u32, 0.0f32); 32];
 
     for iter in 0..cfg.max_iterations {
         iterations = iter + 1;
@@ -416,9 +427,22 @@ fn run_gicp_centered(
         scratch.d2_scratch.clear();
 
         // 1. Transform source points and find bounded nearest-neighbor correspondences.
+        //    Warm-start each query from the previous iteration's match (or previous spatial
+        //    neighbor on iter 0) to prune almost all BVH branches from the root downward.
+        let mut spatial_hint = BVH_NONE;
         for (i, &p) in src_c.iter().enumerate() {
             let q = vec3_add(mat3_vec(&rot, p), trans);
-            if let Some(j) = dst_tree.nearest(q, max_dist_sq_f32) {
+            let hint = {
+                let prev = scratch.prev_nn[i];
+                if prev != BVH_NONE {
+                    prev
+                } else {
+                    spatial_hint
+                }
+            };
+            if let Some(j) = dst_tree.nearest_hinted(q, max_dist_sq_f32, hint, &mut bvh_stack) {
+                scratch.prev_nn[i] = j;
+                spatial_hint = j;
                 let d = dst_c[j as usize];
                 let rx = d[0] - q[0];
                 let ry = d[1] - q[1];
@@ -428,6 +452,8 @@ fn run_gicp_centered(
                     scratch.raw_pairs.push((i as u32, j, q, d2));
                     scratch.d2_scratch.push(d2);
                 }
+            } else {
+                scratch.prev_nn[i] = BVH_NONE;
             }
         }
 
@@ -599,8 +625,9 @@ fn run_gicp_centered(
         }
 
         if !accepted {
-            // Local minimum reached on current correspondence set.
+            // Local minimum reached on current correspondence set; pose did not change.
             converged = true;
+            last_step_moved = false;
             break;
         }
 
@@ -614,22 +641,51 @@ fn run_gicp_centered(
         }
     }
 
-    // Compute final Euclidean correspondence RMSE and robust median distance.
+    // Compute final Euclidean correspondence RMSE, median distance, and median point-to-plane residual.
     scratch.d2_scratch.clear();
+    scratch.p2pl_scratch.clear();
     let mut sq_sum = 0.0f64;
     let mut count = 0usize;
-    for &p in src_c {
-        let q = vec3_add(mat3_vec(&rot, p), trans);
-        if let Some(j) = dst_tree.nearest(q, max_dist_sq_f32) {
+    if !last_step_moved {
+        for &(_, j, q, d2) in &scratch.raw_pairs {
             let d_pt = dst_c[j as usize];
-            let rx = d_pt[0] - q[0];
-            let ry = d_pt[1] - q[1];
-            let rz = d_pt[2] - q[2];
-            let d2 = rx * rx + ry * ry + rz * rz;
-            if d2 <= max_dist_sq {
-                sq_sum += d2;
-                scratch.d2_scratch.push(d2);
-                count += 1;
+            let nb = normals_dst[j as usize];
+            let p2pl = ((d_pt[0] - q[0]) * nb[0]
+                + (d_pt[1] - q[1]) * nb[1]
+                + (d_pt[2] - q[2]) * nb[2])
+            .abs();
+            sq_sum += d2;
+            scratch.d2_scratch.push(d2);
+            scratch.p2pl_scratch.push(p2pl);
+            count += 1;
+        }
+    } else {
+        let mut spatial_hint = BVH_NONE;
+        for (i, &p) in src_c.iter().enumerate() {
+            let q = vec3_add(mat3_vec(&rot, p), trans);
+            let hint = {
+                let prev = scratch.prev_nn[i];
+                if prev != BVH_NONE {
+                    prev
+                } else {
+                    spatial_hint
+                }
+            };
+            if let Some(j) = dst_tree.nearest_hinted(q, max_dist_sq_f32, hint, &mut bvh_stack) {
+                spatial_hint = j;
+                let d_pt = dst_c[j as usize];
+                let rx = d_pt[0] - q[0];
+                let ry = d_pt[1] - q[1];
+                let rz = d_pt[2] - q[2];
+                let d2 = rx * rx + ry * ry + rz * rz;
+                if d2 <= max_dist_sq {
+                    let nb = normals_dst[j as usize];
+                    let p2pl = (rx * nb[0] + ry * nb[1] + rz * nb[2]).abs();
+                    sq_sum += d2;
+                    scratch.d2_scratch.push(d2);
+                    scratch.p2pl_scratch.push(p2pl);
+                    count += 1;
+                }
             }
         }
     }
@@ -638,12 +694,14 @@ fn run_gicp_centered(
     }
 
     let median_dist_m = median_sqrt_f64_inplace(&mut scratch.d2_scratch);
+    let median_p2pl_m = median_f64_inplace(&mut scratch.p2pl_scratch);
 
     Ok(GicpRunResult {
         rot,
         trans,
         rmse_m: sqrt_f64(sq_sum / (count as f64)),
         median_dist_m,
+        median_p2pl_m,
         iterations,
         converged,
         matched_count: count,
@@ -702,18 +760,15 @@ pub fn fit_trunk_caliper(
         }
         total_band += 1;
         let z = p[2] as f64;
-        let mut idx = floor_f64((z - z_lo) * inv_step) as isize;
-        if idx < 0 {
-            continue;
-        }
-        if (idx as usize) >= n_slices {
+        let mut idx = ((z - z_lo) * inv_step) as usize;
+        if idx >= n_slices {
             if z <= z_hi + 1e-6 {
-                idx = (n_slices - 1) as isize;
+                idx = n_slices - 1;
             } else {
                 continue;
             }
         }
-        counts[idx as usize] += 1;
+        counts[idx] += 1;
     }
 
     if total_band < 6 {
@@ -739,21 +794,17 @@ pub fn fit_trunk_caliper(
             continue;
         }
         let z = p[2] as f64;
-        let mut idx = floor_f64((z - z_lo) * inv_step) as isize;
-        if idx < 0 {
-            continue;
-        }
-        if (idx as usize) >= n_slices {
+        let mut idx = ((z - z_lo) * inv_step) as usize;
+        if idx >= n_slices {
             if z <= z_hi + 1e-6 {
-                idx = (n_slices - 1) as isize;
+                idx = n_slices - 1;
             } else {
                 continue;
             }
         }
-        let u = idx as usize;
-        let dst_pos = cursors[u];
+        let dst_pos = cursors[idx];
         flat_pts[dst_pos] = [p[0] as f64, p[1] as f64];
-        cursors[u] = dst_pos + 1;
+        cursors[idx] = dst_pos + 1;
     }
 
     struct SliceFit {
@@ -828,9 +879,12 @@ pub fn fit_trunk_caliper(
         let r2_hi2 = r2_hi * r2_hi;
 
         inliers_buf.clear();
-        angles_buf.clear();
         let mut sq_sum = 0.0f64;
         let mut hash2 = 0u64;
+        let mut min_dx = f64::INFINITY;
+        let mut max_dx = f64::NEG_INFINITY;
+        let mut min_dy = f64::INFINITY;
+        let mut max_dy = f64::NEG_INFINITY;
         for (pi, &p) in pts.iter().enumerate() {
             let dx = p[0] - cx;
             let dy = p[1] - cy;
@@ -839,8 +893,19 @@ pub fn fit_trunk_caliper(
                 let d = sqrt_f64(d2);
                 let res = d - radius;
                 inliers_buf.push(p);
-                angles_buf.push(atan2_f64(dy, dx));
                 sq_sum += res * res;
+                if dx < min_dx {
+                    min_dx = dx;
+                }
+                if dx > max_dx {
+                    max_dx = dx;
+                }
+                if dy < min_dy {
+                    min_dy = dy;
+                }
+                if dy > max_dy {
+                    max_dy = dy;
+                }
                 hash2 ^= (pi as u64)
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     .rotate_left((pi & 63) as u32);
@@ -855,9 +920,20 @@ pub fn fit_trunk_caliper(
             continue;
         }
 
-        let arc_span = compute_arc_span(&mut angles_buf);
-        if arc_span < MIN_ARC_SPAN_RAD {
-            continue;
+        // Exact chord lower-bound fast path: any arc of span < 0.60 rad inside annulus
+        // [r - tol, r + tol] has max Euclidean extent <= 2*(r + tol)*sin(0.30) + 2*tol
+        // < 0.60*r + 2.6*tol. Exceeding this in X or Y proves arc_span >= 0.60 rad with
+        // zero atan2 calls and zero sorting; borderline slices run exact compute_arc_span.
+        let guaranteed_span = 0.60 * radius + 2.6 * RANSAC_INLIER_TOL_M;
+        if (max_dx - min_dx) <= guaranteed_span && (max_dy - min_dy) <= guaranteed_span {
+            angles_buf.clear();
+            for &p in &inliers_buf {
+                angles_buf.push(atan2_f64(p[1] - cy, p[0] - cx));
+            }
+            let arc_span = compute_arc_span(&mut angles_buf);
+            if arc_span < MIN_ARC_SPAN_RAD {
+                continue;
+            }
         }
 
         // Second Taubin + geometric pass only when the inlier set actually changed.
@@ -1025,33 +1101,64 @@ fn validate_gicp_inputs(
 }
 
 // ---------------------------------------------------------------------------
-// Bucketed f32 3D KD-tree (pure #![no_std], zero unsafe, preorder compact layout)
+// Tight-AABB f32 3D BVH (pure #![no_std], zero unsafe, 32 B preorder nodes)
 // ---------------------------------------------------------------------------
 
-const KD_LEAF_SIZE: usize = 12;
-const KD_LEAF_TAG: u32 = 3u32 << 30;
-const KD_COUNT_MASK: u32 = (1u32 << 30) - 1;
-const KD_NONE: u32 = u32::MAX;
+const BVH_LEAF_SIZE: usize = 12;
+const BVH_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
-struct KdNode {
-    /// Split value along `axis` (internal node); unused for leaves.
-    split: f32,
-    /// Right child node index (internal; left child is `node_idx + 1`),
-    /// or start offset into `pts` (leaf).
+struct BvhNode {
+    /// Tight 3D minimum corner of all points in this subtree.
+    bmin: [f32; 3],
+    /// Tight 3D maximum corner of all points in this subtree.
+    bmax: [f32; 3],
+    /// Internal: index of right child (left child is `cur + 1`).
+    /// Leaf: start index into `pts`.
     offset: u32,
-    /// Top 2 bits: axis `0..=2` for internal, `3` for leaf.
-    /// Low 30 bits: leaf point count (0 for internal).
-    meta: u32,
+    /// `0` for internal node; `> 0` for leaf point count.
+    count: u32,
 }
 
-struct KdTree3 {
-    nodes: Vec<KdNode>,
+#[inline(always)]
+fn aabb_dist_sq(qx: f32, qy: f32, qz: f32, bmin: &[f32; 3], bmax: &[f32; 3]) -> f32 {
+    let dx0 = bmin[0] - qx;
+    let dx1 = qx - bmax[0];
+    let dx = if dx0 > 0.0 {
+        dx0
+    } else if dx1 > 0.0 {
+        dx1
+    } else {
+        0.0
+    };
+    let dy0 = bmin[1] - qy;
+    let dy1 = qy - bmax[1];
+    let dy = if dy0 > 0.0 {
+        dy0
+    } else if dy1 > 0.0 {
+        dy1
+    } else {
+        0.0
+    };
+    let dz0 = bmin[2] - qz;
+    let dz1 = qz - bmax[2];
+    let dz = if dz0 > 0.0 {
+        dz0
+    } else if dz1 > 0.0 {
+        dz1
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz
+}
+
+struct Bvh3 {
+    nodes: Vec<BvhNode>,
     pts: Vec<[f32; 3]>,
 }
 
-impl KdTree3 {
-    /// Build a bucketed `f32` KD-tree shifted by `origin` for optimal `f32` precision,
+impl Bvh3 {
+    /// Build a tight-AABB `f32` BVH shifted by `origin` for optimal `f32` precision,
     /// returning `(tree, reordered_f64_points)` in contiguous leaf order.
     fn build_centered(points: &[[f64; 3]], origin: [f64; 3]) -> (Self, Vec<[f64; 3]>) {
         let n = points.len();
@@ -1077,9 +1184,9 @@ impl KdTree3 {
             ));
         }
 
-        let est_nodes = (2 * (n / KD_LEAF_SIZE.max(1)) + 4).max(4);
+        let est_nodes = (2 * (n / BVH_LEAF_SIZE.max(1)) + 8).max(4);
         let mut nodes = Vec::with_capacity(est_nodes);
-        Self::build_rec(&mut entries, 0, &mut nodes);
+        Self::build_rec(&mut entries, 0, 0, &mut nodes);
 
         let mut pts = Vec::with_capacity(n);
         let mut reordered = Vec::with_capacity(n);
@@ -1091,17 +1198,13 @@ impl KdTree3 {
         (Self { nodes, pts }, reordered)
     }
 
-    fn build_rec(entries: &mut [([f32; 3], u32)], base_offset: u32, nodes: &mut Vec<KdNode>) {
+    fn build_rec(
+        entries: &mut [([f32; 3], u32)],
+        base_offset: u32,
+        depth: usize,
+        nodes: &mut Vec<BvhNode>,
+    ) {
         let len = entries.len();
-        if len <= KD_LEAF_SIZE {
-            nodes.push(KdNode {
-                split: 0.0,
-                offset: base_offset,
-                meta: KD_LEAF_TAG | (len as u32),
-            });
-            return;
-        }
-
         let first = entries[0].0;
         let mut min_p = first;
         let mut max_p = first;
@@ -1123,186 +1226,317 @@ impl KdTree3 {
             }
         }
 
+        if len <= BVH_LEAF_SIZE || depth >= 26 {
+            nodes.push(BvhNode {
+                bmin: min_p,
+                bmax: max_p,
+                offset: base_offset,
+                count: len as u32,
+            });
+            return;
+        }
+
         let ex = max_p[0] - min_p[0];
         let ey = max_p[1] - min_p[1];
         let ez = max_p[2] - min_p[2];
-        let axis = if ex >= ey && ex >= ez {
-            0usize
+        let (axis, extent) = if ex >= ey && ex >= ez {
+            (0usize, ex)
         } else if ey >= ez {
-            1usize
+            (1usize, ey)
         } else {
-            2usize
+            (2usize, ez)
         };
 
-        let mid = len / 2;
-        entries.select_nth_unstable_by(mid, |a, b| a.0[axis].total_cmp(&b.0[axis]));
-        let split = entries[mid].0[axis];
+        if extent <= 1e-12 {
+            nodes.push(BvhNode {
+                bmin: min_p,
+                bmax: max_p,
+                offset: base_offset,
+                count: len as u32,
+            });
+            return;
+        }
+
+        // Fast linear O(N) sliding-midpoint Hoare partition, with median fallback if
+        // depth is high or split is empty.
+        let mid = if depth < 20 {
+            let pivot = 0.5 * (min_p[axis] + max_p[axis]);
+            let mut left = 0usize;
+            let mut right = len;
+            while left < right {
+                if entries[left].0[axis] <= pivot {
+                    left += 1;
+                } else {
+                    right -= 1;
+                    entries.swap(left, right);
+                }
+            }
+            if left == 0 || left == len {
+                let m = len / 2;
+                entries.select_nth_unstable_by(m, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+                m
+            } else {
+                left
+            }
+        } else {
+            let m = len / 2;
+            entries.select_nth_unstable_by(m, |a, b| a.0[axis].total_cmp(&b.0[axis]));
+            m
+        };
 
         let node_idx = nodes.len();
-        nodes.push(KdNode {
-            split,
+        nodes.push(BvhNode {
+            bmin: min_p,
+            bmax: max_p,
             offset: 0,
-            meta: (axis as u32) << 30,
+            count: 0,
         });
 
         let (left_slice, right_slice) = entries.split_at_mut(mid);
-        // Left child sits immediately at `node_idx + 1`.
-        Self::build_rec(left_slice, base_offset, nodes);
+        Self::build_rec(left_slice, base_offset, depth + 1, nodes);
         let right_node_idx = nodes.len() as u32;
         nodes[node_idx].offset = right_node_idx;
-        Self::build_rec(right_slice, base_offset + (mid as u32), nodes);
+        Self::build_rec(right_slice, base_offset + (mid as u32), depth + 1, nodes);
     }
 
-    /// Bounded 1-NN search returning the reordered point index if within `max_dist_sq`.
+    /// Bounded 1-NN search warm-started from `hint_pos` using tight 3D AABB pruning.
     #[inline]
-    fn nearest(&self, query: [f64; 3], max_dist_sq: f32) -> Option<u32> {
+    fn nearest_hinted(
+        &self,
+        query: [f64; 3],
+        max_dist_sq: f32,
+        hint_pos: u32,
+        stack: &mut [(u32, f32); 32],
+    ) -> Option<u32> {
         if self.nodes.is_empty() {
             return None;
         }
-        let q = [query[0] as f32, query[1] as f32, query[2] as f32];
-        let mut best_pos = KD_NONE;
+        let qx = query[0] as f32;
+        let qy = query[1] as f32;
+        let qz = query[2] as f32;
+
+        let mut best_pos = BVH_NONE;
         let mut best_d2 = max_dist_sq;
-        let mut stack = [(0u32, 0.0f32); 32];
+        if hint_pos != BVH_NONE {
+            let hp = self.pts[hint_pos as usize];
+            let dx = qx - hp[0];
+            let dy = qy - hp[1];
+            let dz = qz - hp[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_pos = hint_pos;
+            }
+        }
+
+        let root = &self.nodes[0];
+        if aabb_dist_sq(qx, qy, qz, &root.bmin, &root.bmax) >= best_d2 {
+            return if best_pos == BVH_NONE {
+                None
+            } else {
+                Some(best_pos)
+            };
+        }
+
         let mut sp = 0usize;
         let mut cur = 0u32;
 
         loop {
-            let node = self.nodes[cur as usize];
-            let axis = (node.meta >> 30) as usize;
-            if axis == 3 {
+            let node = &self.nodes[cur as usize];
+            if node.count != 0 {
                 let start = node.offset as usize;
-                let count = (node.meta & KD_COUNT_MASK) as usize;
+                let count = node.count as usize;
                 for (k, p) in self.pts[start..start + count].iter().enumerate() {
-                    let dx = q[0] - p[0];
-                    let dy = q[1] - p[1];
-                    let dz = q[2] - p[2];
+                    let dx = qx - p[0];
+                    let dy = qy - p[1];
+                    let dz = qz - p[2];
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 < best_d2 {
                         best_d2 = d2;
                         best_pos = (start + k) as u32;
                     }
                 }
-                loop {
-                    if sp == 0 {
-                        return if best_pos == KD_NONE {
-                            None
-                        } else {
-                            Some(best_pos)
-                        };
-                    }
-                    sp -= 1;
-                    let (next_idx, min_d2) = stack[sp];
-                    if min_d2 < best_d2 {
-                        cur = next_idx;
-                        break;
-                    }
-                }
             } else {
-                let diff = q[axis] - node.split;
-                let (near, far) = if diff <= 0.0 {
-                    (cur + 1, node.offset)
-                } else {
-                    (node.offset, cur + 1)
-                };
-                let diff2 = diff * diff;
-                if diff2 < best_d2 && sp < stack.len() {
-                    stack[sp] = (far, diff2);
-                    sp += 1;
+                let left_idx = cur + 1;
+                let right_idx = node.offset;
+                let ln = &self.nodes[left_idx as usize];
+                let rn = &self.nodes[right_idx as usize];
+                let dl = aabb_dist_sq(qx, qy, qz, &ln.bmin, &ln.bmax);
+                let dr = aabb_dist_sq(qx, qy, qz, &rn.bmin, &rn.bmax);
+
+                if dl <= dr {
+                    if dl < best_d2 {
+                        if dr < best_d2 && sp < stack.len() {
+                            stack[sp] = (right_idx, dr);
+                            sp += 1;
+                        }
+                        cur = left_idx;
+                        continue;
+                    }
+                } else if dr < best_d2 {
+                    if dl < best_d2 && sp < stack.len() {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    cur = right_idx;
+                    continue;
                 }
-                cur = near;
+            }
+
+            loop {
+                if sp == 0 {
+                    return if best_pos == BVH_NONE {
+                        None
+                    } else {
+                        Some(best_pos)
+                    };
+                }
+                sp -= 1;
+                let (next_idx, min_d2) = stack[sp];
+                if min_d2 < best_d2 {
+                    cur = next_idx;
+                    break;
+                }
             }
         }
     }
 
-    /// Exact k-NN search using a fixed-size stack buffer (fast path for `k <= 32`).
-    fn k_nearest_small(&self, q: [f32; 3], k: usize, idxs: &mut [u32; 32]) -> usize {
-        if self.nodes.is_empty() || k == 0 {
+    /// Exact unsorted k-NN search (`k <= 32`) pre-seeded from the contiguous spatial window
+    /// around point `self_idx` in `self.pts`, eliminating `worst_d2 = INF` root descents and
+    /// `len < k` branches inside the BVH traversal loop.
+    fn k_nearest_small_seeded(
+        &self,
+        self_idx: usize,
+        k: usize,
+        idxs: &mut [u32; 32],
+        dists: &mut [f32; 32],
+        stack: &mut [(u32, f32); 32],
+    ) -> usize {
+        let n = self.pts.len();
+        if self.nodes.is_empty() || k == 0 || n == 0 {
             return 0;
         }
-        let mut dists = [f32::INFINITY; 32];
-        let mut len = 0usize;
-        let mut worst_d2 = f32::INFINITY;
-        let mut stack = [(0u32, 0.0f32); 32];
+        let q = self.pts[self_idx];
+        let qx = q[0];
+        let qy = q[1];
+        let qz = q[2];
+
+        // If the cloud has <= k points, every point is a neighbor.
+        if n <= k {
+            for (i, slot) in idxs.iter_mut().enumerate().take(n) {
+                *slot = i as u32;
+            }
+            return n;
+        }
+
+        // 1. Seed all `k` slots from the spatially adjacent window in DFS-ordered `self.pts`.
+        let win_start = self_idx.saturating_sub(k / 2).min(n - k);
+        let win_end = win_start + k;
+        for (slot, p) in self.pts[win_start..win_end].iter().enumerate() {
+            let dx = qx - p[0];
+            let dy = qy - p[1];
+            let dz = qz - p[2];
+            dists[slot] = dx * dx + dy * dy + dz * dz;
+            idxs[slot] = (win_start + slot) as u32;
+        }
+        heapify_max(dists, idxs, k);
+        let mut worst_d2 = dists[0];
+
+        // 2. Traverse BVH with tight `worst_d2` from the root downward.
         let mut sp = 0usize;
         let mut cur = 0u32;
 
         loop {
-            let node = self.nodes[cur as usize];
-            let axis = (node.meta >> 30) as usize;
-            if axis == 3 {
+            let node = &self.nodes[cur as usize];
+            if node.count != 0 {
                 let start = node.offset as usize;
-                let count = (node.meta & KD_COUNT_MASK) as usize;
-                for (offset, p) in self.pts[start..start + count].iter().enumerate() {
-                    let dx = q[0] - p[0];
-                    let dy = q[1] - p[1];
-                    let dz = q[2] - p[2];
-                    let d2 = dx * dx + dy * dy + dz * dz;
-                    if d2 < worst_d2 {
-                        let mut pos = len.min(k - 1);
-                        if len < k {
-                            len += 1;
+                let end = start + (node.count as usize);
+                if !(start >= win_start && end <= win_end) {
+                    for (offset, p) in self.pts[start..end].iter().enumerate() {
+                        let dx = qx - p[0];
+                        let dy = qy - p[1];
+                        let dz = qz - p[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 < worst_d2 {
+                            let pos = start + offset;
+                            if pos < win_start || pos >= win_end {
+                                dists[0] = d2;
+                                idxs[0] = pos as u32;
+                                sift_down_max(dists, idxs, k, 0);
+                                worst_d2 = dists[0];
+                            }
                         }
-                        while pos > 0 && d2 < dists[pos - 1] {
-                            dists[pos] = dists[pos - 1];
-                            idxs[pos] = idxs[pos - 1];
-                            pos -= 1;
-                        }
-                        dists[pos] = d2;
-                        idxs[pos] = (start + offset) as u32;
-                        if len == k {
-                            worst_d2 = dists[k - 1];
-                        }
-                    }
-                }
-                loop {
-                    if sp == 0 {
-                        return len;
-                    }
-                    sp -= 1;
-                    let (next_idx, min_d2) = stack[sp];
-                    if min_d2 < worst_d2 {
-                        cur = next_idx;
-                        break;
                     }
                 }
             } else {
-                let diff = q[axis] - node.split;
-                let (near, far) = if diff <= 0.0 {
-                    (cur + 1, node.offset)
-                } else {
-                    (node.offset, cur + 1)
-                };
-                let diff2 = diff * diff;
-                if diff2 < worst_d2 && sp < stack.len() {
-                    stack[sp] = (far, diff2);
-                    sp += 1;
+                let left_idx = cur + 1;
+                let right_idx = node.offset;
+                let ln = &self.nodes[left_idx as usize];
+                let rn = &self.nodes[right_idx as usize];
+                let dl = aabb_dist_sq(qx, qy, qz, &ln.bmin, &ln.bmax);
+                let dr = aabb_dist_sq(qx, qy, qz, &rn.bmin, &rn.bmax);
+
+                if dl <= dr {
+                    if dl < worst_d2 {
+                        if dr < worst_d2 && sp < stack.len() {
+                            stack[sp] = (right_idx, dr);
+                            sp += 1;
+                        }
+                        cur = left_idx;
+                        continue;
+                    }
+                } else if dr < worst_d2 {
+                    if dl < worst_d2 && sp < stack.len() {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    cur = right_idx;
+                    continue;
                 }
-                cur = near;
+            }
+
+            loop {
+                if sp == 0 {
+                    return k;
+                }
+                sp -= 1;
+                let (next_idx, min_d2) = stack[sp];
+                if min_d2 < worst_d2 {
+                    cur = next_idx;
+                    break;
+                }
             }
         }
     }
 
     /// Fallback exact k-NN search for `k > 32`.
-    fn k_nearest_large(&self, q: [f32; 3], k: usize, out: &mut Vec<(u32, f32)>) {
+    fn k_nearest_large(
+        &self,
+        q: [f32; 3],
+        k: usize,
+        out: &mut Vec<(u32, f32)>,
+        stack: &mut [(u32, f32); 32],
+    ) {
         out.clear();
         if self.nodes.is_empty() || k == 0 {
             return;
         }
+        let qx = q[0];
+        let qy = q[1];
+        let qz = q[2];
         let mut worst_d2 = f32::INFINITY;
-        let mut stack = [(0u32, 0.0f32); 32];
         let mut sp = 0usize;
         let mut cur = 0u32;
 
         loop {
-            let node = self.nodes[cur as usize];
-            let axis = (node.meta >> 30) as usize;
-            if axis == 3 {
+            let node = &self.nodes[cur as usize];
+            if node.count != 0 {
                 let start = node.offset as usize;
-                let count = (node.meta & KD_COUNT_MASK) as usize;
+                let count = node.count as usize;
                 for (offset, p) in self.pts[start..start + count].iter().enumerate() {
-                    let dx = q[0] - p[0];
-                    let dy = q[1] - p[1];
-                    let dz = q[2] - p[2];
+                    let dx = qx - p[0];
+                    let dy = qy - p[1];
+                    let dz = qz - p[2];
                     let d2 = dx * dx + dy * dy + dz * dz;
                     if d2 < worst_d2 {
                         let pos = out
@@ -1320,32 +1554,80 @@ impl KdTree3 {
                         }
                     }
                 }
-                loop {
-                    if sp == 0 {
-                        return;
-                    }
-                    sp -= 1;
-                    let (next_idx, min_d2) = stack[sp];
-                    if min_d2 < worst_d2 {
-                        cur = next_idx;
-                        break;
-                    }
-                }
             } else {
-                let diff = q[axis] - node.split;
-                let (near, far) = if diff <= 0.0 {
-                    (cur + 1, node.offset)
-                } else {
-                    (node.offset, cur + 1)
-                };
-                let diff2 = diff * diff;
-                if diff2 < worst_d2 && sp < stack.len() {
-                    stack[sp] = (far, diff2);
-                    sp += 1;
+                let left_idx = cur + 1;
+                let right_idx = node.offset;
+                let ln = &self.nodes[left_idx as usize];
+                let rn = &self.nodes[right_idx as usize];
+                let dl = aabb_dist_sq(qx, qy, qz, &ln.bmin, &ln.bmax);
+                let dr = aabb_dist_sq(qx, qy, qz, &rn.bmin, &rn.bmax);
+
+                if dl <= dr {
+                    if dl < worst_d2 {
+                        if dr < worst_d2 && sp < stack.len() {
+                            stack[sp] = (right_idx, dr);
+                            sp += 1;
+                        }
+                        cur = left_idx;
+                        continue;
+                    }
+                } else if dr < worst_d2 {
+                    if dl < worst_d2 && sp < stack.len() {
+                        stack[sp] = (left_idx, dl);
+                        sp += 1;
+                    }
+                    cur = right_idx;
+                    continue;
                 }
-                cur = near;
+            }
+
+            loop {
+                if sp == 0 {
+                    return;
+                }
+                sp -= 1;
+                let (next_idx, min_d2) = stack[sp];
+                if min_d2 < worst_d2 {
+                    cur = next_idx;
+                    break;
+                }
             }
         }
+    }
+}
+
+#[inline(always)]
+fn sift_down_max(dists: &mut [f32; 32], idxs: &mut [u32; 32], k: usize, mut i: usize) {
+    let val = dists[i];
+    let idx = idxs[i];
+    loop {
+        let left = 2 * i + 1;
+        if left >= k {
+            break;
+        }
+        let right = left + 1;
+        let child = if right < k && dists[right] > dists[left] {
+            right
+        } else {
+            left
+        };
+        if dists[child] <= val {
+            break;
+        }
+        dists[i] = dists[child];
+        idxs[i] = idxs[child];
+        i = child;
+    }
+    dists[i] = val;
+    idxs[i] = idx;
+}
+
+#[inline(always)]
+fn heapify_max(dists: &mut [f32; 32], idxs: &mut [u32; 32], k: usize) {
+    let mut i = k / 2;
+    while i > 0 {
+        i -= 1;
+        sift_down_max(dists, idxs, k, i);
     }
 }
 
@@ -1357,30 +1639,27 @@ impl KdTree3 {
 ///
 /// Degenerate neighborhoods yield `[0.0, 0.0, 0.0]`, which reproduces `C_reg = I`
 /// identically via `C_reg = I - n_scaled * n_scaled^T`.
-fn compute_scaled_normals(
-    points: &[[f64; 3]],
-    tree: &KdTree3,
-    k: usize,
-    epsilon: f64,
-) -> Vec<[f64; 3]> {
-    let n = points.len();
-    let mut normals = Vec::with_capacity(n);
+fn compute_scaled_normals(tree: &Bvh3, k: usize, epsilon: f64) -> Vec<[f64; 3]> {
+    let n = tree.pts.len();
+    let mut normals = vec![[0.0f64; 3]; n];
     let scale = sqrt_f64((1.0 - epsilon).max(0.0));
+    let mut bvh_stack = [(0u32, 0.0f32); 32];
 
     if k <= 32 {
         let mut idxs = [0u32; 32];
-        for i in 0..n {
-            let count = tree.k_nearest_small(tree.pts[i], k, &mut idxs);
-            normals.push(normal_from_neighbors(points, &idxs[..count], scale));
+        let mut dists = [0.0f32; 32];
+        for (i, out_n) in normals.iter_mut().enumerate() {
+            let found = tree.k_nearest_small_seeded(i, k, &mut idxs, &mut dists, &mut bvh_stack);
+            *out_n = normal_from_neighbors(&tree.pts, &idxs[..found], scale);
         }
     } else {
         let mut large_buf: Vec<(u32, f32)> = Vec::with_capacity(k);
         let mut idx_buf: Vec<u32> = Vec::with_capacity(k);
-        for i in 0..n {
-            tree.k_nearest_large(tree.pts[i], k, &mut large_buf);
+        for (i, &p) in tree.pts.iter().enumerate() {
+            tree.k_nearest_large(p, k, &mut large_buf, &mut bvh_stack);
             idx_buf.clear();
             idx_buf.extend(large_buf.iter().map(|&(idx, _)| idx));
-            normals.push(normal_from_neighbors(points, &idx_buf, scale));
+            normals[i] = normal_from_neighbors(&tree.pts, &idx_buf, scale);
         }
     }
 
@@ -1388,7 +1667,7 @@ fn compute_scaled_normals(
 }
 
 #[inline]
-fn normal_from_neighbors(points: &[[f64; 3]], neighbors: &[u32], scale: f64) -> [f64; 3] {
+fn normal_from_neighbors(points: &[[f32; 3]], neighbors: &[u32], scale: f64) -> [f64; 3] {
     if neighbors.len() < 3 {
         return [0.0, 0.0, 0.0];
     }
@@ -1396,9 +1675,9 @@ fn normal_from_neighbors(points: &[[f64; 3]], neighbors: &[u32], scale: f64) -> 
     let mut mean = [0.0f64; 3];
     for &idx in neighbors {
         let np = points[idx as usize];
-        mean[0] += np[0];
-        mean[1] += np[1];
-        mean[2] += np[2];
+        mean[0] += np[0] as f64;
+        mean[1] += np[1] as f64;
+        mean[2] += np[2] as f64;
     }
     let inv_n = 1.0 / (neighbors.len() as f64);
     mean[0] *= inv_n;
@@ -1413,9 +1692,9 @@ fn normal_from_neighbors(points: &[[f64; 3]], neighbors: &[u32], scale: f64) -> 
     let mut s22 = 0.0f64;
     for &idx in neighbors {
         let np = points[idx as usize];
-        let dx = np[0] - mean[0];
-        let dy = np[1] - mean[1];
-        let dz = np[2] - mean[2];
+        let dx = (np[0] as f64) - mean[0];
+        let dy = (np[1] as f64) - mean[1];
+        let dz = (np[2] as f64) - mean[2];
         s00 += dx * dx;
         s01 += dx * dy;
         s02 += dx * dz;
@@ -1453,7 +1732,7 @@ fn jacobi_smallest_eigenvector(
     if !trace.is_finite() || trace < 1e-12 {
         return None;
     }
-    let eps_off = 1e-11 * trace;
+    let eps_off = 1e-8 * trace;
     let mut v = MAT3_IDENTITY;
 
     for _ in 0..8 {

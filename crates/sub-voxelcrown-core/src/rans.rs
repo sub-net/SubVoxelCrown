@@ -351,6 +351,12 @@ impl BinaryRansEncoder {
         self.ops.push(packed);
     }
 
+    /// Append a batch of pre-packed `(bit << 12) | (prob_one & 0x0FFF)` decisions.
+    #[inline(always)]
+    pub(crate) fn push_packed_slice(&mut self, packed: &[u16]) {
+        self.ops.extend_from_slice(packed);
+    }
+
     /// Finalize and emit `[state: u32 LE][renorm words: u16 LE ...]`.
     pub fn finish(self) -> Vec<u8> {
         let mut x = RANS_L;

@@ -556,14 +556,11 @@ impl BrickBitModel {
     #[inline(always)]
     fn update(p: &mut u16, bit: bool) {
         let v = u32::from(*p);
-        let next = if bit {
-            let d = ((4096 - v) >> 5).max(u32::from(v < 4088));
-            v + d
-        } else {
-            let d = (v >> 5).max(u32::from(v > 8));
-            v - d
-        };
-        *p = next as u16;
+        let d1 = ((4096 - v) >> 5).max(u32::from(v < 4088));
+        let d0 = (v >> 5).max(u32::from(v > 8));
+        let next1 = v + d1;
+        let next0 = v - d0;
+        *p = if bit { next1 } else { next0 } as u16;
     }
 }
 
@@ -586,7 +583,8 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
     // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
     // Morton monotonicity guarantees (x-1, y, z), (x, y-1, z), and (x, y, z-1) always precede c.
     let mut model = BrickBitModel::new();
-    let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 256);
+    let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 512);
+    let mut ops_buf = [0u16; 64];
     for (bi, brick) in bricks.iter().enumerate() {
         let c = coords[bi];
         let left_brick = c
@@ -626,15 +624,16 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
             let mut m4 = compute_below_adj_mask(prev_slice);
             let mut s = slice;
 
-            for _ in 0..64 {
-                let bit = (s & 1) != 0;
+            for slot in &mut ops_buf {
+                let bit_u16 = (s & 1) as u16;
+                let bit = bit_u16 != 0;
                 let v_ctx = ((m0 & 1)
                     | ((m1 & 1) << 1)
                     | ((m2 & 1) << 2)
                     | ((m3 & 1) << 3)
                     | ((m4 & 1) << 4)) as usize;
                 let p_v = &mut model.ctx_v[v_ctx];
-                enc.push(bit, *p_v);
+                *slot = (bit_u16 << 12) | (*p_v & 0x0FFF);
                 BrickBitModel::update(p_v, bit);
                 s >>= 1;
                 m0 >>= 1;
@@ -643,6 +642,7 @@ fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
                 m3 >>= 1;
                 m4 >>= 1;
             }
+            enc.push_packed_slice(&ops_buf);
             prev_slice = slice;
             prev_z_ne = 1;
         }
@@ -841,22 +841,22 @@ fn decode_compressed_payload(
 
                 let mut cur_row = u8::from(bit0);
                 let mut left_bit = usize::from(bit0);
-                let mut p_row = prev_row;
-                let mut b_row = below_row >> 1;
-                let mut ba_row = below_adj_row >> 1;
+                let mut p_row = usize::from(prev_row);
+                let mut b_row = usize::from(below_row >> 1);
+                let mut ba_row = usize::from(below_adj_row >> 1);
 
                 // Branch-free x = 1..8.
                 for x in 1..8u32 {
                     let v_ctx = left_bit
-                        | usize::from(p_row & 2)
-                        | (usize::from(b_row & 1) << 2)
-                        | (usize::from(p_row & 1) << 3)
-                        | (usize::from(ba_row & 1) << 4);
+                        | (p_row & 2)
+                        | ((b_row & 1) << 2)
+                        | ((p_row & 1) << 3)
+                        | ((ba_row & 1) << 4);
                     let p_v = &mut model.ctx_v[v_ctx];
                     let bit = dec.decode_bit(*p_v)?;
                     BrickBitModel::update(p_v, bit);
                     left_bit = usize::from(bit);
-                    cur_row |= u8::from(bit) << x;
+                    cur_row |= (left_bit as u8) << x;
                     p_row >>= 1;
                     b_row >>= 1;
                     ba_row >>= 1;
