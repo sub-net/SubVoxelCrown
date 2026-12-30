@@ -8,7 +8,7 @@
 use alloc::vec::Vec;
 
 use crate::canopy::{compute_canopy_metrics, CanopyMetrics};
-use crate::dda::{compute_svf, raycast_dda, raycast_dda_packet4, RayHit};
+use crate::dda::{compute_svf, raycast_dda, RayHit};
 use crate::error::Error;
 use crate::gicp::{align_gicp, GicpConfig, Se3Transform};
 use crate::grid::SparseBrickGrid;
@@ -96,42 +96,20 @@ pub fn raycast_batch(
         return Vec::new();
     }
 
-    let mut out = alloc::vec![None; rays.len()];
-
     #[cfg(feature = "parallel")]
     {
-        out.par_chunks_mut(4)
-            .zip(rays.par_chunks(4))
-            .for_each(|(dst, src)| {
-                if src.len() == 4 {
-                    let origins = [src[0].0, src[1].0, src[2].0, src[3].0];
-                    let dirs = [src[0].1, src[1].1, src[2].1, src[3].1];
-                    let hits = raycast_dda_packet4(grid, origins, dirs, max_dist_m);
-                    dst.copy_from_slice(&hits);
-                } else {
-                    for (slot, &(origin, dir)) in dst.iter_mut().zip(src.iter()) {
-                        *slot = raycast_dda(grid, origin, dir, max_dist_m);
-                    }
-                }
-            });
+        rays.par_iter()
+            .map(|&(origin, dir)| raycast_dda(grid, origin, dir, max_dist_m))
+            .collect()
     }
     #[cfg(not(feature = "parallel"))]
     {
-        for (dst, src) in out.chunks_mut(4).zip(rays.chunks(4)) {
-            if src.len() == 4 {
-                let origins = [src[0].0, src[1].0, src[2].0, src[3].0];
-                let dirs = [src[0].1, src[1].1, src[2].1, src[3].1];
-                let hits = raycast_dda_packet4(grid, origins, dirs, max_dist_m);
-                dst.copy_from_slice(&hits);
-            } else {
-                for (slot, &(origin, dir)) in dst.iter_mut().zip(src.iter()) {
-                    *slot = raycast_dda(grid, origin, dir, max_dist_m);
-                }
-            }
+        let mut out = Vec::with_capacity(rays.len());
+        for &(origin, dir) in rays {
+            out.push(raycast_dda(grid, origin, dir, max_dist_m));
         }
+        out
     }
-
-    out
 }
 
 /// Compute hemispherical Sky-View Factor (SVF) at a batch of query origins.

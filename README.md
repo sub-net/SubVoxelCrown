@@ -267,6 +267,24 @@ Validated by `cargo test --locked --workspace` and `sub-voxelcrown bench` in CI:
 | Brick memory / wire footprint | `64 B/brick` raw; `<= 25 B/brick` compressed `SVC1` on porous foliage | `SVC1` bit-packed/rANS codec |
 | WGSL GPU shader portability | 4/4 compute shaders pass `naga::valid::Capabilities::empty()` | `cargo test -p sub-voxelcrown-wgpu` |
 
+### Verified `v0.2.0` Release Benchmarks (`linux-amd64`, release build, AVX2 + `rayon`)
+
+Measured via `sub-voxelcrown bench --json` in CI on `linux-amd64`:
+
+| Benchmark | `v0.1.0` | `v0.2.0` | Notes |
+|---|---|---|---|
+| Voxelization + `EV` median (25k pts, 0.05 m) | `1.726 ms` | `0.610 ms` | `0.227 ms` voxelize, `0.324 ms` metrics, `1.543 ms` adaptive voxel |
+| 3D DDA scalar (190 bricks) | `3.803 M rays/s` | `5.246 M rays/s` | Zero-allocation two-level bitmask DDA |
+| 3D DDA 4-ray packet (`raycast_dda_packet4`) | — | `4.964 M rays/s` | Bit-exact hit parity with scalar DDA |
+| Hemispherical SVF (`256` rays) | `0.0711 ms` | `0.0384 ms` | Fibonacci hemisphere |
+| Side-row spray penetration (`64` rays) | — | `0.0437 ms` | Beer-Lambert attenuation + exit transmission |
+| `SVC1` compressed footprint (190 bricks) | `3,730 B` (`19.63 B/brick`) | `3,730 B` (`19.63 B/brick`) | `1.080 ms` encode / `0.920 ms` decode (bit-exact) |
+| Fast GICP registration | `37.753 ms` (13 iters) | `10.254 ms` (10 iters) | `0.272 mm` translation error (`< 3 mm` gate) |
+| Cylindrical trunk caliper fit | `4.319 ms` | `0.253 ms` | `1.458 mm` RMSE (`<= 5.5 mm` gate) |
+| Large plot (200k pts, 1,332 bricks) | — | `1.316 ms` vox / `2.639 ms` metrics | `20.14 B/brick` (`7.274 / 6.248 ms` enc/dec), `2.332 M rays/s` DDA |
+| Parallel batch (`rayon`, 16-tree metrics) | — | `1.451 ms` (`11,030 trees/s`) | Deterministic output order |
+| Parallel batch (`rayon`, `64×256` SVF) | — | `0.696 ms` (`23.5 M rays/s`) | Deterministic output order |
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
