@@ -2,9 +2,11 @@
 //! 3D canopy voxelizer, wire codec (`SVC1`), effective-volume & porosity estimator,
 //! Fast GICP trunk-caliper fitter, and 3D DDA raycaster.
 
-#![no_std]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 extern crate alloc;
+
+pub(crate) mod math;
 
 pub mod brick;
 pub mod canopy;

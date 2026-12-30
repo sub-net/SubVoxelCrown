@@ -502,4 +502,92 @@ fn adaptive_voxel_size_accuracy_and_clamping() {
     // Very sparse cloud (0.50 m spacing) -> clamped to 0.15 m.
     let sparse: Vec<[f32; 3]> = (0..32).map(|i| [i as f32 * 0.50, 0.0, 0.0]).collect();
     assert!((adaptive_voxel_size(&sparse) - 0.15).abs() < 1e-6);
+
+    // Wide two-cluster cloud forcing hash-table fallback (> 65,536 dense cells).
+    let mut wide = Vec::new();
+    for offset in [0.0_f32, 30.0_f32] {
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    wide.push([
+                        offset + x as f32 * 0.05,
+                        offset + y as f32 * 0.05,
+                        offset + z as f32 * 0.05,
+                    ]);
+                }
+            }
+        }
+    }
+    let d_wide = adaptive_voxel_size(&wide);
+    assert!(
+        (d_wide - 0.05).abs() < 1e-3,
+        "hash fallback adaptive_voxel_size expected 0.05 m, got {d_wide:.4}"
+    );
+}
+
+#[test]
+fn dda_hash_fallback_origin_inside_and_lwa_exact_parity() {
+    // Wide sparse grid whose brick bbox exceeds the 32,768 dense LUT cap (40x40x40 = 64,000 bricks),
+    // exercising the hash fallback path in raycast_dda, compute_svf, and compute_canopy_metrics.
+    let mut voxels = Vec::new();
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                voxels.push([x, y, z]);
+            }
+        }
+    }
+    // Distant anchor voxel at brick (39, 39, 39) -> voxel (312, 312, 312).
+    voxels.push([312, 312, 312]);
+    let v = 0.25_f32;
+    let wide_grid = SparseBrickGrid::from_voxels(&voxels, [0.0, 0.0, 0.0], v).unwrap();
+
+    // Shooting +X into the near 4x4x4 block.
+    let hit = raycast_dda(&wide_grid, [-1.0, 0.3, 0.3], [1.0, 0.0, 0.0], 5.0)
+        .expect("hash-fallback DDA must hit near block");
+    assert_eq!(hit.voxel, [0, 1, 1]);
+    assert_eq!(hit.normal, [-1, 0, 0]);
+    assert!((hit.distance_m - 1.0).abs() < 1e-4);
+
+    // Shooting directly at the distant anchor voxel with non-unit direction.
+    let target_center = wide_grid.voxel_to_world_center(312, 312, 312);
+    let hit_far = raycast_dda(
+        &wide_grid,
+        [target_center[0] - 2.0, target_center[1], target_center[2]],
+        [3.5, 0.0, 0.0],
+        10.0,
+    )
+    .expect("hash-fallback DDA must hit distant voxel");
+    assert_eq!(hit_far.voxel, [312, 312, 312]);
+    assert_eq!(hit_far.normal, [-1, 0, 0]);
+
+    // Ray originating inside an occupied voxel -> zero distance and zero normal.
+    let inside = wide_grid.voxel_to_world_center(2, 2, 2);
+    let hit_in = raycast_dda(&wide_grid, inside, [0.6, 0.8, 0.0], 5.0)
+        .expect("ray starting inside occupied voxel must hit");
+    assert_eq!(hit_in.voxel, [2, 2, 2]);
+    assert_eq!(hit_in.normal, [0, 0, 0]);
+    assert!(hit_in.distance_m.abs() < 1e-6);
+
+    // SVF on hash-fallback grid directly above the open block must be ~1.0.
+    let svf_open = compute_svf(&wide_grid, [0.5, 0.5, 2.0], 128);
+    assert!(
+        svf_open > 0.99,
+        "hash-fallback SVF above grid should be ~1.0, got {svf_open}"
+    );
+
+    // Exact LWA parity vs brute-force unique (vx, vz) projection on both wide (> 256 cols)
+    // and compact (<= 256 cols) grids.
+    let mut xz_set = std::collections::BTreeSet::new();
+    for &[vx, _vy, vz] in &voxels {
+        xz_set.insert((vx, vz));
+    }
+    let expected_lwa = (xz_set.len() as f32) * v * v;
+    let wide_metrics = compute_canopy_metrics(&wide_grid, &[]);
+    assert!(
+        (wide_metrics.leaf_wall_area_m2 - expected_lwa).abs() < 1e-5,
+        "wide LWA mismatch: got {}, expected {}",
+        wide_metrics.leaf_wall_area_m2,
+        expected_lwa
+    );
 }

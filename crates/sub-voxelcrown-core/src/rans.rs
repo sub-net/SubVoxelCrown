@@ -26,7 +26,7 @@ static RECIP_U64: [u64; 4097] = {
 
 #[inline(always)]
 fn rans_div(x: u32, width: u32) -> u32 {
-    ((u64::from(x) * RECIP_U64[width as usize]) >> 44) as u32
+    ((u64::from(x) * RECIP_U64[(width & 0x0FFF) as usize]) >> 44) as u32
 }
 
 fn normalize_counts(counts: &[u64; 256]) -> [u32; 256] {
@@ -382,8 +382,7 @@ impl BinaryRansEncoder {
 /// Context-adaptive binary rANS decoder matching [`BinaryRansEncoder`].
 pub struct BinaryRansDecoder<'a> {
     state: u32,
-    stream: &'a [u8],
-    bpos: usize,
+    rem: &'a [u8],
 }
 
 impl<'a> BinaryRansDecoder<'a> {
@@ -396,15 +395,11 @@ impl<'a> BinaryRansDecoder<'a> {
         if state < RANS_L {
             return Err(Error::CorruptCompressedStream("brans initial state"));
         }
-        let stream = &input[4..];
-        if (stream.len() & 1) != 0 {
+        let rem = &input[4..];
+        if (rem.len() & 1) != 0 {
             return Err(Error::CorruptCompressedStream("brans stream alignment"));
         }
-        Ok(Self {
-            state,
-            stream,
-            bpos: 0,
-        })
+        Ok(Self { state, rem })
     }
 
     /// Decode the next binary symbol given `prob_one` in `1..=4095`.
@@ -421,23 +416,18 @@ impl<'a> BinaryRansDecoder<'a> {
         };
         self.state = freq * (self.state >> PROB_BITS) + (r - start);
         if self.state < RANS_L {
-            let end = self
-                .bpos
-                .checked_add(2)
-                .ok_or(Error::CorruptCompressedStream("brans eof"))?;
-            if end > self.stream.len() {
+            let &[b0, b1, ref rest @ ..] = self.rem else {
                 return Err(Error::CorruptCompressedStream("brans eof"));
-            }
-            let w = u16::from_le_bytes([self.stream[self.bpos], self.stream[self.bpos + 1]]);
-            self.state = (self.state << 16) | u32::from(w);
-            self.bpos = end;
+            };
+            self.state = (self.state << 16) | u32::from(u16::from_le_bytes([b0, b1]));
+            self.rem = rest;
         }
         Ok(bit)
     }
 
     /// Verify exact stream consumption and canonical final rANS state.
     pub fn finish(self) -> Result<(), Error> {
-        if self.bpos != self.stream.len() {
+        if !self.rem.is_empty() {
             return Err(Error::CorruptCompressedStream("brans trailing"));
         }
         if self.state != RANS_L {

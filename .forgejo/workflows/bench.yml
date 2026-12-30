@@ -1,0 +1,130 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [master, main]
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: subvoxelcrown-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: linux-amd64
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release CLI
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          export CARGO_TARGET_DIR="${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-target"
+          rm -rf "${CARGO_TARGET_DIR}"
+          mkdir -p "${CARGO_TARGET_DIR}"
+          cargo build --locked --release -p sub-voxelcrown-cli --bin sub-voxelcrown
+
+      - name: Run release benchmarks and verify thresholds
+        run: |
+          set -euo pipefail
+          bin="${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-target/release/sub-voxelcrown"
+          work="${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench"
+          rm -rf "${work}"
+          mkdir -p "${work}"
+          json_out="${work}/bench.json"
+
+          "${bin}" --version
+          "${bin}" bench
+          "${bin}" bench --json | tee "${json_out}"
+
+          python3 - "${json_out}" <<'PY'
+          import json
+          import math
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fp:
+              data = json.load(fp)
+
+          failures = []
+
+          def check_finite_pos(name, val):
+              if not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                  failures.append(f"{name}={val!r} (expected finite > 0)")
+
+          def check_le(name, val, limit, unit=""):
+              if not isinstance(val, (int, float)) or not math.isfinite(val) or val > limit:
+                  failures.append(f"{name}={val}{unit} > {limit}{unit}")
+
+          def check_lt(name, val, limit, unit=""):
+              if not isinstance(val, (int, float)) or not math.isfinite(val) or val >= limit:
+                  failures.append(f"{name}={val}{unit} >= {limit}{unit}")
+
+          def check_ge(name, val, limit, unit=""):
+              if not isinstance(val, (int, float)) or not math.isfinite(val) or val < limit:
+                  failures.append(f"{name}={val}{unit} < {limit}{unit}")
+
+          ev = data["voxel_ev"]
+          dda = data["dda"]
+          svc1 = data["svc1"]
+          gicp = data["gicp_caliper"]
+          plot = data["large_plot"]
+
+          # DoD performance and accuracy gates
+          check_lt("voxel_ev.median_ms", ev["median_ms"], 4.0, " ms")
+          check_finite_pos("voxel_ev.trees_per_sec", ev["trees_per_sec"])
+          check_finite_pos("voxel_ev.voxelize_ms", ev["voxelize_ms"])
+          check_finite_pos("voxel_ev.canopy_metrics_ms", ev["canopy_metrics_ms"])
+          check_finite_pos("voxel_ev.adaptive_voxel_ms", ev["adaptive_voxel_ms"])
+
+          check_ge("dda.mrays_per_sec", dda["mrays_per_sec"], 2.0, " M rays/s")
+          check_lt("dda.svf_256_ms", dda["svf_256_ms"], 0.2, " ms")
+          check_finite_pos("dda.spray_penetration_ms", dda["spray_penetration_ms"])
+
+          check_le("svc1.compressed_bytes_per_brick", svc1["compressed_bytes_per_brick"], 25.0, " B/brick")
+          check_finite_pos("svc1.raw_encode_ms", svc1["raw_encode_ms"])
+          check_finite_pos("svc1.raw_decode_ms", svc1["raw_decode_ms"])
+          check_finite_pos("svc1.compressed_encode_ms", svc1["compressed_encode_ms"])
+          check_finite_pos("svc1.compressed_decode_ms", svc1["compressed_decode_ms"])
+
+          check_lt("gicp_caliper.translation_err_mm", gicp["translation_err_mm"], 3.0, " mm")
+          check_le("gicp_caliper.caliper_rmse_mm", gicp["caliper_rmse_mm"], 5.5, " mm")
+          check_finite_pos("gicp_caliper.gicp_ms", gicp["gicp_ms"])
+          check_finite_pos("gicp_caliper.caliper_ms", gicp["caliper_ms"])
+
+          check_ge("large_plot.points", plot["points"], 200000)
+          check_ge("large_plot.bricks", plot["bricks"], 1000)
+          check_finite_pos("large_plot.voxelize_ms", plot["voxelize_ms"])
+          check_finite_pos("large_plot.canopy_metrics_ms", plot["canopy_metrics_ms"])
+          check_finite_pos("large_plot.svc1_compress_ms", plot["svc1_compress_ms"])
+          check_finite_pos("large_plot.svc1_decompress_ms", plot["svc1_decompress_ms"])
+          check_le("large_plot.bytes_per_brick", plot["bytes_per_brick"], 25.0, " B/brick")
+          check_ge("large_plot.dda_m_rays_per_s", plot["dda_m_rays_per_s"], 1.0, " M rays/s")
+
+          print("=== DoD Threshold Verification ===")
+          print(f"voxel_ev.median_ms             : {ev['median_ms']:.3f} ms (< 4.0 ms) [{ev['trees_per_sec']:.1f} trees/s]")
+          print(f"voxel_ev split                 : voxelize={ev['voxelize_ms']:.3f} ms, metrics={ev['canopy_metrics_ms']:.3f} ms, adaptive={ev['adaptive_voxel_ms']:.3f} ms")
+          print(f"dda.mrays_per_sec              : {dda['mrays_per_sec']:.3f} M rays/s (>= 2.0 M rays/s)")
+          print(f"dda.svf_256_ms                 : {dda['svf_256_ms']:.4f} ms (< 0.2 ms)")
+          print(f"dda.spray_penetration_ms       : {dda['spray_penetration_ms']:.4f} ms")
+          print(f"svc1.compressed_bytes_per_brick: {svc1['compressed_bytes_per_brick']:.2f} B/brick (<= 25.0 B/brick)")
+          print(f"svc1 raw enc/dec               : {svc1['raw_encode_ms']:.4f} / {svc1['raw_decode_ms']:.4f} ms ({svc1['raw_encode_mb_per_s']:.1f} / {svc1['raw_decode_mb_per_s']:.1f} MB/s)")
+          print(f"svc1 comp enc/dec              : {svc1['compressed_encode_ms']:.3f} / {svc1['compressed_decode_ms']:.3f} ms ({svc1['compressed_encode_mb_per_s']:.1f} / {svc1['compressed_decode_mb_per_s']:.1f} MB/s)")
+          print(f"gicp_caliper                   : gicp={gicp['gicp_ms']:.3f} ms (trans_err={gicp['translation_err_mm']:.3f} mm < 3.0 mm), caliper={gicp['caliper_ms']:.3f} ms (rmse={gicp['caliper_rmse_mm']:.3f} mm <= 5.5 mm)")
+          print(f"large_plot ({plot['points']} pts, {plot['bricks']} bricks): vox={plot['voxelize_ms']:.3f} ms, metrics={plot['canopy_metrics_ms']:.3f} ms, svc1={plot['svc1_compress_ms']:.3f}/{plot['svc1_decompress_ms']:.3f} ms ({plot['bytes_per_brick']:.2f} B/brick), dda={plot['dda_m_rays_per_s']:.3f} M rays/s")
+
+          if failures:
+              print("BENCHMARK THRESHOLD FAILURES:", file=sys.stderr)
+              for f in failures:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print("All benchmark DoD thresholds passed.")
+          PY
+
+      - name: Clean up temporary directories
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench" "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-target"

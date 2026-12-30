@@ -16,4 +16,4 @@ name = "sub-voxelcrown"
 path = "src/main.rs"
 
 [dependencies]
-sub-voxelcrown-core = { path = "../sub-voxelcrown-core" }
+sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }

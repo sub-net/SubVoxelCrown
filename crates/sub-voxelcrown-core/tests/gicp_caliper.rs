@@ -4,8 +4,8 @@
 use core::f32::consts::{PI, TAU};
 
 use sub_voxelcrown_core::gicp::{
-    align_gicp, extract_trunk_band, fit_trunk_caliper, GicpConfig, Se3Transform,
-    DEFAULT_TRUNK_Z_MAX_OFFSET_M, DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+    align_gicp, align_gicp_with_init, extract_trunk_band, fit_trunk_caliper, GicpConfig,
+    Se3Transform, DEFAULT_TRUNK_Z_MAX_OFFSET_M, DEFAULT_TRUNK_Z_MIN_OFFSET_M,
 };
 use sub_voxelcrown_core::synth::{generate_trunk_cloud, SplitMix64, SyntheticTrunkConfig};
 use sub_voxelcrown_core::Error;
@@ -453,5 +453,87 @@ fn handles_sparse_and_degenerate_inputs_cleanly() {
     assert_eq!(
         fit_trunk_caliper(&collinear, 0.15, 0.90),
         Err(Error::DegenerateGeometry)
+    );
+}
+
+#[test]
+fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
+    // 1. Partial-overlap dual-arc pair (1.4*PI each, shifted by 0.7*PI -> ~43% non-overlapping arc).
+    //    Verifies accurate convergence without needing centroid-shift fallback to misfire.
+    let diam = 0.12f32;
+    let dst = generate_stem_with_collar_and_fork(0x4749_4350_0001, diam, [0.0, 0.0], 0.0, PI * 1.4, 0.0025);
+    let src_aligned = generate_stem_with_collar_and_fork(
+        0x4749_4350_0002,
+        diam,
+        [0.0, 0.0],
+        PI * 0.7,
+        PI * 1.4,
+        0.0025,
+    );
+    let shift = [0.08f32, -0.06, 0.03];
+    let misalign = se3_from_euler_deg(0.0, 0.0, 4.0, shift);
+    let src: Vec<[f32; 3]> = src_aligned.iter().map(|&p| misalign.transform_point(p)).collect();
+
+    let tf = align_gicp(&src, &dst, &GicpConfig::default()).expect("partial-overlap GICP should converge");
+    assert_valid_so3(&tf.rotation);
+    let origin_aligned = tf.transform_point(shift);
+    let err_m = (origin_aligned[0] * origin_aligned[0]
+        + origin_aligned[1] * origin_aligned[1]
+        + origin_aligned[2] * origin_aligned[2])
+        .sqrt();
+    assert!(
+        err_m < 0.002,
+        "partial-overlap GICP error {:.4} m (>= 2 mm), iters={}",
+        err_m,
+        tf.iterations
+    );
+
+    // 2. Exercise k_neighbors > 32 fallback path + align_gicp_with_init.
+    let cfg_large_k = GicpConfig {
+        k_neighbors: 40,
+        ..GicpConfig::default()
+    };
+    let tf_large_k = align_gicp_with_init(&src, &dst, &Se3Transform::identity(), &cfg_large_k)
+        .expect("large-k GICP should converge");
+    assert_valid_so3(&tf_large_k.rotation);
+    let origin_large_k = tf_large_k.transform_point(shift);
+    let err_large_k = (origin_large_k[0] * origin_large_k[0]
+        + origin_large_k[1] * origin_large_k[1]
+        + origin_large_k[2] * origin_large_k[2])
+        .sqrt();
+    assert!(
+        err_large_k < 0.003,
+        "large-k GICP error {:.4} m (>= 3 mm)",
+        err_large_k
+    );
+
+    // 3. Explicit thin-cylinder tangency trap (> 4x diameter lateral shift).
+    let thin_d = 0.05f32;
+    let thin_center = [1.5f32, -1.2f32];
+    let thin_dst = generate_stem_with_collar_and_fork(9001, thin_d, thin_center, 0.0, TAU, 0.0025);
+    let thin_src_base = generate_stem_with_collar_and_fork(
+        9002,
+        thin_d,
+        thin_center,
+        90.0f32.to_radians(),
+        220.0f32.to_radians(),
+        0.0025,
+    );
+    let anchor = [thin_center[0], thin_center[1], 0.50];
+    let trap = se3_around_pivot_deg(anchor, 3.0, -4.0, 4.5, [0.16, -0.14, 0.10]);
+    let thin_src: Vec<[f32; 3]> = thin_src_base.iter().map(|&p| trap.transform_point(p)).collect();
+
+    let tf_trap = align_gicp(&thin_src, &thin_dst, &GicpConfig::default())
+        .expect("tangency-trap fallback should converge");
+    assert_valid_so3(&tf_trap.rotation);
+    let rec = tf_trap.transform_point(trap.transform_point(anchor));
+    let trap_err = ((rec[0] - anchor[0]).powi(2)
+        + (rec[1] - anchor[1]).powi(2)
+        + (rec[2] - anchor[2]).powi(2))
+    .sqrt();
+    assert!(
+        trap_err < 0.003,
+        "tangency-trap GICP error {:.4} m (>= 3 mm)",
+        trap_err
     );
 }

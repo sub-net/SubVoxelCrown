@@ -16,4 +16,4 @@ name = "sub_voxelcrown"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-sub-voxelcrown-core = { path = "../sub-voxelcrown-core" }
+sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use crate::brick::{Brick64, BrickCoord, MAX_MORTON_KEY};
 use crate::error::Error;
-use crate::grid::SparseBrickGrid;
+use crate::grid::{BrickLookup, DenseBrickLut, SparseBrickGrid};
 use crate::rans::{decode_rans4, encode_rans4, BinaryRansDecoder, BinaryRansEncoder};
 
 /// Four-byte wire magic (`"SVC1"`).
@@ -43,6 +43,9 @@ const SUPPORTED_FLAGS_MASK: u8 = SVC1_FLAG_COMPRESSED_RANS | SVC1_FLAG_HAS_METRI
 const CODEC_MODE_CTX_BRANS: u8 = 0x01;
 const STREAM_MODE_RAW: u8 = 0;
 const STREAM_MODE_RANS4: u8 = 1;
+
+const COL0: u64 = 0x0101_0101_0101_0101;
+const COL7: u64 = 0x8080_8080_8080_8080;
 
 /// Parsed 48-byte `SVC1` wire header.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -178,7 +181,7 @@ fn encode_svc1_inner(
         let mut buf = Vec::with_capacity(SVC1_HEADER_LEN + grid.brick_count() * 24 + metrics_extra);
         buf.extend_from_slice(&header);
         if brick_count > 0 {
-            encode_compressed_payload(grid.coords(), grid.bricks(), &mut buf);
+            encode_compressed_payload(grid, &mut buf);
         }
         buf
     } else {
@@ -344,20 +347,40 @@ pub fn decode_svc1_with_metrics(
         return Ok((grid, metrics));
     }
 
-    let (coords, bricks) = if hdr.is_compressed() {
-        decode_compressed_payload(payload, n)?
+    let grid = if hdr.is_compressed() {
+        let decoded = decode_compressed_payload(payload, n)?;
+        if decoded.occupied_voxels != hdr.occupied_voxels {
+            return Err(Error::OccupiedCountMismatch);
+        }
+        if decoded.bbox_bricks != hdr.bbox_bricks {
+            return Err(Error::InvalidBbox);
+        }
+        SparseBrickGrid::from_decoded_parts(
+            hdr.origin_xyz_m,
+            hdr.voxel_size_m,
+            decoded.coords,
+            decoded.bricks,
+            decoded.bbox_bricks,
+            decoded.occupied_voxels,
+            decoded.dense_lut,
+            decoded.lookup,
+        )
     } else {
-        decode_raw_payload(payload, n)?
+        let (coords, bricks) = decode_raw_payload(payload, n)?;
+        let grid = SparseBrickGrid::from_sorted_bricks(
+            hdr.origin_xyz_m,
+            hdr.voxel_size_m,
+            coords,
+            bricks,
+        )?;
+        if grid.occupied_voxels() != hdr.occupied_voxels {
+            return Err(Error::OccupiedCountMismatch);
+        }
+        if grid.bbox_bricks() != hdr.bbox_bricks {
+            return Err(Error::InvalidBbox);
+        }
+        grid
     };
-
-    let grid =
-        SparseBrickGrid::from_sorted_bricks(hdr.origin_xyz_m, hdr.voxel_size_m, coords, bricks)?;
-    if grid.occupied_voxels() != hdr.occupied_voxels {
-        return Err(Error::OccupiedCountMismatch);
-    }
-    if grid.bbox_bricks() != hdr.bbox_bricks {
-        return Err(Error::InvalidBbox);
-    }
 
     Ok((grid, metrics))
 }
@@ -492,6 +515,14 @@ fn decode_substream(
     }
 }
 
+#[inline(always)]
+const fn compute_below_adj_mask(prev_slice: u64) -> u64 {
+    ((prev_slice << 1) & !COL0)
+        | ((prev_slice >> 1) & !COL7)
+        | (prev_slice << 8)
+        | (prev_slice >> 8)
+}
+
 struct BrickBitModel {
     ctx_z: [u16; 2],
     ctx_v: [u16; 32],
@@ -504,7 +535,13 @@ impl BrickBitModel {
             let faces = (i & 1) + ((i >> 1) & 1) + ((i >> 2) & 1);
             let extra = ((i >> 3) & 1) + ((i >> 4) & 1);
             *slot = match faces {
-                0 => if extra == 0 { 160 } else { 520 },
+                0 => {
+                    if extra == 0 {
+                        160
+                    } else {
+                        520
+                    }
+                }
                 1 => 1400 + (extra as u16) * 250,
                 2 => 2600 + (extra as u16) * 250,
                 _ => 3650,
@@ -528,9 +565,334 @@ impl BrickBitModel {
         };
         *p = next as u16;
     }
+}
 
-    #[inline(always)]
-    fn voxel_ctx(
+fn encode_compressed_payload(grid: &SparseBrickGrid, out: &mut Vec<u8>) {
+    let coords = grid.coords();
+    let bricks = grid.bricks();
+
+    // 1. Delta-coded 48-bit Morton keys.
+    let mut coord_bytes = Vec::with_capacity(6 + coords.len() * 2);
+    let first_key = coords[0].morton_key();
+    coord_bytes.extend_from_slice(&first_key.to_le_bytes()[0..6]);
+    let mut prev_key = first_key;
+    for &c in &coords[1..] {
+        let k = c.morton_key();
+        let delta = k - prev_key;
+        encode_varint_u64(delta, &mut coord_bytes);
+        prev_key = k;
+    }
+
+    // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
+    // Morton monotonicity guarantees (x-1, y, z), (x, y-1, z), and (x, y, z-1) always precede c.
+    let mut model = BrickBitModel::new();
+    let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 256);
+    for (bi, brick) in bricks.iter().enumerate() {
+        let c = coords[bi];
+        let left_brick = c
+            .x
+            .checked_sub(1)
+            .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z));
+        let back_brick = c
+            .y
+            .checked_sub(1)
+            .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z));
+        let below_brick = c
+            .z
+            .checked_sub(1)
+            .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz));
+
+        let mut prev_slice = below_brick.map_or(0u64, |b| b.slices[7]);
+        let mut prev_z_ne = usize::from(prev_slice != 0);
+        for (z, &slice) in brick.slices.iter().enumerate() {
+            let z_ne = slice != 0;
+            let p_z = &mut model.ctx_z[prev_z_ne];
+            enc.push(z_ne, *p_z);
+            BrickBitModel::update(p_z, z_ne);
+            if !z_ne {
+                prev_slice = 0;
+                prev_z_ne = 0;
+                continue;
+            }
+            let left_slice = left_brick.map_or(0u64, |b| b.slices[z]);
+            let back_slice = back_brick.map_or(0u64, |b| b.slices[z]);
+
+            // Precompute all 5 context bitmasks for the entire 8x8 slice (0 branches in inner loop).
+            let left_col0 = (left_slice & COL7) >> 7;
+            let mut m0 = ((slice << 1) & !COL0) | left_col0;
+            let mut m1 = (slice << 8) | (back_slice >> 56);
+            let mut m2 = prev_slice;
+            let mut m3 = ((m1 << 1) & !COL0) | (left_col0 << 8);
+            let mut m4 = compute_below_adj_mask(prev_slice);
+            let mut s = slice;
+
+            for _ in 0..64 {
+                let bit = (s & 1) != 0;
+                let v_ctx = ((m0 & 1)
+                    | ((m1 & 1) << 1)
+                    | ((m2 & 1) << 2)
+                    | ((m3 & 1) << 3)
+                    | ((m4 & 1) << 4)) as usize;
+                let p_v = &mut model.ctx_v[v_ctx];
+                enc.push(bit, *p_v);
+                BrickBitModel::update(p_v, bit);
+                s >>= 1;
+                m0 >>= 1;
+                m1 >>= 1;
+                m2 >>= 1;
+                m3 >>= 1;
+                m4 >>= 1;
+            }
+            prev_slice = slice;
+            prev_z_ne = 1;
+        }
+    }
+    let mask_stream = enc.finish();
+
+    out.push(CODEC_MODE_CTX_BRANS);
+    encode_substream(&coord_bytes, out);
+    out.extend_from_slice(&(mask_stream.len() as u32).to_le_bytes());
+    out.extend_from_slice(&mask_stream);
+}
+
+struct DecodedCompressed {
+    coords: Vec<BrickCoord>,
+    bricks: Vec<Brick64>,
+    bbox_bricks: [i16; 6],
+    occupied_voxels: u32,
+    dense_lut: Option<DenseBrickLut>,
+    lookup: BrickLookup,
+}
+
+fn decode_compressed_payload(
+    payload: &[u8],
+    brick_count: usize,
+) -> Result<DecodedCompressed, Error> {
+    if payload.is_empty() {
+        return Err(Error::TruncatedInput);
+    }
+    let codec_mode = payload[0];
+    if codec_mode != CODEC_MODE_CTX_BRANS {
+        return Err(Error::CorruptCompressedStream("unknown codec mode"));
+    }
+
+    let mut pos = 1usize;
+    let max_coord_bytes = 6usize
+        .checked_add(
+            (brick_count - 1)
+                .checked_mul(7)
+                .ok_or(Error::AllocationLimitExceeded)?,
+        )
+        .ok_or(Error::AllocationLimitExceeded)?;
+    let coord_bytes = decode_substream(payload, &mut pos, max_coord_bytes)?;
+
+    let len_end = pos.checked_add(4).ok_or(Error::TruncatedInput)?;
+    if len_end > payload.len() {
+        return Err(Error::TruncatedInput);
+    }
+    let mask_len = u32::from_le_bytes(payload[pos..len_end].try_into().unwrap()) as usize;
+    pos = len_end;
+    let mask_end = pos.checked_add(mask_len).ok_or(Error::TruncatedInput)?;
+    if mask_end > payload.len() {
+        return Err(Error::TruncatedInput);
+    }
+    if mask_end < payload.len() {
+        return Err(Error::TrailingBytes);
+    }
+    let mask_stream = &payload[pos..mask_end];
+
+    // Reconstruct Morton-sorted brick coordinates and compute exact bbox in one pass.
+    if coord_bytes.len() < 6 {
+        return Err(Error::CorruptCompressedStream("coord stream truncated"));
+    }
+    let mut k0_arr = [0u8; 8];
+    k0_arr[0..6].copy_from_slice(&coord_bytes[0..6]);
+    let mut cur_key = u64::from_le_bytes(k0_arr);
+    if cur_key > MAX_MORTON_KEY {
+        return Err(Error::CorruptCompressedStream("morton key out of range"));
+    }
+
+    let mut coords = Vec::with_capacity(brick_count);
+    let c0 = BrickCoord::from_morton_key(cur_key);
+    let mut min_x = c0.x;
+    let mut min_y = c0.y;
+    let mut min_z = c0.z;
+    let mut max_x = c0.x;
+    let mut max_y = c0.y;
+    let mut max_z = c0.z;
+    coords.push(c0);
+
+    let mut cpos = 6usize;
+    for _ in 1..brick_count {
+        let delta = decode_varint_u64(&coord_bytes, &mut cpos)?;
+        if delta == 0 {
+            return Err(Error::UnsortedOrDuplicateBricks);
+        }
+        cur_key = cur_key
+            .checked_add(delta)
+            .ok_or(Error::CorruptCompressedStream("morton key overflow"))?;
+        if cur_key > MAX_MORTON_KEY {
+            return Err(Error::CorruptCompressedStream("morton key out of range"));
+        }
+        let c = BrickCoord::from_morton_key(cur_key);
+        if c.x < min_x {
+            min_x = c.x;
+        }
+        if c.y < min_y {
+            min_y = c.y;
+        }
+        if c.z < min_z {
+            min_z = c.z;
+        }
+        if c.x > max_x {
+            max_x = c.x;
+        }
+        if c.y > max_y {
+            max_y = c.y;
+        }
+        if c.z > max_z {
+            max_z = c.z;
+        }
+        coords.push(c);
+    }
+    if cpos != coord_bytes.len() {
+        return Err(Error::CorruptCompressedStream("coord stream trailing bytes"));
+    }
+
+    let bbox_bricks = [min_x, min_y, min_z, max_x, max_y, max_z];
+    let dense_lut = DenseBrickLut::try_from_bbox_and_coords(bbox_bricks, &coords);
+    let lookup = if dense_lut.is_some() {
+        BrickLookup::empty()
+    } else {
+        BrickLookup::from_coords(&coords)
+    };
+
+    // Reconstruct brick bitmasks via lockstep cross-brick Morton-causal binary rANS decoder.
+    let mut model = BrickBitModel::new();
+    let mut dec = BinaryRansDecoder::new(mask_stream)?;
+    let mut bricks: Vec<Brick64> = Vec::with_capacity(brick_count);
+    let mut occupied_voxels = 0u64;
+
+    for (bi, &c) in coords.iter().enumerate() {
+        let lookup_prior = |bx: i16, by: i16, bz: i16| -> Option<&Brick64> {
+            let idx = if let Some(ref d) = dense_lut {
+                d.get(bx, by, bz)?
+            } else {
+                lookup.get(bx, by, bz)?
+            } as usize;
+            if idx < bi {
+                Some(&bricks[idx])
+            } else {
+                None
+            }
+        };
+
+        let left_slices = c
+            .x
+            .checked_sub(1)
+            .and_then(|nx| lookup_prior(nx, c.y, c.z))
+            .map(|b| b.slices);
+        let back_slices = c
+            .y
+            .checked_sub(1)
+            .and_then(|ny| lookup_prior(c.x, ny, c.z))
+            .map(|b| b.slices);
+        let below_top = c
+            .z
+            .checked_sub(1)
+            .and_then(|nz| lookup_prior(c.x, c.y, nz))
+            .map_or(0u64, |b| b.slices[7]);
+
+        let mut brick = Brick64::EMPTY;
+        let mut prev_slice = below_top;
+        let mut prev_z_ne = usize::from(prev_slice != 0);
+        for (z, slice_slot) in brick.slices.iter_mut().enumerate() {
+            let p_z = &mut model.ctx_z[prev_z_ne];
+            let z_ne = dec.decode_bit(*p_z)?;
+            BrickBitModel::update(p_z, z_ne);
+            if !z_ne {
+                prev_slice = 0;
+                prev_z_ne = 0;
+                continue;
+            }
+            let left_slice = left_slices.map_or(0u64, |s| s[z]);
+            let back_slice = back_slices.map_or(0u64, |s| s[z]);
+            let below_adj_mask = compute_below_adj_mask(prev_slice);
+
+            let mut slice = 0u64;
+            let mut prev_row = (back_slice >> 56) as u8;
+            let mut prev_left_edge = 0u8;
+
+            for y in 0..8u32 {
+                let row_shift = y * 8;
+                let below_row = ((prev_slice >> row_shift) & 0xFF) as u8;
+                let below_adj_row = ((below_adj_mask >> row_shift) & 0xFF) as u8;
+                let left_edge = ((left_slice >> (row_shift + 7)) & 1) as u8;
+
+                // Peeled x = 0.
+                let v_ctx0 = usize::from(left_edge)
+                    | (usize::from(prev_row & 1) << 1)
+                    | (usize::from(below_row & 1) << 2)
+                    | (usize::from(prev_left_edge) << 3)
+                    | (usize::from(below_adj_row & 1) << 4);
+                let p_v0 = &mut model.ctx_v[v_ctx0];
+                let bit0 = dec.decode_bit(*p_v0)?;
+                BrickBitModel::update(p_v0, bit0);
+
+                let mut cur_row = u8::from(bit0);
+                let mut left_bit = usize::from(bit0);
+                let mut p_row = prev_row;
+                let mut b_row = below_row >> 1;
+                let mut ba_row = below_adj_row >> 1;
+
+                // Branch-free x = 1..8.
+                for x in 1..8u32 {
+                    let v_ctx = left_bit
+                        | usize::from(p_row & 2)
+                        | (usize::from(b_row & 1) << 2)
+                        | (usize::from(p_row & 1) << 3)
+                        | (usize::from(ba_row & 1) << 4);
+                    let p_v = &mut model.ctx_v[v_ctx];
+                    let bit = dec.decode_bit(*p_v)?;
+                    BrickBitModel::update(p_v, bit);
+                    left_bit = usize::from(bit);
+                    cur_row |= u8::from(bit) << x;
+                    p_row >>= 1;
+                    b_row >>= 1;
+                    ba_row >>= 1;
+                }
+
+                slice |= u64::from(cur_row) << row_shift;
+                prev_row = cur_row;
+                prev_left_edge = left_edge;
+            }
+            occupied_voxels += u64::from(slice.count_ones());
+            *slice_slot = slice;
+            prev_slice = slice;
+            prev_z_ne = 1;
+        }
+        bricks.push(brick);
+    }
+
+    dec.finish()?;
+    let occupied_voxels =
+        u32::try_from(occupied_voxels).map_err(|_| Error::AllocationLimitExceeded)?;
+
+    Ok(DecodedCompressed {
+        coords,
+        bricks,
+        bbox_bricks,
+        occupied_voxels,
+        dense_lut,
+        lookup,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_voxel_ctx(
         cur_slice: u64,
         prev_slice: u64,
         left_slice: u64,
@@ -567,211 +929,124 @@ impl BrickBitModel {
         );
         left | (back << 1) | (below << 2) | (diag_xy << 3) | (below_adj << 4)
     }
-}
 
-#[inline]
-fn find_prior_brick<'a>(
-    coords: &[BrickCoord],
-    bricks: &'a [Brick64],
-    limit: usize,
-    target: BrickCoord,
-) -> Option<&'a Brick64> {
-    let key = target.morton_key();
-    let idx = coords[..limit]
-        .binary_search_by_key(&key, |c| c.morton_key())
-        .ok()?;
-    Some(&bricks[idx])
-}
+    #[test]
+    fn swar_encode_and_decode_contexts_match_v010_bit_exact() {
+        let mut state = 0xCAFE_BABE_DEAD_BEEFu64;
+        let mut next_u64 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
 
-fn encode_compressed_payload(coords: &[BrickCoord], bricks: &[Brick64], out: &mut Vec<u8>) {
-    // 1. Delta-coded 48-bit Morton keys.
-    let mut coord_bytes = Vec::with_capacity(6 + coords.len() * 2);
-    let first_key = coords[0].morton_key();
-    coord_bytes.extend_from_slice(&first_key.to_le_bytes()[0..6]);
-    let mut prev_key = first_key;
-    for &c in &coords[1..] {
-        let k = c.morton_key();
-        let delta = k - prev_key;
-        encode_varint_u64(delta, &mut coord_bytes);
-        prev_key = k;
-    }
+        for _ in 0..64 {
+            let slice = next_u64();
+            let prev_slice = next_u64();
+            let left_slice = next_u64();
+            let back_slice = next_u64();
 
-    // 2. Z-slice skip + cross-brick Morton-causal 32-context 3D-neighbor binary rANS.
-    let mut model = BrickBitModel::new();
-    let mut enc = BinaryRansEncoder::with_capacity(bricks.len() * 256);
-    for (bi, brick) in bricks.iter().enumerate() {
-        let c = coords[bi];
-        let left_brick = c
-            .x
-            .checked_sub(1)
-            .and_then(|nx| find_prior_brick(coords, bricks, bi, BrickCoord::new(nx, c.y, c.z)));
-        let back_brick = c
-            .y
-            .checked_sub(1)
-            .and_then(|ny| find_prior_brick(coords, bricks, bi, BrickCoord::new(c.x, ny, c.z)));
-        let below_brick = c
-            .z
-            .checked_sub(1)
-            .and_then(|nz| find_prior_brick(coords, bricks, bi, BrickCoord::new(c.x, c.y, nz)));
+            // Verify encode SWAR bitmasks across all 64 positions.
+            let left_col0 = (left_slice & COL7) >> 7;
+            let m0 = ((slice << 1) & !COL0) | left_col0;
+            let m1 = (slice << 8) | (back_slice >> 56);
+            let m2 = prev_slice;
+            let m3 = ((m1 << 1) & !COL0) | (left_col0 << 8);
+            let m4 = compute_below_adj_mask(prev_slice);
 
-        let mut prev_slice = below_brick.map_or(0u64, |b| b.slices[7]);
-        let mut prev_z_ne = usize::from(prev_slice != 0);
-        for (z, &slice) in brick.slices.iter().enumerate() {
-            let z_ne = slice != 0;
-            let p_z = &mut model.ctx_z[prev_z_ne];
-            enc.push(z_ne, *p_z);
-            BrickBitModel::update(p_z, z_ne);
-            if !z_ne {
-                prev_slice = 0;
-                prev_z_ne = 0;
-                continue;
-            }
-            let left_slice = left_brick.map_or(0u64, |b| b.slices[z]);
-            let back_slice = back_brick.map_or(0u64, |b| b.slices[z]);
             for y in 0..8u32 {
-                let row = ((slice >> (y * 8)) & 0xFF) as u8;
                 for x in 0..8u32 {
-                    let bit = ((row >> x) & 1) != 0;
-                    let v_ctx =
-                        BrickBitModel::voxel_ctx(slice, prev_slice, left_slice, back_slice, x, y);
-                    let p_v = &mut model.ctx_v[v_ctx];
-                    enc.push(bit, *p_v);
-                    BrickBitModel::update(p_v, bit);
+                    let bit_idx = y * 8 + x;
+                    let swar_ctx = (((m0 >> bit_idx) & 1)
+                        | (((m1 >> bit_idx) & 1) << 1)
+                        | (((m2 >> bit_idx) & 1) << 2)
+                        | (((m3 >> bit_idx) & 1) << 3)
+                        | (((m4 >> bit_idx) & 1) << 4)) as usize;
+                    assert_eq!(
+                        swar_ctx,
+                        naive_voxel_ctx(slice, prev_slice, left_slice, back_slice, x, y),
+                        "encode mismatch at ({x}, {y})"
+                    );
                 }
             }
-            prev_slice = slice;
-            prev_z_ne = 1;
-        }
-    }
-    let mask_stream = enc.finish();
 
-    out.push(CODEC_MODE_CTX_BRANS);
-    encode_substream(&coord_bytes, out);
-    out.extend_from_slice(&(mask_stream.len() as u32).to_le_bytes());
-    out.extend_from_slice(&mask_stream);
-}
+            // Verify peeled decode context across all 64 positions.
+            let below_adj_mask = compute_below_adj_mask(prev_slice);
+            let mut prev_row = (back_slice >> 56) as u8;
+            let mut prev_left_edge = 0u8;
+            let mut partial_slice = 0u64;
 
-fn decode_compressed_payload(
-    payload: &[u8],
-    brick_count: usize,
-) -> Result<(Vec<BrickCoord>, Vec<Brick64>), Error> {
-    if payload.is_empty() {
-        return Err(Error::TruncatedInput);
-    }
-    let codec_mode = payload[0];
-    if codec_mode != CODEC_MODE_CTX_BRANS {
-        return Err(Error::CorruptCompressedStream("unknown codec mode"));
-    }
-
-    let mut pos = 1usize;
-    let max_coord_bytes = 6usize
-        .checked_add((brick_count - 1).checked_mul(7).ok_or(Error::AllocationLimitExceeded)?)
-        .ok_or(Error::AllocationLimitExceeded)?;
-    let coord_bytes = decode_substream(payload, &mut pos, max_coord_bytes)?;
-
-    let len_end = pos.checked_add(4).ok_or(Error::TruncatedInput)?;
-    if len_end > payload.len() {
-        return Err(Error::TruncatedInput);
-    }
-    let mask_len = u32::from_le_bytes(payload[pos..len_end].try_into().unwrap()) as usize;
-    pos = len_end;
-    let mask_end = pos.checked_add(mask_len).ok_or(Error::TruncatedInput)?;
-    if mask_end > payload.len() {
-        return Err(Error::TruncatedInput);
-    }
-    if mask_end < payload.len() {
-        return Err(Error::TrailingBytes);
-    }
-    let mask_stream = &payload[pos..mask_end];
-
-    // Reconstruct Morton-sorted brick coordinates.
-    if coord_bytes.len() < 6 {
-        return Err(Error::CorruptCompressedStream("coord stream truncated"));
-    }
-    let mut k0_arr = [0u8; 8];
-    k0_arr[0..6].copy_from_slice(&coord_bytes[0..6]);
-    let mut cur_key = u64::from_le_bytes(k0_arr);
-    if cur_key > MAX_MORTON_KEY {
-        return Err(Error::CorruptCompressedStream("morton key out of range"));
-    }
-
-    let mut coords = Vec::with_capacity(brick_count);
-    coords.push(BrickCoord::from_morton_key(cur_key));
-    let mut cpos = 6usize;
-    for _ in 1..brick_count {
-        let delta = decode_varint_u64(&coord_bytes, &mut cpos)?;
-        if delta == 0 {
-            return Err(Error::UnsortedOrDuplicateBricks);
-        }
-        cur_key = cur_key
-            .checked_add(delta)
-            .ok_or(Error::CorruptCompressedStream("morton key overflow"))?;
-        if cur_key > MAX_MORTON_KEY {
-            return Err(Error::CorruptCompressedStream("morton key out of range"));
-        }
-        coords.push(BrickCoord::from_morton_key(cur_key));
-    }
-    if cpos != coord_bytes.len() {
-        return Err(Error::CorruptCompressedStream("coord stream trailing bytes"));
-    }
-
-    // Reconstruct brick bitmasks via lockstep cross-brick Morton-causal binary rANS decoder.
-    let mut model = BrickBitModel::new();
-    let mut dec = BinaryRansDecoder::new(mask_stream)?;
-    let mut bricks = Vec::with_capacity(brick_count);
-
-    for bi in 0..brick_count {
-        let c = coords[bi];
-        let left_slices = c
-            .x
-            .checked_sub(1)
-            .and_then(|nx| find_prior_brick(&coords, &bricks, bi, BrickCoord::new(nx, c.y, c.z)))
-            .map(|b| b.slices);
-        let back_slices = c
-            .y
-            .checked_sub(1)
-            .and_then(|ny| find_prior_brick(&coords, &bricks, bi, BrickCoord::new(c.x, ny, c.z)))
-            .map(|b| b.slices);
-        let below_top = c
-            .z
-            .checked_sub(1)
-            .and_then(|nz| find_prior_brick(&coords, &bricks, bi, BrickCoord::new(c.x, c.y, nz)))
-            .map_or(0u64, |b| b.slices[7]);
-
-        let mut brick = Brick64::EMPTY;
-        let mut prev_slice = below_top;
-        let mut prev_z_ne = usize::from(prev_slice != 0);
-        for (z, slice_slot) in brick.slices.iter_mut().enumerate() {
-            let p_z = &mut model.ctx_z[prev_z_ne];
-            let z_ne = dec.decode_bit(*p_z)?;
-            BrickBitModel::update(p_z, z_ne);
-            if !z_ne {
-                prev_slice = 0;
-                prev_z_ne = 0;
-                continue;
-            }
-            let left_slice = left_slices.map_or(0u64, |s| s[z]);
-            let back_slice = back_slices.map_or(0u64, |s| s[z]);
-            let mut slice = 0u64;
             for y in 0..8u32 {
-                for x in 0..8u32 {
-                    let v_ctx =
-                        BrickBitModel::voxel_ctx(slice, prev_slice, left_slice, back_slice, x, y);
-                    let p_v = &mut model.ctx_v[v_ctx];
-                    let bit = dec.decode_bit(*p_v)?;
-                    BrickBitModel::update(p_v, bit);
+                let row_shift = y * 8;
+                let below_row = ((prev_slice >> row_shift) & 0xFF) as u8;
+                let below_adj_row = ((below_adj_mask >> row_shift) & 0xFF) as u8;
+                let left_edge = ((left_slice >> (row_shift + 7)) & 1) as u8;
+
+                let v_ctx0 = usize::from(left_edge)
+                    | (usize::from(prev_row & 1) << 1)
+                    | (usize::from(below_row & 1) << 2)
+                    | (usize::from(prev_left_edge) << 3)
+                    | (usize::from(below_adj_row & 1) << 4);
+                assert_eq!(
+                    v_ctx0,
+                    naive_voxel_ctx(partial_slice, prev_slice, left_slice, back_slice, 0, y),
+                    "decode mismatch at (0, {y})"
+                );
+                let bit0 = ((slice >> row_shift) & 1) != 0;
+                let mut cur_row = u8::from(bit0);
+                if bit0 {
+                    partial_slice |= 1u64 << row_shift;
+                }
+                let mut left_bit = usize::from(bit0);
+                let mut p_row = prev_row;
+                let mut b_row = below_row >> 1;
+                let mut ba_row = below_adj_row >> 1;
+
+                for x in 1..8u32 {
+                    let v_ctx = left_bit
+                        | usize::from(p_row & 2)
+                        | (usize::from(b_row & 1) << 2)
+                        | (usize::from(p_row & 1) << 3)
+                        | (usize::from(ba_row & 1) << 4);
+                    assert_eq!(
+                        v_ctx,
+                        naive_voxel_ctx(partial_slice, prev_slice, left_slice, back_slice, x, y),
+                        "decode mismatch at ({x}, {y})"
+                    );
+                    let bit = ((slice >> (row_shift + x)) & 1) != 0;
+                    left_bit = usize::from(bit);
+                    cur_row |= u8::from(bit) << x;
                     if bit {
-                        slice |= 1u64 << (y * 8 + x);
+                        partial_slice |= 1u64 << (row_shift + x);
                     }
+                    p_row >>= 1;
+                    b_row >>= 1;
+                    ba_row >>= 1;
                 }
+                prev_row = cur_row;
+                prev_left_edge = left_edge;
             }
-            *slice_slot = slice;
-            prev_slice = slice;
-            prev_z_ne = 1;
+            assert_eq!(partial_slice, slice);
         }
-        bricks.push(brick);
     }
 
-    dec.finish()?;
-    Ok((coords, bricks))
+    #[test]
+    fn svc1_compressed_roundtrip_sparse_hash_and_negative_coords() {
+        let voxels = [
+            [-800, -800, -800],
+            [-792, -800, -800],
+            [-800, -792, -800],
+            [-800, -800, -792],
+            [0, 0, 0],
+            [8, 0, 0],
+            [0, 8, 0],
+            [0, 0, 8],
+            [800, 800, 800],
+        ];
+        let grid = SparseBrickGrid::from_voxels(&voxels, [0.0, 0.0, 0.0], 0.05).unwrap();
+        assert!(grid.dense_lut().is_none());
+        let wire = encode_svc1(&grid, true).unwrap();
+        let dec = decode_svc1(&wire).unwrap();
+        assert_eq!(dec, grid);
+    }
 }
