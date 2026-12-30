@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-voxelcrown-core",
+    "crates/sub-voxelcrown-cli",
+    "crates/sub-voxelcrown-ffi",
+    "crates/sub-voxelcrown-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubVoxelCrown"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubVoxelCrown contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

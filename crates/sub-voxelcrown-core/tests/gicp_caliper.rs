@@ -1,0 +1,457 @@
+//! Integration tests for Fast GICP registration and cylindrical trunk caliper estimation
+//! (`arxiv:2507.01912`).
+
+use core::f32::consts::{PI, TAU};
+
+use sub_voxelcrown_core::gicp::{
+    align_gicp, extract_trunk_band, fit_trunk_caliper, GicpConfig, Se3Transform,
+    DEFAULT_TRUNK_Z_MAX_OFFSET_M, DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+};
+use sub_voxelcrown_core::synth::{generate_trunk_cloud, SplitMix64, SyntheticTrunkConfig};
+use sub_voxelcrown_core::Error;
+
+/// Build a rigid `SE(3)` transform applying ZYX Euler angles (degrees) around `pivot`
+/// followed by translation `t` (metres): `p -> R * (p - pivot) + pivot + t`.
+fn se3_around_pivot_deg(
+    pivot: [f32; 3],
+    roll_deg: f32,
+    pitch_deg: f32,
+    yaw_deg: f32,
+    t: [f32; 3],
+) -> Se3Transform {
+    let base = se3_from_euler_deg(roll_deg, pitch_deg, yaw_deg, [0.0, 0.0, 0.0]);
+    let rp = base.transform_point(pivot);
+    Se3Transform {
+        rotation: base.rotation,
+        translation: [
+            pivot[0] - rp[0] + t[0],
+            pivot[1] - rp[1] + t[1],
+            pivot[2] - rp[2] + t[2],
+        ],
+        rmse_m: 0.0,
+        iterations: 0,
+        converged: true,
+    }
+}
+
+/// Build a rigid `SE(3)` transform from ZYX Euler angles (in degrees) and translation (in metres).
+fn se3_from_euler_deg(roll_deg: f32, pitch_deg: f32, yaw_deg: f32, t: [f32; 3]) -> Se3Transform {
+    let rx = roll_deg.to_radians();
+    let ry = pitch_deg.to_radians();
+    let rz = yaw_deg.to_radians();
+
+    let (sx, cx) = (rx.sin(), rx.cos());
+    let (sy, cy) = (ry.sin(), ry.cos());
+    let (sz, cz) = (rz.sin(), rz.cos());
+
+    // R = Rz(yaw) * Ry(pitch) * Rx(roll)
+    let r = [
+        [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
+        [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
+        [-sy, cy * sx, cy * cx],
+    ];
+    Se3Transform {
+        rotation: r,
+        translation: t,
+        rmse_m: 0.0,
+        iterations: 0,
+        converged: true,
+    }
+}
+
+/// Assert `R^T R = I` and `det(R) = +1` within tolerance.
+fn assert_valid_so3(r: &[[f32; 3]; 3]) {
+    for i in 0..3 {
+        for j in 0..3 {
+            let dot = r[0][i] * r[0][j] + r[1][i] * r[1][j] + r[2][i] * r[2][j];
+            let expected = if i == j { 1.0 } else { 0.0 };
+            assert!(
+                (dot - expected).abs() < 1e-5,
+                "R^T R [{i}][{j}] = {dot}, expected {expected}"
+            );
+        }
+    }
+    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    assert!((det - 1.0).abs() < 1e-5, "det(R) = {det}, expected +1.0");
+}
+
+/// Geodesic rotation angle error in degrees between two `3x3` rotation matrices.
+fn rotation_error_deg(r_est: &[[f32; 3]; 3], r_true: &[[f32; 3]; 3]) -> f32 {
+    // trace(R_est^T * R_true)
+    let mut tr = 0.0f32;
+    for i in 0..3 {
+        for k in 0..3 {
+            tr += r_est[k][i] * r_true[k][i];
+        }
+    }
+    let cos_angle = ((tr - 1.0) * 0.5).clamp(-1.0, 1.0);
+    cos_angle.acos().to_degrees()
+}
+
+/// Generate a realistic tree stem scan with ground collar, cylindrical trunk (`0.15..0.90 m`),
+/// and a primary lower scaffold stub so all 6 DOF are geometrically observable.
+fn generate_stem_with_collar_and_fork(
+    seed: u64,
+    diameter_m: f32,
+    center_xy: [f32; 2],
+    arc_start_rad: f32,
+    arc_span_rad: f32,
+    noise_m: f32,
+) -> Vec<[f32; 3]> {
+    let mut rng = SplitMix64::new(seed);
+    let mut pts = generate_trunk_cloud(&SyntheticTrunkConfig {
+        seed,
+        diameter_m,
+        z_min_m: 0.05,
+        z_max_m: 1.00,
+        center_xy_m: center_xy,
+        point_count: 900,
+        range_noise_m: noise_m,
+        arc_start_rad,
+        arc_span_rad,
+        outlier_count: 0,
+    });
+
+    // Ground collar ring around base (z ≈ 0.0 m) locking Z translation and roll/pitch.
+    let r_trunk = 0.5 * diameter_m;
+    for _ in 0..220 {
+        let theta = rng.next_f32() * TAU;
+        let rad = r_trunk + 0.03 + rng.next_f32() * 0.25;
+        let z = rng.next_signed_f32() * noise_m;
+        pts.push([
+            center_xy[0] + rad * theta.cos(),
+            center_xy[1] + rad * theta.sin(),
+            z,
+        ]);
+    }
+
+    // Asymmetric primary scaffold fork stubs near z = 1.00..1.45 m locking yaw around Z.
+    for _ in 0..240 {
+        let s = rng.next_f32() * 0.45;
+        let phi = rng.next_f32() * TAU;
+        let br = 0.025 + rng.next_signed_f32() * noise_m;
+        let bx = center_xy[0] + s * 0.78 + br * 0.3 * phi.cos();
+        let by = center_xy[1] + s * 0.22 + br * phi.sin();
+        let bz = 1.00 + s * 0.58 + br * 0.8 * phi.cos();
+        pts.push([bx, by, bz]);
+    }
+    for _ in 0..200 {
+        let s = rng.next_f32() * 0.40;
+        let phi = rng.next_f32() * TAU;
+        let br = 0.022 + rng.next_signed_f32() * noise_m;
+        let bx = center_xy[0] - s * 0.35 + br * phi.sin();
+        let by = center_xy[1] + s * 0.72 + br * 0.3 * phi.cos();
+        let bz = 1.05 + s * 0.60 + br * 0.8 * phi.cos();
+        pts.push([bx, by, bz]);
+    }
+
+    pts
+}
+
+#[test]
+fn trunk_band_extraction_filters_z_radius_and_non_finite() {
+    let pts = vec![
+        [0.0, 0.0, 0.10],         // below z_min
+        [0.02, 0.01, 0.20],       // inside
+        [0.04, -0.03, 0.55],      // inside
+        [0.50, 0.0, 0.50],        // outside max_radius
+        [0.01, 0.01, 0.95],       // above z_max
+        [f32::NAN, 0.0, 0.40],    // non-finite
+        [0.0, f32::INFINITY, 0.5],// non-finite
+    ];
+    let band = extract_trunk_band(
+        &pts,
+        DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+        DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+        Some([0.0, 0.0]),
+        Some(0.20),
+    );
+    assert_eq!(band.len(), 2);
+    assert_eq!(band[0], [0.02, 0.01, 0.20]);
+    assert_eq!(band[1], [0.04, -0.03, 0.55]);
+}
+
+#[test]
+fn se3_transform_invariants_and_asymmetric_landmarks() {
+    // Explicit right-handed Z-up verification on >= 3 asymmetric landmarks.
+    let tf = se3_from_euler_deg(4.0, -3.5, 5.0, [0.15, -0.12, 0.14]);
+    assert_valid_so3(&tf.rotation);
+
+    let inv = tf.inverse();
+    assert_valid_so3(&inv.rotation);
+
+    let landmarks = [
+        [1.0f32, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 3.0],
+        [0.35, -0.70, 1.25],
+    ];
+    for p in landmarks {
+        let q = tf.transform_point(p);
+        let back = inv.transform_point(q);
+        for a in 0..3 {
+            assert!(
+                (back[a] - p[a]).abs() < 1e-5,
+                "round-trip mismatch axis {a}: got {}, expected {}",
+                back[a],
+                p[a]
+            );
+        }
+    }
+
+    let comp = tf.compose(&inv);
+    assert_valid_so3(&comp.rotation);
+    for &t in &comp.translation {
+        assert!(t.abs() < 1e-5);
+    }
+}
+
+#[test]
+fn fast_gicp_aligns_misaligned_half_scans_within_3mm() {
+    // Dual-sided overlapping half-scans (220 deg each) with ±3 mm range noise
+    // and full 6-DOF misalignment up to ±0.15 m translation and ±5 deg rotation.
+    let cases = [
+        (0.06f32, 4.5f32, -3.5f32, 5.0f32, [0.14f32, -0.12, 0.13], 101u64),
+        (0.12f32, -5.0f32, 4.0f32, -4.5f32, [-0.15f32, 0.11, -0.14], 202u64),
+        (0.18f32, 3.0f32, 5.0f32, 4.0f32, [0.10f32, 0.15, -0.11], 303u64),
+    ];
+
+    let cfg = GicpConfig::default();
+
+    for &(diam, roll, pitch, yaw, trans, seed) in &cases {
+        let center = [2.4f32, -1.7f32];
+        // Dormant 360-deg reference trunk + misaligned 220-deg leafed partial pass (arxiv:2507.01912)
+        let dst = generate_stem_with_collar_and_fork(seed, diam, center, 0.0, TAU, 0.003);
+        let src_aligned = generate_stem_with_collar_and_fork(
+            seed ^ 0xDEAD_BEEF,
+            diam,
+            center,
+            120.0f32.to_radians(),
+            220.0f32.to_radians(),
+            0.003,
+        );
+
+        // Perturb src by T_misalign around the trunk anchor; true alignment src_perturbed -> dst
+        // is T_misalign.inverse().
+        let anchor = [center[0], center[1], 0.50];
+        let t_misalign = se3_around_pivot_deg(anchor, roll, pitch, yaw, trans);
+        let t_true = t_misalign.inverse();
+        let src_perturbed: Vec<[f32; 3]> = src_aligned
+            .iter()
+            .map(|&p| t_misalign.transform_point(p))
+            .collect();
+
+        let est = align_gicp(&src_perturbed, &dst, &cfg).expect("GICP should converge");
+        assert_valid_so3(&est.rotation);
+        assert!(
+            est.iterations <= cfg.max_iterations,
+            "exceeded max_iterations: {}",
+            est.iterations
+        );
+
+        // Measure rigid translation error at the trunk anchor (rotation + translation combined)
+        // and pure rotation error.
+        let anchor_perturbed = t_misalign.transform_point(anchor);
+        let anchor_recovered = est.transform_point(anchor_perturbed);
+        let dx = anchor_recovered[0] - anchor[0];
+        let dy = anchor_recovered[1] - anchor[1];
+        let dz = anchor_recovered[2] - anchor[2];
+        let err_m = (dx * dx + dy * dy + dz * dz).sqrt();
+        let rot_err = rotation_error_deg(&est.rotation, &t_true.rotation);
+
+        assert!(
+            err_m < 0.003,
+            "diam={diam}m: trunk anchor alignment error = {:.4} m (>= 3 mm), rot_err = {:.3} deg, iters={}",
+            err_m,
+            rot_err,
+            est.iterations
+        );
+        assert!(
+            rot_err < 1.0,
+            "diam={diam}m: rotation error = {:.3} deg (>= 1.0 deg)",
+            rot_err
+        );
+    }
+}
+
+#[test]
+fn trunk_caliper_accuracy_across_diameter_range_with_outliers() {
+    // arxiv:2507.01912 target: <= 5.5 mm RMSE across 0.06 m ..= 0.18 m trunks
+    // with ±3 mm deterministic range noise and foliage/twig outliers.
+    let diameters = [0.06f32, 0.08, 0.10, 0.12, 0.14, 0.16, 0.18];
+    let mut sq_err_sum = 0.0f64;
+
+    for (i, &true_d) in diameters.iter().enumerate() {
+        let seed = 0xC411_0000_u64 + (i as u64) * 97;
+        let center = [1.25 - 0.3 * (i as f32), -0.80 + 0.25 * (i as f32)];
+
+        // Two overlapping half-scans merged + 25% stray foliage outliers.
+        let mut pts = generate_trunk_cloud(&SyntheticTrunkConfig {
+            seed,
+            diameter_m: true_d,
+            z_min_m: DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+            z_max_m: DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+            center_xy_m: center,
+            point_count: 900,
+            range_noise_m: 0.003,
+            arc_start_rad: 0.0,
+            arc_span_rad: PI * 1.15,
+            outlier_count: 200,
+        });
+        let pass2 = generate_trunk_cloud(&SyntheticTrunkConfig {
+            seed: seed ^ 0x55AA_33CC,
+            diameter_m: true_d,
+            z_min_m: DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+            z_max_m: DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+            center_xy_m: center,
+            point_count: 900,
+            range_noise_m: 0.003,
+            arc_start_rad: PI * 0.90,
+            arc_span_rad: PI * 1.15,
+            outlier_count: 200,
+        });
+        pts.extend_from_slice(&pass2);
+
+        let est = fit_trunk_caliper(&pts, DEFAULT_TRUNK_Z_MIN_OFFSET_M, DEFAULT_TRUNK_Z_MAX_OFFSET_M)
+            .expect("caliper fit should succeed");
+
+        assert!(
+            est.valid_slices >= 10,
+            "diam={true_d}m: expected >= 10 valid slices, got {}",
+            est.valid_slices
+        );
+        let err = (est.caliper_m - true_d) as f64;
+        sq_err_sum += err * err;
+
+        assert!(
+            err.abs() <= 0.0055,
+            "diam={true_d}m: estimated {:.5}m (error {:.2}mm > 5.5mm), rmse={:.4}m",
+            est.caliper_m,
+            err.abs() * 1000.0,
+            est.caliper_rmse_m
+        );
+        assert!(
+            est.caliper_rmse_m <= 0.0055,
+            "diam={true_d}m: radial residual RMSE {:.4}m > 0.0055m",
+            est.caliper_rmse_m
+        );
+
+        let center_err = ((est.center_xy_m[0] - center[0]).powi(2)
+            + (est.center_xy_m[1] - center[1]).powi(2))
+        .sqrt();
+        assert!(
+            center_err <= 0.004,
+            "diam={true_d}m: center error {:.4}m > 4mm",
+            center_err
+        );
+    }
+
+    let overall_rmse = (sq_err_sum / (diameters.len() as f64)).sqrt();
+    assert!(
+        overall_rmse <= 0.0055,
+        "overall caliper RMSE across 0.06..0.18m = {:.5}m (> 0.0055m)",
+        overall_rmse
+    );
+}
+
+#[test]
+fn gicp_then_caliper_end_to_end_fusion() {
+    // End-to-end dual-pass registration + trunk caliper estimation with outliers.
+    let true_diam = 0.115f32;
+    let center = [0.6f32, -0.4f32];
+    let dormant = generate_stem_with_collar_and_fork(7001, true_diam, center, 0.0, TAU, 0.003);
+    let leafed_aligned = generate_stem_with_collar_and_fork(
+        7002,
+        true_diam,
+        center,
+        150.0f32.to_radians(),
+        220.0f32.to_radians(),
+        0.003,
+    );
+
+    let anchor = [center[0], center[1], 0.50];
+    let misalign = se3_around_pivot_deg(anchor, -4.0, 3.5, -5.0, [0.13, -0.14, 0.12]);
+    let leafed_raw: Vec<[f32; 3]> = leafed_aligned
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
+
+    let tf = align_gicp(&leafed_raw, &dormant, &GicpConfig::default())
+        .expect("end-to-end GICP should converge");
+    assert_valid_so3(&tf.rotation);
+    let recovered = tf.transform_point(misalign.transform_point(anchor));
+    let align_err = ((recovered[0] - anchor[0]).powi(2)
+        + (recovered[1] - anchor[1]).powi(2)
+        + (recovered[2] - anchor[2]).powi(2))
+    .sqrt();
+    assert!(
+        align_err < 0.003,
+        "end-to-end GICP alignment error {:.4}m >= 3mm",
+        align_err
+    );
+
+    // Fuse aligned leafed scan with dormant reference + add foliage outliers.
+    let mut fused = dormant;
+    fused.extend(leafed_raw.iter().map(|&p| tf.transform_point(p)));
+    let mut rng = SplitMix64::new(7003);
+    for _ in 0..250 {
+        let th = rng.next_f32() * TAU;
+        let rad = 0.15 + rng.next_f32() * 0.30;
+        let z = 0.15 + rng.next_f32() * 0.75;
+        fused.push([center[0] + rad * th.cos(), center[1] + rad * th.sin(), z]);
+    }
+
+    let est = fit_trunk_caliper(
+        &fused,
+        DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+        DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+    )
+    .expect("fused caliper fit should succeed");
+
+    assert!(
+        (est.caliper_m - true_diam).abs() <= 0.0055,
+        "fused caliper {:.5}m vs true {:.5}m (err {:.2}mm)",
+        est.caliper_m,
+        true_diam,
+        (est.caliper_m - true_diam).abs() * 1000.0
+    );
+    assert!(est.caliper_rmse_m <= 0.0055);
+}
+
+#[test]
+fn handles_sparse_and_degenerate_inputs_cleanly() {
+    let cfg = GicpConfig::default();
+    assert_eq!(align_gicp(&[], &[[0.0, 0.0, 0.0]; 3], &cfg), Err(Error::EmptyPointCloud));
+    assert_eq!(
+        align_gicp(&[[0.0, 0.0, 0.0]; 2], &[[0.0, 0.0, 0.0]; 3], &cfg),
+        Err(Error::InsufficientPoints)
+    );
+    assert_eq!(
+        align_gicp(
+            &[[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &cfg
+        ),
+        Err(Error::NonFinitePoint)
+    );
+
+    assert_eq!(fit_trunk_caliper(&[], 0.15, 0.90), Err(Error::EmptyPointCloud));
+    assert_eq!(
+        fit_trunk_caliper(&[[0.0, 0.0, 0.5]; 4], 0.15, 0.90),
+        Err(Error::InsufficientPoints)
+    );
+    assert!(matches!(
+        fit_trunk_caliper(&[[0.0, 0.0, 0.5]; 10], 0.90, 0.15),
+        Err(Error::InvalidParameter(_))
+    ));
+    // Strictly collinear points should be rejected as degenerate geometry.
+    let collinear: Vec<[f32; 3]> = (0..30)
+        .map(|i| [(i as f32) * 0.01, 0.0, 0.20 + ((i % 3) as f32) * 0.01])
+        .collect();
+    assert_eq!(
+        fit_trunk_caliper(&collinear, 0.15, 0.90),
+        Err(Error::DegenerateGeometry)
+    );
+}

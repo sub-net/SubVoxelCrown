@@ -1,0 +1,1054 @@
+//! `sub-voxelcrown` CLI: voxelize, metrics, caliper, raycast, spray-map, bench.
+
+use std::env;
+use std::f32::consts::{PI, TAU};
+use std::fs;
+use std::hint::black_box;
+use std::io::{self, Write};
+use std::process;
+use std::time::Instant;
+
+use sub_voxelcrown_core::synth::{
+    generate_tree_point_cloud, generate_trunk_cloud, SplitMix64, SyntheticTreeConfig,
+    SyntheticTrunkConfig,
+};
+use sub_voxelcrown_core::{
+    adaptive_voxel_size, align_gicp, compute_canopy_metrics, compute_spray_map, compute_svf,
+    decode_svc1, encode_svc1, extract_trunk_band, fit_trunk_caliper, raycast_dda, GicpConfig,
+    Se3Transform, SparseBrickGrid, SprayMapConfig, TreeSprayInput, BRICK_BYTES,
+};
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        print_usage();
+        process::exit(2);
+    };
+    let rest: Vec<String> = args.collect();
+    let result = match cmd.as_str() {
+        "voxelize" => cmd_voxelize(&rest),
+        "metrics" => cmd_metrics(&rest),
+        "caliper" => cmd_caliper(&rest),
+        "raycast" => cmd_raycast(&rest),
+        "spray-map" => cmd_spray_map(&rest),
+        "bench" => cmd_bench(&rest),
+        "-V" | "--version" | "version" => {
+            println!("sub-voxelcrown {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!("unknown subcommand '{other}' (run --help)")),
+    };
+    if let Err(e) = result {
+        let _ = writeln!(io::stderr(), "sub-voxelcrown: {e}");
+        process::exit(1);
+    }
+}
+
+fn print_usage() {
+    println!(
+        "sub-voxelcrown {} - sparse 8x8x8 bitmask canopy voxelizer & forestry LiDAR CLI
+
+USAGE:
+  sub-voxelcrown voxelize  [--input <xyz|csv> | --synthetic] [--output <out.svc1>] [--voxel-size <m>] [--compressed] [--json]
+  sub-voxelcrown metrics   [--input <xyz|csv> | --synthetic] [--voxel-size <m>] [--json]
+  sub-voxelcrown caliper   [--input <xyz|csv> | --dormant <path> --leafed <path> | --synthetic] [--z-min <m>] [--z-max <m>] [--json]
+  sub-voxelcrown raycast   [--input <in.svc1> | --synthetic] [--origin <x,y,z>] [--dir <x,y,z>] [--max-dist <m>] [--svf] [--rays <n>] [--json]
+  sub-voxelcrown spray-map [--input <csv|xyz> | --synthetic] [--trees <n>] [--base-l-ha <v>] [--min-l-ha <v>] [--max-l-ha <v>] [--ref-volume <m3>] [--alpha-void <v>] [--gap-threshold <m3>] [--csv | --json]
+  sub-voxelcrown bench     [--iters <n>] [--json]
+  sub-voxelcrown --version | --help",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn parse_f32(val: &str, flag: &str) -> Result<f32, String> {
+    let v: f32 = val
+        .parse()
+        .map_err(|_| format!("invalid float '{val}' for {flag}"))?;
+    if !v.is_finite() {
+        return Err(format!("non-finite float '{val}' for {flag}"));
+    }
+    Ok(v)
+}
+
+fn parse_usize(val: &str, flag: &str) -> Result<usize, String> {
+    val.parse::<usize>()
+        .map_err(|_| format!("invalid integer '{val}' for {flag}"))
+}
+
+fn parse_vec3(val: &str, flag: &str) -> Result<[f32; 3], String> {
+    let parts: Vec<&str> = val.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("expected x,y,z for {flag}, got '{val}'"));
+    }
+    Ok([
+        parse_f32(parts[0].trim(), flag)?,
+        parse_f32(parts[1].trim(), flag)?,
+        parse_f32(parts[2].trim(), flag)?,
+    ])
+}
+
+/// Load a whitespace-delimited XYZ or comma-delimited CSV point cloud.
+/// Skips blank lines, `#` comments, and an optional header row.
+fn load_points_file(path: &str) -> Result<Vec<[f32; 3]>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
+    parse_points_text(&text)
+}
+
+fn parse_points_text(text: &str) -> Result<Vec<[f32; 3]>, String> {
+    let mut pts = Vec::new();
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = if line.contains(',') {
+            line.split(',').map(str::trim).collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if tokens.len() < 3 {
+            return Err(format!("line {}: expected at least 3 columns (x y z)", line_no + 1));
+        }
+        let parsed = (
+            tokens[0].parse::<f32>(),
+            tokens[1].parse::<f32>(),
+            tokens[2].parse::<f32>(),
+        );
+        match parsed {
+            (Ok(x), Ok(y), Ok(z)) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                pts.push([x, y, z]);
+            }
+            _ => {
+                // Allow a single non-numeric header row before data begins.
+                if pts.is_empty() && line_no == 0 {
+                    continue;
+                }
+                return Err(format!("line {}: invalid XYZ coordinates '{line}'", line_no + 1));
+            }
+        }
+    }
+    if pts.is_empty() {
+        return Err("point cloud file contains no valid points".into());
+    }
+    Ok(pts)
+}
+
+fn load_or_synth_points(input: Option<&str>, synthetic: bool) -> Result<Vec<[f32; 3]>, String> {
+    match (input, synthetic) {
+        (Some(path), false) => load_points_file(path),
+        (None, true) => Ok(generate_tree_point_cloud(&SyntheticTreeConfig::default())),
+        (Some(_), true) => Err("pass either --input or --synthetic, not both".into()),
+        (None, false) => Err("specify --input <path> or --synthetic".into()),
+    }
+}
+
+fn cmd_voxelize(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut synthetic = false;
+    let mut compressed = false;
+    let mut voxel_size: Option<f32> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--output" | "-o" => output = Some(next_arg(args, &mut i, "--output")?.to_string()),
+            "--synthetic" => synthetic = true,
+            "--compressed" => compressed = true,
+            "--voxel-size" => {
+                let v = parse_f32(next_arg(args, &mut i, "--voxel-size")?, "--voxel-size")?;
+                if v <= 0.0 {
+                    return Err("--voxel-size must be > 0".into());
+                }
+                voxel_size = Some(v);
+            }
+            "--json" => json = true,
+            other => return Err(format!("voxelize: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let pts = load_or_synth_points(input.as_deref(), synthetic)?;
+    let vs = voxel_size.unwrap_or_else(|| adaptive_voxel_size(&pts));
+    let grid = SparseBrickGrid::from_points(&pts, vs).map_err(|e| e.to_string())?;
+    let svc = encode_svc1(&grid, compressed).map_err(|e| e.to_string())?;
+
+    if let Some(ref out_path) = output {
+        fs::write(out_path, &svc).map_err(|e| format!("write '{out_path}': {e}"))?;
+    }
+
+    let bricks = grid.brick_count();
+    let raw_brick_bytes = bricks * BRICK_BYTES;
+    let bytes_per_brick = if bricks > 0 {
+        svc.len() as f64 / bricks as f64
+    } else {
+        0.0
+    };
+    let origin = grid.origin_xyz_m();
+
+    if json {
+        println!(
+            "{{\"points\":{},\"voxel_size_m\":{:.6},\"origin_xyz_m\":[{:.6},{:.6},{:.6}],\"brick_count\":{},\"occupied_voxels\":{},\"compressed\":{},\"raw_brick_bytes\":{},\"svc1_bytes\":{},\"bytes_per_brick\":{:.3}}}",
+            pts.len(),
+            grid.voxel_size_m(),
+            origin[0],
+            origin[1],
+            origin[2],
+            bricks,
+            grid.occupied_voxels(),
+            compressed,
+            raw_brick_bytes,
+            svc.len(),
+            bytes_per_brick
+        );
+    } else {
+        println!("points          : {}", pts.len());
+        println!("voxel_size_m    : {:.4}", grid.voxel_size_m());
+        println!("origin_xyz_m    : [{:.3}, {:.3}, {:.3}]", origin[0], origin[1], origin[2]);
+        println!("brick_count     : {bricks}");
+        println!("occupied_voxels : {}", grid.occupied_voxels());
+        println!("compressed      : {compressed}");
+        println!("raw_brick_bytes : {raw_brick_bytes}");
+        println!("svc1_bytes      : {}", svc.len());
+        println!("bytes_per_brick : {bytes_per_brick:.2}");
+        if let Some(ref out_path) = output {
+            println!("output          : {out_path}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_metrics(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut synthetic = false;
+    let mut voxel_size: Option<f32> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--synthetic" => synthetic = true,
+            "--voxel-size" => {
+                let v = parse_f32(next_arg(args, &mut i, "--voxel-size")?, "--voxel-size")?;
+                if v <= 0.0 {
+                    return Err("--voxel-size must be > 0".into());
+                }
+                voxel_size = Some(v);
+            }
+            "--json" => json = true,
+            other => return Err(format!("metrics: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let pts = load_or_synth_points(input.as_deref(), synthetic)?;
+    let vs = voxel_size.unwrap_or_else(|| adaptive_voxel_size(&pts));
+    let grid = SparseBrickGrid::from_points(&pts, vs).map_err(|e| e.to_string())?;
+    let m = compute_canopy_metrics(&grid, &pts);
+
+    if json {
+        println!(
+            "{{\"voxel_volume_m3\":{:.6},\"hull_volume_m3\":{:.6},\"porosity_ratio\":{:.6},\"leaf_wall_area_m2\":{:.6},\"canopy_height_m\":{:.6},\"crown_diameter_m\":{:.6},\"voxel_size_m\":{:.6},\"occupied_voxels\":{},\"brick_count\":{}}}",
+            m.voxel_volume_m3,
+            m.hull_volume_m3,
+            m.porosity_ratio,
+            m.leaf_wall_area_m2,
+            m.canopy_height_m,
+            m.crown_diameter_m,
+            m.voxel_size_m,
+            m.occupied_voxels,
+            grid.brick_count()
+        );
+    } else {
+        println!("voxel_volume_m3  : {:.4} m^3", m.voxel_volume_m3);
+        println!("hull_volume_m3   : {:.4} m^3", m.hull_volume_m3);
+        println!("porosity_ratio   : {:.4}", m.porosity_ratio);
+        println!("leaf_wall_area_m2: {:.4} m^2", m.leaf_wall_area_m2);
+        println!("canopy_height_m  : {:.3} m", m.canopy_height_m);
+        println!("crown_diameter_m : {:.3} m", m.crown_diameter_m);
+        println!("voxel_size_m     : {:.4} m", m.voxel_size_m);
+        println!("occupied_voxels  : {}", m.occupied_voxels);
+        println!("brick_count      : {}", grid.brick_count());
+    }
+    Ok(())
+}
+
+struct SyntheticGicpPair {
+    dormant: Vec<[f32; 3]>,
+    leafed: Vec<[f32; 3]>,
+    shift_m: [f32; 3],
+    true_diameter_m: f32,
+}
+
+fn generate_stem_with_collar(
+    seed: u64,
+    diameter_m: f32,
+    arc_start_rad: f32,
+    arc_span_rad: f32,
+) -> Vec<[f32; 3]> {
+    let noise_m = 0.0025f32;
+    let mut rng = SplitMix64::new(seed);
+    let mut pts = generate_trunk_cloud(&SyntheticTrunkConfig {
+        seed,
+        diameter_m,
+        z_min_m: 0.05,
+        z_max_m: 1.00,
+        center_xy_m: [0.0, 0.0],
+        point_count: 900,
+        range_noise_m: noise_m,
+        arc_start_rad,
+        arc_span_rad,
+        outlier_count: 0,
+    });
+
+    // Ground collar ring around base (z ~= 0.0 m) locking Z translation and tilt.
+    let r_trunk = 0.5 * diameter_m;
+    for _ in 0..200 {
+        let theta = rng.next_f32() * TAU;
+        let rad = r_trunk + 0.03 + rng.next_f32() * 0.24;
+        let z = rng.next_signed_f32() * noise_m;
+        pts.push([rad * theta.cos(), rad * theta.sin(), z]);
+    }
+
+    // Asymmetric lower scaffold stub above z = 1.0 m locking yaw around Z.
+    for _ in 0..160 {
+        let s = rng.next_f32() * 0.30;
+        let phi = rng.next_f32() * TAU;
+        let br = 0.025 + rng.next_signed_f32() * noise_m;
+        pts.push([
+            s * 0.75 + br * 0.3 * phi.cos(),
+            s * 0.25 + br * phi.sin(),
+            1.00 + s * 0.61 + br * 0.8 * phi.cos(),
+        ]);
+    }
+
+    pts
+}
+
+fn generate_synthetic_gicp_pair() -> SyntheticGicpPair {
+    let true_diameter_m = 0.12f32;
+    let dormant = generate_stem_with_collar(0x4749_4350_0000_0001, true_diameter_m, 0.0, PI * 1.4);
+    let leafed_aligned =
+        generate_stem_with_collar(0x4749_4350_0000_0002, true_diameter_m, PI * 0.7, PI * 1.4);
+
+    // Apply known misalignment: yaw = 4.0 deg, translation = (+0.08, -0.06, +0.03) m.
+    let yaw = 4.0_f32.to_radians();
+    let (s, c) = yaw.sin_cos();
+    let shift = [0.08f32, -0.06, 0.03];
+    let leafed_misaligned: Vec<[f32; 3]> = leafed_aligned
+        .iter()
+        .map(|p| {
+            [
+                c * p[0] - s * p[1] + shift[0],
+                s * p[0] + c * p[1] + shift[1],
+                p[2] + shift[2],
+            ]
+        })
+        .collect();
+
+    SyntheticGicpPair {
+        dormant,
+        leafed: leafed_misaligned,
+        shift_m: shift,
+        true_diameter_m,
+    }
+}
+
+fn cmd_caliper(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut dormant: Option<String> = None;
+    let mut leafed: Option<String> = None;
+    let mut synthetic = false;
+    let mut z_min = 0.15f32;
+    let mut z_max = 0.90f32;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--dormant" => dormant = Some(next_arg(args, &mut i, "--dormant")?.to_string()),
+            "--leafed" => leafed = Some(next_arg(args, &mut i, "--leafed")?.to_string()),
+            "--synthetic" => synthetic = true,
+            "--z-min" => z_min = parse_f32(next_arg(args, &mut i, "--z-min")?, "--z-min")?,
+            "--z-max" => z_max = parse_f32(next_arg(args, &mut i, "--z-max")?, "--z-max")?,
+            "--json" => json = true,
+            other => return Err(format!("caliper: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    if z_max <= z_min {
+        return Err("--z-max must be greater than --z-min".into());
+    }
+
+    let (tf_opt, merged_pts): (Option<Se3Transform>, Vec<[f32; 3]>) = if synthetic {
+        let pair = generate_synthetic_gicp_pair();
+        let tf = align_gicp(&pair.leafed, &pair.dormant, &GicpConfig::default())
+            .map_err(|e| e.to_string())?;
+        let mut merged = pair.dormant;
+        merged.extend(pair.leafed.iter().map(|&p| tf.transform_point(p)));
+        (Some(tf), merged)
+    } else if let (Some(d_path), Some(l_path)) = (dormant.as_deref(), leafed.as_deref()) {
+        let dst_all = load_points_file(d_path)?;
+        let src_all = load_points_file(l_path)?;
+        let dst_band = extract_trunk_band(&dst_all, z_min, z_max, None, None);
+        let src_band = extract_trunk_band(&src_all, z_min, z_max, None, None);
+        let dst_ref = if dst_band.len() >= 20 { &dst_band } else { &dst_all };
+        let src_ref = if src_band.len() >= 20 { &src_band } else { &src_all };
+        let tf = align_gicp(src_ref, dst_ref, &GicpConfig::default()).map_err(|e| e.to_string())?;
+        let mut merged = dst_ref.to_vec();
+        merged.extend(src_ref.iter().map(|&p| tf.transform_point(p)));
+        (Some(tf), merged)
+    } else if let Some(path) = input.as_deref() {
+        (None, load_points_file(path)?)
+    } else {
+        return Err("specify --synthetic, --input <path>, or both --dormant and --leafed".into());
+    };
+
+    let cal = fit_trunk_caliper(&merged_pts, z_min, z_max).map_err(|e| e.to_string())?;
+
+    if json {
+        match tf_opt {
+            Some(tf) => println!(
+                "{{\"caliper_m\":{:.6},\"caliper_mm\":{:.3},\"caliper_rmse_m\":{:.6},\"center_xy_m\":[{:.6},{:.6}],\"valid_slices\":{},\"gicp\":{{\"rmse_m\":{:.6},\"iterations\":{},\"converged\":{},\"translation_m\":[{:.6},{:.6},{:.6}]}}}}",
+                cal.caliper_m,
+                cal.caliper_m * 1000.0,
+                cal.caliper_rmse_m,
+                cal.center_xy_m[0],
+                cal.center_xy_m[1],
+                cal.valid_slices,
+                tf.rmse_m,
+                tf.iterations,
+                tf.converged,
+                tf.translation[0],
+                tf.translation[1],
+                tf.translation[2]
+            ),
+            None => println!(
+                "{{\"caliper_m\":{:.6},\"caliper_mm\":{:.3},\"caliper_rmse_m\":{:.6},\"center_xy_m\":[{:.6},{:.6}],\"valid_slices\":{}}}",
+                cal.caliper_m,
+                cal.caliper_m * 1000.0,
+                cal.caliper_rmse_m,
+                cal.center_xy_m[0],
+                cal.center_xy_m[1],
+                cal.valid_slices
+            ),
+        }
+    } else {
+        println!(
+            "caliper_m       : {:.4} m ({:.1} mm)",
+            cal.caliper_m,
+            cal.caliper_m * 1000.0
+        );
+        println!(
+            "caliper_rmse_m  : {:.5} m ({:.2} mm)",
+            cal.caliper_rmse_m,
+            cal.caliper_rmse_m * 1000.0
+        );
+        println!(
+            "center_xy_m     : [{:.4}, {:.4}]",
+            cal.center_xy_m[0], cal.center_xy_m[1]
+        );
+        println!("valid_slices    : {}", cal.valid_slices);
+        if let Some(tf) = tf_opt {
+            println!("gicp_rmse_m     : {:.5} m", tf.rmse_m);
+            println!("gicp_iterations : {}", tf.iterations);
+            println!("gicp_converged  : {}", tf.converged);
+            println!(
+                "gicp_translation: [{:.4}, {:.4}, {:.4}] m",
+                tf.translation[0], tf.translation[1], tf.translation[2]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_raycast(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut synthetic = false;
+    let mut voxel_size = 0.05f32;
+    let mut origin: Option<[f32; 3]> = None;
+    let mut dir: Option<[f32; 3]> = None;
+    let mut max_dist = 50.0f32;
+    let mut svf_mode = false;
+    let mut n_rays = 256usize;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--synthetic" => synthetic = true,
+            "--voxel-size" => {
+                voxel_size = parse_f32(next_arg(args, &mut i, "--voxel-size")?, "--voxel-size")?;
+                if voxel_size <= 0.0 {
+                    return Err("--voxel-size must be > 0".into());
+                }
+            }
+            "--origin" => origin = Some(parse_vec3(next_arg(args, &mut i, "--origin")?, "--origin")?),
+            "--dir" => dir = Some(parse_vec3(next_arg(args, &mut i, "--dir")?, "--dir")?),
+            "--max-dist" => {
+                max_dist = parse_f32(next_arg(args, &mut i, "--max-dist")?, "--max-dist")?;
+                if max_dist <= 0.0 {
+                    return Err("--max-dist must be > 0".into());
+                }
+            }
+            "--svf" => svf_mode = true,
+            "--rays" => {
+                n_rays = parse_usize(next_arg(args, &mut i, "--rays")?, "--rays")?;
+                if n_rays == 0 {
+                    return Err("--rays must be > 0".into());
+                }
+            }
+            "--json" => json = true,
+            other => return Err(format!("raycast: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let grid = match (input.as_deref(), synthetic) {
+        (Some(path), false) => {
+            let bytes = fs::read(path).map_err(|e| format!("read '{path}': {e}"))?;
+            decode_svc1(&bytes).map_err(|e| e.to_string())?
+        }
+        (None, true) => {
+            let pts = generate_tree_point_cloud(&SyntheticTreeConfig::default());
+            SparseBrickGrid::from_points(&pts, voxel_size).map_err(|e| e.to_string())?
+        }
+        (Some(_), true) => return Err("pass either --input or --synthetic, not both".into()),
+        (None, false) => return Err("specify --input <file.svc1> or --synthetic".into()),
+    };
+
+    let (bmin, bmax) = grid.bbox_world_m();
+    let cx = 0.5 * (bmin[0] + bmax[0]);
+    let cy = 0.5 * (bmin[1] + bmax[1]);
+    let cz = 0.5 * (bmin[2] + bmax[2]);
+
+    if svf_mode {
+        let query = origin.unwrap_or([cx, cy, bmin[2] + 0.25 * (bmax[2] - bmin[2])]);
+        let svf = compute_svf(&grid, query, n_rays);
+        if json {
+            println!(
+                "{{\"mode\":\"svf\",\"origin_m\":[{:.6},{:.6},{:.6}],\"rays\":{},\"svf\":{:.6}}}",
+                query[0], query[1], query[2], n_rays, svf
+            );
+        } else {
+            println!("mode     : svf");
+            println!("origin_m : [{:.3}, {:.3}, {:.3}]", query[0], query[1], query[2]);
+            println!("rays     : {n_rays}");
+            println!("svf      : {svf:.4}");
+        }
+    } else {
+        let ray_origin = origin.unwrap_or([bmin[0] - 2.0, cy, cz]);
+        let ray_dir = dir.unwrap_or([1.0, 0.0, 0.0]);
+        let len_sq = ray_dir[0] * ray_dir[0] + ray_dir[1] * ray_dir[1] + ray_dir[2] * ray_dir[2];
+        if len_sq <= 1e-12 {
+            return Err("--dir must be non-zero".into());
+        }
+        let hit = raycast_dda(&grid, ray_origin, ray_dir, max_dist);
+        if json {
+            match hit {
+                Some(h) => println!(
+                    "{{\"mode\":\"ray\",\"hit\":true,\"distance_m\":{:.6},\"position_m\":[{:.6},{:.6},{:.6}],\"voxel\":[{},{},{}],\"normal\":[{},{},{}]}}",
+                    h.distance_m,
+                    h.position_m[0],
+                    h.position_m[1],
+                    h.position_m[2],
+                    h.voxel[0],
+                    h.voxel[1],
+                    h.voxel[2],
+                    h.normal[0],
+                    h.normal[1],
+                    h.normal[2]
+                ),
+                None => println!("{{\"mode\":\"ray\",\"hit\":false}}"),
+            }
+        } else {
+            match hit {
+                Some(h) => {
+                    println!("hit        : true");
+                    println!("distance_m : {:.4} m", h.distance_m);
+                    println!(
+                        "position_m : [{:.3}, {:.3}, {:.3}]",
+                        h.position_m[0], h.position_m[1], h.position_m[2]
+                    );
+                    println!("voxel      : [{}, {}, {}]", h.voxel[0], h.voxel[1], h.voxel[2]);
+                    println!("normal     : [{}, {}, {}]", h.normal[0], h.normal[1], h.normal[2]);
+                }
+                None => {
+                    println!("hit        : false");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_spray_inputs_file(path: &str) -> Result<Vec<TreeSprayInput>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
+    let mut rows = Vec::new();
+    for (line_no, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cols.len() >= 5 {
+            if let (Ok(id), Ok(x), Ok(y), Ok(ev), Ok(por)) = (
+                cols[0].parse::<u32>(),
+                cols[1].parse::<f32>(),
+                cols[2].parse::<f32>(),
+                cols[3].parse::<f32>(),
+                cols[4].parse::<f32>(),
+            ) {
+                rows.push(TreeSprayInput {
+                    tree_id: id,
+                    x_m: x,
+                    y_m: y,
+                    effective_volume_m3: ev,
+                    porosity_ratio: por,
+                });
+                continue;
+            }
+            if rows.is_empty() && line_no == 0 {
+                continue;
+            }
+        }
+        // Fallback: interpret as a single tree XYZ point cloud.
+        let pts = parse_points_text(&text)?;
+        let vs = adaptive_voxel_size(&pts);
+        let grid = SparseBrickGrid::from_points(&pts, vs).map_err(|e| e.to_string())?;
+        let m = compute_canopy_metrics(&grid, &pts);
+        let (bmin, bmax) = grid.bbox_world_m();
+        return Ok(vec![TreeSprayInput {
+            tree_id: 1,
+            x_m: 0.5 * (bmin[0] + bmax[0]),
+            y_m: 0.5 * (bmin[1] + bmax[1]),
+            effective_volume_m3: m.voxel_volume_m3,
+            porosity_ratio: m.porosity_ratio,
+        }]);
+    }
+    if rows.is_empty() {
+        return Err("spray-map input file contained no records".into());
+    }
+    Ok(rows)
+}
+
+fn generate_synthetic_spray_row(tree_count: usize) -> Vec<TreeSprayInput> {
+    let mut inputs = Vec::with_capacity(tree_count);
+    let gap_slot = if tree_count >= 3 {
+        Some(tree_count / 2)
+    } else {
+        None
+    };
+
+    for idx in 0..tree_count {
+        let x_m = idx as f32 * 2.5;
+        let y_m = 0.0;
+        if gap_slot == Some(idx) {
+            inputs.push(TreeSprayInput {
+                tree_id: (idx + 1) as u32,
+                x_m,
+                y_m,
+                effective_volume_m3: 0.0,
+                porosity_ratio: 1.0,
+            });
+            continue;
+        }
+        let scale = 0.75 + 0.12 * ((idx % 4) as f32);
+        let porosity = 0.45 + 0.06 * ((idx % 3) as f32);
+        let cfg = SyntheticTreeConfig {
+            seed: 0x5350_5241_5900_0000 + idx as u64,
+            point_count: 2_000,
+            crown_center_m: [x_m, y_m, 1.9],
+            crown_radii_m: [0.65 * scale, 0.65 * scale, 0.75 * scale],
+            target_porosity: porosity,
+            trunk_diameter_m: 0.10,
+            trunk_height_m: 1.0,
+            range_noise_m: 0.002,
+        };
+        let pts = generate_tree_point_cloud(&cfg);
+        let grid = SparseBrickGrid::from_points(&pts, 0.05).expect("synthetic grid");
+        let m = compute_canopy_metrics(&grid, &pts);
+        inputs.push(TreeSprayInput {
+            tree_id: (idx + 1) as u32,
+            x_m,
+            y_m,
+            effective_volume_m3: m.voxel_volume_m3,
+            porosity_ratio: m.porosity_ratio,
+        });
+    }
+    inputs
+}
+
+fn cmd_spray_map(args: &[String]) -> Result<(), String> {
+    let mut input: Option<String> = None;
+    let mut synthetic = false;
+    let mut trees = 8usize;
+    let mut cfg = SprayMapConfig::default();
+    let mut as_csv = false;
+    let mut as_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" | "-i" => input = Some(next_arg(args, &mut i, "--input")?.to_string()),
+            "--synthetic" => synthetic = true,
+            "--trees" => {
+                trees = parse_usize(next_arg(args, &mut i, "--trees")?, "--trees")?;
+                if trees == 0 {
+                    return Err("--trees must be > 0".into());
+                }
+            }
+            "--base-l-ha" => cfg.base_l_ha = parse_f32(next_arg(args, &mut i, "--base-l-ha")?, "--base-l-ha")?,
+            "--min-l-ha" => cfg.min_l_ha = parse_f32(next_arg(args, &mut i, "--min-l-ha")?, "--min-l-ha")?,
+            "--max-l-ha" => cfg.max_l_ha = parse_f32(next_arg(args, &mut i, "--max-l-ha")?, "--max-l-ha")?,
+            "--ref-volume" => {
+                cfg.ref_volume_m3 = parse_f32(next_arg(args, &mut i, "--ref-volume")?, "--ref-volume")?;
+                if cfg.ref_volume_m3 <= 0.0 {
+                    return Err("--ref-volume must be > 0".into());
+                }
+            }
+            "--alpha-void" => cfg.alpha_void = parse_f32(next_arg(args, &mut i, "--alpha-void")?, "--alpha-void")?,
+            "--gap-threshold" => {
+                cfg.gap_threshold_m3 =
+                    parse_f32(next_arg(args, &mut i, "--gap-threshold")?, "--gap-threshold")?;
+            }
+            "--csv" => as_csv = true,
+            "--json" => as_json = true,
+            other => return Err(format!("spray-map: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    if as_csv && as_json {
+        return Err("pass either --csv or --json, not both".into());
+    }
+
+    let inputs = match (input.as_deref(), synthetic) {
+        (Some(path), false) => load_spray_inputs_file(path)?,
+        (None, true) => generate_synthetic_spray_row(trees),
+        (Some(_), true) => return Err("pass either --input or --synthetic, not both".into()),
+        (None, false) => return Err("specify --input <path> or --synthetic".into()),
+    };
+
+    let cells = compute_spray_map(&inputs, &cfg);
+
+    if as_csv {
+        println!("tree_id,x_m,y_m,effective_volume_m3,porosity_ratio,dose_l_ha,shutoff");
+        for (inp, cell) in inputs.iter().zip(cells.iter()) {
+            println!(
+                "{},{:.3},{:.3},{:.5},{:.4},{:.2},{}",
+                cell.tree_id,
+                cell.x_m,
+                cell.y_m,
+                inp.effective_volume_m3,
+                inp.porosity_ratio,
+                cell.dose_l_ha,
+                cell.shutoff
+            );
+        }
+    } else if as_json {
+        print!("[");
+        for (idx, (inp, cell)) in inputs.iter().zip(cells.iter()).enumerate() {
+            if idx > 0 {
+                print!(",");
+            }
+            print!(
+                "{{\"tree_id\":{},\"x_m\":{:.3},\"y_m\":{:.3},\"effective_volume_m3\":{:.6},\"porosity_ratio\":{:.6},\"dose_l_ha\":{:.3},\"shutoff\":{}}}",
+                cell.tree_id,
+                cell.x_m,
+                cell.y_m,
+                inp.effective_volume_m3,
+                inp.porosity_ratio,
+                cell.dose_l_ha,
+                cell.shutoff
+            );
+        }
+        println!("]");
+    } else {
+        println!("tree_id   x_m     y_m    ev_m3   porosity  dose_L/ha  shutoff");
+        for (inp, cell) in inputs.iter().zip(cells.iter()) {
+            println!(
+                "{:>7} {:>6.2}  {:>6.2}  {:>6.3}  {:>8.3}  {:>9.2}  {}",
+                cell.tree_id,
+                cell.x_m,
+                cell.y_m,
+                inp.effective_volume_m3,
+                inp.porosity_ratio,
+                cell.dose_l_ha,
+                cell.shutoff
+            );
+        }
+    }
+    Ok(())
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    vals[vals.len() / 2]
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let mut json = false;
+    let mut iters_override: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--iters" => {
+                let n = parse_usize(next_arg(args, &mut i, "--iters")?, "--iters")?;
+                if n == 0 {
+                    return Err("--iters must be > 0".into());
+                }
+                iters_override = Some(n);
+            }
+            other => return Err(format!("bench: unknown argument '{other}'")),
+        }
+        i += 1;
+    }
+
+    let is_debug = cfg!(debug_assertions);
+    let ev_iters = iters_override.unwrap_or(if is_debug { 3 } else { 15 });
+    let ev_warmup = if ev_iters > 2 { 3 } else { 1 };
+    let ray_batches = iters_override.unwrap_or(if is_debug { 3 } else { 7 });
+    let rays_per_batch = if is_debug { 20_000usize } else { 200_000usize };
+    let gicp_iters = iters_override.unwrap_or(if is_debug { 1 } else { 5 });
+
+    // 1. 25,000-point synthetic porous tree: voxelization + EV metrics
+    let tree_cfg = SyntheticTreeConfig {
+        point_count: 25_000,
+        crown_radii_m: [0.75, 0.75, 0.85],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        ..SyntheticTreeConfig::default()
+    };
+    let tree_pts = generate_tree_point_cloud(&tree_cfg);
+    let mut last_ev = 0.0f32;
+    let mut tree_grid = SparseBrickGrid::from_points(&tree_pts, 0.05).map_err(|e| e.to_string())?;
+    for _ in 0..ev_warmup {
+        let g = SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
+        let m = compute_canopy_metrics(&g, &tree_pts);
+        last_ev = black_box(m.voxel_volume_m3);
+        tree_grid = g;
+    }
+    let mut ev_times_ms = Vec::with_capacity(ev_iters);
+    for _ in 0..ev_iters {
+        let t0 = Instant::now();
+        let g = SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
+        let m = compute_canopy_metrics(&g, &tree_pts);
+        black_box(m.voxel_volume_m3);
+        ev_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        tree_grid = g;
+    }
+    let ev_median_ms = median_f64(&mut ev_times_ms);
+    let trees_per_sec = 1000.0 / ev_median_ms.max(1e-6);
+
+    // 2. ~200-brick porous crown DDA raycasting throughput + 256-ray SVF
+    let dda_cfg = SyntheticTreeConfig {
+        seed: 0x4444_4100_0000_0200,
+        point_count: 35_000,
+        crown_center_m: [0.0, 0.0, 2.2],
+        crown_radii_m: [1.18, 1.18, 1.25],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    };
+    let dda_pts = generate_tree_point_cloud(&dda_cfg);
+    let dda_grid = SparseBrickGrid::from_points(&dda_pts, 0.05).map_err(|e| e.to_string())?;
+    let dda_bricks = dda_grid.brick_count();
+
+    // Deterministic precomputed direction fan so timing measures pure DDA traversal.
+    const DIR_TABLE: usize = 1024;
+    let mut dirs = [[0.0f32; 3]; DIR_TABLE];
+    let golden = PI * (3.0 - 5.0_f32.sqrt());
+    for (k, d) in dirs.iter_mut().enumerate() {
+        let z = (k as f32 + 0.5) / (DIR_TABLE as f32);
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let theta = golden * (k as f32);
+        *d = [r * theta.cos(), r * theta.sin(), z];
+    }
+    let svf_origin = [0.0f32, 0.0, 0.6];
+
+    let mut dda_mrays_samples = Vec::with_capacity(ray_batches);
+    let mut hits_total = 0u64;
+    for _ in 0..ray_batches {
+        let t0 = Instant::now();
+        let mut hits = 0u64;
+        for r in 0..rays_per_batch {
+            let d = dirs[r & (DIR_TABLE - 1)];
+            if raycast_dda(&dda_grid, svf_origin, d, 12.0).is_some() {
+                hits += 1;
+            }
+        }
+        let secs = t0.elapsed().as_secs_f64().max(1e-9);
+        hits_total = black_box(hits);
+        dda_mrays_samples.push((rays_per_batch as f64 / secs) / 1_000_000.0);
+    }
+    let dda_mrays_per_sec = median_f64(&mut dda_mrays_samples);
+
+    let mut svf_times_ms = Vec::with_capacity(ray_batches);
+    let mut svf_val = 0.0f32;
+    for _ in 0..ray_batches {
+        let t0 = Instant::now();
+        svf_val = black_box(compute_svf(&dda_grid, svf_origin, 256));
+        svf_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let svf_256_ms = median_f64(&mut svf_times_ms);
+
+    // 3. SVC1 wire footprint on porous foliage (raw vs compressed)
+    let svc_raw = encode_svc1(&dda_grid, false).map_err(|e| e.to_string())?;
+    let svc_comp = encode_svc1(&dda_grid, true).map_err(|e| e.to_string())?;
+    let raw_b_per_brick = svc_raw.len() as f64 / dda_bricks.max(1) as f64;
+    let comp_b_per_brick = svc_comp.len() as f64 / dda_bricks.max(1) as f64;
+
+    // 4. Fast GICP + trunk caliper fit
+    let pair = generate_synthetic_gicp_pair();
+    let dst_trunk = pair.dormant;
+    let src_trunk = pair.leafed;
+    let shift = pair.shift_m;
+    let true_diam = pair.true_diameter_m;
+    let mut gicp_times_ms = Vec::with_capacity(gicp_iters);
+    let mut cal_times_ms = Vec::with_capacity(gicp_iters);
+    let mut final_tf = Se3Transform::identity();
+    let mut final_cal_m = 0.0f32;
+    let mut final_cal_rmse_m = 0.0f32;
+
+    for _ in 0..gicp_iters {
+        let t0 = Instant::now();
+        let tf = align_gicp(&src_trunk, &dst_trunk, &GicpConfig::default())
+            .map_err(|e| e.to_string())?;
+        gicp_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let mut merged = dst_trunk.clone();
+        merged.extend(src_trunk.iter().map(|&p| tf.transform_point(p)));
+        let t1 = Instant::now();
+        let cal = fit_trunk_caliper(&merged, 0.15, 0.90).map_err(|e| e.to_string())?;
+        cal_times_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+        final_tf = tf;
+        final_cal_m = cal.caliper_m;
+        final_cal_rmse_m = cal.caliper_rmse_m;
+    }
+    let gicp_ms = median_f64(&mut gicp_times_ms);
+    let caliper_ms = median_f64(&mut cal_times_ms);
+
+    // Measure residual translation error at trunk origin after applying GICP transform.
+    let aligned_origin = final_tf.transform_point(shift);
+    let trans_err_mm = ((aligned_origin[0] * aligned_origin[0]
+        + aligned_origin[1] * aligned_origin[1]
+        + aligned_origin[2] * aligned_origin[2])
+        .sqrt())
+        * 1000.0;
+    let caliper_err_mm = (final_cal_m - true_diam).abs() * 1000.0;
+
+    if json {
+        println!(
+            "{{\"voxel_ev\":{{\"points\":{},\"bricks\":{},\"ev_m3\":{:.5},\"median_ms\":{:.3},\"trees_per_sec\":{:.1}}},\"dda\":{{\"bricks\":{},\"rays_per_batch\":{},\"hits\":{},\"mrays_per_sec\":{:.3},\"svf_256_ms\":{:.4},\"svf\":{:.4}}},\"svc1\":{{\"bricks\":{},\"raw_bytes\":{},\"compressed_bytes\":{},\"raw_bytes_per_brick\":{:.2},\"compressed_bytes_per_brick\":{:.2}}},\"gicp_caliper\":{{\"gicp_ms\":{:.3},\"caliper_ms\":{:.3},\"iterations\":{},\"translation_err_mm\":{:.3},\"caliper_m\":{:.5},\"caliper_err_mm\":{:.3},\"caliper_rmse_mm\":{:.3}}}}}",
+            tree_pts.len(),
+            tree_grid.brick_count(),
+            last_ev,
+            ev_median_ms,
+            trees_per_sec,
+            dda_bricks,
+            rays_per_batch,
+            hits_total,
+            dda_mrays_per_sec,
+            svf_256_ms,
+            svf_val,
+            dda_bricks,
+            svc_raw.len(),
+            svc_comp.len(),
+            raw_b_per_brick,
+            comp_b_per_brick,
+            gicp_ms,
+            caliper_ms,
+            final_tf.iterations,
+            trans_err_mm,
+            final_cal_m,
+            caliper_err_mm,
+            final_cal_rmse_m * 1000.0
+        );
+    } else {
+        println!("=== SubVoxelCrown Benchmark ===");
+        println!(
+            "voxel_ev    : points={} bricks={} ev={:.4} m^3 median={:.3} ms ({:.1} trees/s)",
+            tree_pts.len(),
+            tree_grid.brick_count(),
+            last_ev,
+            ev_median_ms,
+            trees_per_sec
+        );
+        println!(
+            "dda_raycast : bricks={} throughput={:.3} M rays/s svf_256={:.4} ms (svf={:.3}, hits={}/{})",
+            dda_bricks, dda_mrays_per_sec, svf_256_ms, svf_val, hits_total, rays_per_batch
+        );
+        println!(
+            "svc1_wire   : bricks={} raw={} B ({:.2} B/brick) compressed={} B ({:.2} B/brick)",
+            dda_bricks,
+            svc_raw.len(),
+            raw_b_per_brick,
+            svc_comp.len(),
+            comp_b_per_brick
+        );
+        println!(
+            "gicp_caliper: gicp={:.3} ms ({} iters, trans_err={:.2} mm) caliper={:.3} ms (d={:.4} m, err={:.2} mm, rmse={:.2} mm)",
+            gicp_ms,
+            final_tf.iterations,
+            trans_err_mm,
+            caliper_ms,
+            final_cal_m,
+            caliper_err_mm,
+            final_cal_rmse_m * 1000.0
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xyz_and_csv_with_comments_and_headers() {
+        let xyz = "# comment\n0.1 0.2 0.3\n-0.5 1.25 2.0\n";
+        let p1 = parse_points_text(xyz).unwrap();
+        assert_eq!(p1, vec![[0.1, 0.2, 0.3], [-0.5, 1.25, 2.0]]);
+
+        let csv = "x,y,z\n0.0, 1.0, 2.0\n3.0, 4.0, 5.0\n";
+        let p2 = parse_points_text(csv).unwrap();
+        assert_eq!(p2, vec![[0.0, 1.0, 2.0], [3.0, 4.0, 5.0]]);
+    }
+
+    #[test]
+    fn parses_negative_vec3_values() {
+        assert_eq!(parse_vec3("-3,0,1.5", "--origin").unwrap(), [-3.0, 0.0, 1.5]);
+    }
+
+    #[test]
+    fn synthetic_spray_row_includes_gap_shutoff() {
+        let inputs = generate_synthetic_spray_row(4);
+        assert_eq!(inputs.len(), 4);
+        let cells = compute_spray_map(&inputs, &SprayMapConfig::default());
+        assert!(cells.iter().any(|c| c.shutoff && c.dose_l_ha == 0.0));
+        assert!(cells.iter().any(|c| !c.shutoff && c.dose_l_ha > 0.0));
+    }
+}

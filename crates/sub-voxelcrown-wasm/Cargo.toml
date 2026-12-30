@@ -1,0 +1,20 @@
+[package]
+name = "sub-voxelcrown-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubVoxelCrown SVC1 brick decoding and canopy metrics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "canopy", "lidar", "wasm", "webassembly"]
+categories = ["science", "wasm", "algorithms"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+js-sys = "0.3"
+sub-voxelcrown-core = { path = "../sub-voxelcrown-core", default-features = false }
+wasm-bindgen = "0.2"

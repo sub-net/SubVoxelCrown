@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-voxelcrown
+Description: SubVoxelCrown C99 sparse 8x8x8 bitmask canopy voxelizer, GICP caliper, and DDA raycaster
+URL: https://git.exil.es/algo/SubVoxelCrown
+Version: @VERSION@
+Libs: -L${libdir} -lsub_voxelcrown
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

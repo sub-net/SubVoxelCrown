@@ -1,0 +1,19 @@
+[package]
+name = "sub-voxelcrown-ffi"
+description = "C99 FFI bindings (cdylib + staticlib + rlib) for SubVoxelCrown sparse 8x8x8 bitmask canopy voxelizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["voxel", "canopy", "lidar", "forestry", "ffi"]
+categories = ["science", "algorithms", "api-bindings"]
+
+[lib]
+name = "sub_voxelcrown"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-voxelcrown-core = { path = "../sub-voxelcrown-core" }

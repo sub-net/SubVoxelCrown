@@ -1,0 +1,505 @@
+//! Integration tests for `canopy` (`PMC12670177` EV & porosity) and `dda`
+//! (two-level Amanatides-Woo 3D bitmask DDA, SVF, spray penetration, variable-rate `L/ha`).
+
+use sub_voxelcrown_core::canopy::{
+    adaptive_voxel_size, compute_canopy_metrics, compute_canopy_metrics_with_config,
+    slice_convex_hull_volume, CanopyConfig,
+};
+use sub_voxelcrown_core::dda::{
+    compute_spray_map, compute_spray_penetration, compute_svf, raycast_dda, NozzleConfig,
+    SprayMapConfig, TreeSprayInput,
+};
+use sub_voxelcrown_core::grid::SparseBrickGrid;
+use sub_voxelcrown_core::synth::{generate_porous_crown, SplitMix64, SyntheticTreeConfig};
+
+/// Compute R^2 and RMSE (m^3) between predicted and ground-truth volumes.
+fn regression_stats(pred: &[f64], truth: &[f64]) -> (f64, f64) {
+    assert_eq!(pred.len(), truth.len());
+    let n = pred.len() as f64;
+    let mean_y = truth.iter().sum::<f64>() / n;
+    let mut ss_res = 0.0f64;
+    let mut ss_tot = 0.0f64;
+    for (&yp, &yt) in pred.iter().zip(truth.iter()) {
+        let e = yp - yt;
+        ss_res += e * e;
+        let d = yt - mean_y;
+        ss_tot += d * d;
+    }
+    let r2 = if ss_tot > 0.0 {
+        1.0 - ss_res / ss_tot
+    } else {
+        1.0
+    };
+    let rmse = (ss_res / n).sqrt();
+    (r2, rmse)
+}
+
+/// Generate a continuous analytical porous tree crown: coherent disjoint solid foliage
+/// lobes distributed inside a `~1.5–1.9 m` crown envelope with 40%–70% internal air voids.
+///
+/// Ground-truth solid volume is exact analytically (`sum_k (4/3) pi r_k^3`), with
+/// stratified points sampled throughout each solid lobe so `PMC12670177` effective
+/// volume & porosity can be validated against exact analytical ground truth.
+fn generate_analytical_porous_crown(
+    seed: u64,
+    outer_radius_m: f32,
+    target_porosity: f32,
+) -> (Vec<[f32; 3]>, f64, f64) {
+    let mut rng = SplitMix64::new(seed);
+    let outer_vol = (4.0 / 3.0) * core::f64::consts::PI * f64::from(outer_radius_m).powi(3);
+    let target_solid_vol = outer_vol * (1.0 - f64::from(target_porosity));
+
+    // Place disjoint solid foliage lobes (radius 0.16..=0.22 m) inside the crown sphere
+    // until total exact analytical lobe volume matches target_solid_vol.
+    let mut spheres: Vec<([f32; 3], f32)> = Vec::new();
+    let mut solid_vol = 0.0f64;
+
+    for _ in 0..80_000 {
+        if solid_vol >= target_solid_vol {
+            break;
+        }
+        let r = 0.16 + rng.next_f32() * 0.06;
+        let s_vol = (4.0 / 3.0) * core::f64::consts::PI * f64::from(r).powi(3);
+        if solid_vol + s_vol > target_solid_vol * 1.04 && !spheres.is_empty() {
+            continue;
+        }
+        let max_center_r = (outer_radius_m - r).max(0.01);
+        // Bias toward outer-mid crown so the crown retains its realistic outer hull with internal voids.
+        let u = (0.35 + 0.65 * rng.next_f32().sqrt()) * max_center_r;
+        let cos_t = rng.next_signed_f32();
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let phi = rng.next_f32() * core::f32::consts::TAU;
+        let c = [u * sin_t * phi.cos(), u * sin_t * phi.sin(), 2.0 + u * cos_t];
+
+        let mut overlaps = false;
+        for &(oc, or) in &spheres {
+            let dx = c[0] - oc[0];
+            let dy = c[1] - oc[1];
+            let dz = c[2] - oc[2];
+            let min_dist = r + or + 0.015;
+            if dx * dx + dy * dy + dz * dz < min_dist * min_dist {
+                overlaps = true;
+                break;
+            }
+        }
+        if !overlaps {
+            spheres.push((c, r));
+            solid_vol += s_vol;
+        }
+    }
+
+    // Stratified jittered sampling inside each solid lobe (spacing ~0.022 m).
+    let step = 0.022_f32;
+    let mut points = Vec::new();
+    for &(c, r) in &spheres {
+        let n = (r / step).ceil() as i32;
+        let r2 = r * r;
+        for iz in -n..=n {
+            let dz = iz as f32 * step;
+            for iy in -n..=n {
+                let dy = iy as f32 * step;
+                for ix in -n..=n {
+                    let dx = ix as f32 * step;
+                    let px = dx + rng.next_signed_f32() * (0.30 * step);
+                    let py = dy + rng.next_signed_f32() * (0.30 * step);
+                    let pz = dz + rng.next_signed_f32() * (0.30 * step);
+                    if px * px + py * py + pz * pz <= r2 {
+                        points.push([c[0] + px, c[1] + py, c[2] + pz]);
+                    }
+                }
+            }
+        }
+    }
+
+    (points, solid_vol, outer_vol)
+}
+
+#[test]
+fn pmc12670177_effective_volume_accuracy_and_overestimation_reduction() {
+    // Multi-size, multi-porosity synthetic porous tree crowns (40%..=70% internal air voids)
+    // with exact analytical solid foliage volume.
+    let cases: &[(u64, f32, f32)] = &[
+        (101, 0.72, 0.45),
+        (102, 0.75, 0.50),
+        (103, 0.78, 0.55),
+        (104, 0.80, 0.60),
+        (105, 0.82, 0.48),
+        (106, 0.85, 0.65),
+        (107, 0.88, 0.58),
+        (108, 0.90, 0.70),
+        (109, 0.92, 0.52),
+        (110, 0.95, 0.64),
+    ];
+
+    let mut ev_preds = Vec::with_capacity(cases.len());
+    let mut hull_preds = Vec::with_capacity(cases.len());
+    let mut truths = Vec::with_capacity(cases.len());
+
+    for &(seed, radius_m, porosity) in cases {
+        let (points, true_solid_m3, _outer_vol) =
+            generate_analytical_porous_crown(seed, radius_m, porosity);
+        let d_nn = adaptive_voxel_size(&points);
+        assert!(
+            (0.02..=0.15).contains(&d_nn),
+            "adaptive voxel size out of clamp range: {d_nn}"
+        );
+        let voxel_size = (2.0 * d_nn).clamp(0.035, 0.15);
+        let grid = SparseBrickGrid::from_points(&points, voxel_size).unwrap();
+        let metrics = compute_canopy_metrics(&grid, &points);
+        let ch_vol = slice_convex_hull_volume(&points, 5.0 * voxel_size);
+
+        assert!(metrics.occupied_voxels > 0);
+        assert!(metrics.porosity_ratio > 0.25 && metrics.porosity_ratio < 0.95);
+        assert!(metrics.leaf_wall_area_m2 > 0.0);
+        assert!(metrics.canopy_height_m > 0.5);
+        assert!(metrics.crown_diameter_m > 0.5);
+
+        ev_preds.push(f64::from(metrics.voxel_volume_m3));
+        hull_preds.push(f64::from(ch_vol));
+        truths.push(true_solid_m3);
+    }
+
+    let (r2, rmse) = regression_stats(&ev_preds, &truths);
+    let mean_hull_overest: f64 = hull_preds
+        .iter()
+        .zip(truths.iter())
+        .map(|(&h, &t)| (h - t).abs())
+        .sum::<f64>()
+        / (truths.len() as f64);
+    let mean_ev_err: f64 = ev_preds
+        .iter()
+        .zip(truths.iter())
+        .map(|(&e, &t)| (e - t).abs())
+        .sum::<f64>()
+        / (truths.len() as f64);
+    let reduction = 1.0 - (mean_ev_err / mean_hull_overest);
+
+    assert!(
+        r2 >= 0.96,
+        "PMC12670177 R^2 gate failed: got {r2:.4}, want >= 0.96 (RMSE={rmse:.4} m^3)"
+    );
+    assert!(
+        rmse <= 0.03,
+        "PMC12670177 RMSE gate failed: got {rmse:.4} m^3, want <= 0.03 m^3 (R^2={r2:.4})"
+    );
+    assert!(
+        reduction >= 0.50,
+        "over-estimation reduction vs convex hull failed: got {:.1}%, want >= 50%",
+        reduction * 100.0
+    );
+}
+
+#[test]
+fn synth_porous_crown_reduces_hull_overestimation_and_matches_boundary_parity() {
+    let cfg = SyntheticTreeConfig {
+        seed: 0x1234_5678,
+        point_count: 25_000,
+        crown_center_m: [0.0, 0.0, 2.0],
+        crown_radii_m: [0.75, 0.75, 0.85],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    };
+    let crown = generate_porous_crown(&cfg);
+    let grid = SparseBrickGrid::from_points(&crown.points, 0.05).unwrap();
+    let metrics = compute_canopy_metrics(&grid, &crown.points);
+    let ch_vol = slice_convex_hull_volume(&crown.points, 0.25);
+
+    // Effective volume must drastically reduce convex-hull over-estimation.
+    assert!(
+        metrics.voxel_volume_m3 < ch_vol * 0.65,
+        "EV ({:.3}) should be well below convex hull ({:.3})",
+        metrics.voxel_volume_m3,
+        ch_vol
+    );
+    assert!(
+        metrics.porosity_ratio >= 0.30 && metrics.porosity_ratio <= 0.85,
+        "unexpected porosity ratio: {:.3}",
+        metrics.porosity_ratio
+    );
+
+    // Verify SWAR 6-neighbor interior/boundary classification matches brute-force grid query.
+    let mut brute_interior = 0u32;
+    let mut brute_boundary = 0u32;
+    for [vx, vy, vz] in grid.iter_occupied_voxels() {
+        if grid.occupied_neighbor_count_6(vx, vy, vz) == 6 {
+            brute_interior += 1;
+        } else {
+            brute_boundary += 1;
+        }
+    }
+    let expected_vol = ((f64::from(brute_interior) + 0.5 * f64::from(brute_boundary))
+        * f64::from(0.05f32).powi(3)) as f32;
+    assert!(
+        (metrics.voxel_volume_m3 - expected_vol).abs() < 1e-6,
+        "SWAR boundary weighting mismatch: got {}, expected {}",
+        metrics.voxel_volume_m3,
+        expected_vol
+    );
+}
+
+#[test]
+fn spatial_orientation_asymmetric_landmarks_six_cardinal_dda_and_translation_invariance() {
+    // >= 3 asymmetric landmarks at distinct (x, y, z) coordinates plus a cross-brick voxel.
+    let voxels = [[1, 0, 0], [0, 2, 0], [0, 0, 3], [10, 1, 9]];
+    let v = 0.25_f32;
+    let origin = [1.0, -2.0, 0.5];
+    let grid = SparseBrickGrid::from_voxels(&voxels, origin, v).unwrap();
+
+    // Test all 6 cardinal directions (±X, ±Y, ±Z) against every asymmetric voxel!
+    let cardinal_dirs: &[([f32; 3], [i8; 3], usize, f32)] = &[
+        ([1.0, 0.0, 0.0], [-1, 0, 0], 0, 0.0),  // shooting +X hits -X face
+        ([-1.0, 0.0, 0.0], [1, 0, 0], 0, 1.0),  // shooting -X hits +X face
+        ([0.0, 1.0, 0.0], [0, -1, 0], 1, 0.0),  // shooting +Y hits -Y face
+        ([0.0, -1.0, 0.0], [0, 1, 0], 1, 1.0),  // shooting -Y hits +Y face
+        ([0.0, 0.0, 1.0], [0, 0, -1], 2, 0.0),  // shooting +Z hits -Z face
+        ([0.0, 0.0, -1.0], [0, 0, 1], 2, 1.0),  // shooting -Z hits +Z face
+    ];
+
+    for &target in &voxels {
+        let center = grid.voxel_to_world_center(target[0], target[1], target[2]);
+        let vmin = grid.voxel_to_world_min(target[0], target[1], target[2]);
+
+        for &(dir, expected_normal, axis, face_offset) in cardinal_dirs {
+            let standoff = 5.0 * v;
+            let mut ray_origin = center;
+            ray_origin[axis] = if dir[axis] > 0.0 {
+                vmin[axis] - standoff
+            } else {
+                vmin[axis] + v + standoff
+            };
+
+            let hit = raycast_dda(&grid, ray_origin, dir, 20.0)
+                .unwrap_or_else(|| panic!("missed voxel {:?} along dir {:?}", target, dir));
+
+            assert_eq!(hit.voxel, target, "wrong voxel for dir {:?}", dir);
+            assert_eq!(hit.normal, expected_normal, "wrong normal for dir {:?}", dir);
+            assert!(
+                (hit.distance_m - standoff).abs() < 1e-4,
+                "wrong distance for voxel {:?} dir {:?}: got {}, expected {}",
+                target,
+                dir,
+                hit.distance_m,
+                standoff
+            );
+            let expected_face_coord = vmin[axis] + face_offset * v;
+            assert!(
+                (hit.position_m[axis] - expected_face_coord).abs() < 1e-4,
+                "wrong hit face coordinate"
+            );
+        }
+    }
+
+    // Volume and metrics invariance under arbitrary 3D translation.
+    let mut base_pts = Vec::new();
+    for &[vx, vy, vz] in &voxels {
+        base_pts.push(grid.voxel_to_world_center(vx, vy, vz));
+    }
+    // Add a small cluster so slice hull is non-degenerate too.
+    let crown = generate_porous_crown(&SyntheticTreeConfig {
+        seed: 777,
+        point_count: 4_000,
+        crown_center_m: [0.0, 0.0, 2.0],
+        crown_radii_m: [0.6, 0.6, 0.7],
+        target_porosity: 0.5,
+        ..SyntheticTreeConfig::default()
+    });
+    base_pts.extend_from_slice(&crown.points);
+
+    let shift = [17.35_f32, -42.8_f32, 9.125_f32];
+    let shifted_pts: Vec<[f32; 3]> = base_pts
+        .iter()
+        .map(|p| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]])
+        .collect();
+
+    let g1 = SparseBrickGrid::from_points(&base_pts, 0.05).unwrap();
+    let g2 = SparseBrickGrid::from_points(&shifted_pts, 0.05).unwrap();
+    let m1 = compute_canopy_metrics(&g1, &base_pts);
+    let m2 = compute_canopy_metrics(&g2, &shifted_pts);
+
+    assert_eq!(m1.occupied_voxels, m2.occupied_voxels);
+    assert!((m1.voxel_volume_m3 - m2.voxel_volume_m3).abs() < 1e-5);
+    assert!((m1.hull_volume_m3 - m2.hull_volume_m3).abs() < 1e-3);
+    assert!((m1.porosity_ratio - m2.porosity_ratio).abs() < 1e-3);
+    assert!((m1.leaf_wall_area_m2 - m2.leaf_wall_area_m2).abs() < 1e-5);
+    assert!((m1.canopy_height_m - m2.canopy_height_m).abs() < 1e-5);
+    assert!((m1.crown_diameter_m - m2.crown_diameter_m).abs() < 1e-5);
+
+    // Custom row azimuth config check (90 deg rotation along Y-axis).
+    let cfg_y = CanopyConfig {
+        row_azimuth_rad: core::f32::consts::FRAC_PI_2,
+        ..CanopyConfig::default()
+    };
+    let my = compute_canopy_metrics_with_config(&g1, &base_pts, &cfg_y);
+    assert!(my.leaf_wall_area_m2 > 0.0);
+}
+
+#[test]
+fn svf_empty_enclosed_and_half_wall() {
+    // 1. Empty space -> SVF == 1.0
+    let empty_grid = SparseBrickGrid::empty([0.0, 0.0, 0.0], 0.1).unwrap();
+    let svf_empty = compute_svf(&empty_grid, [0.0, 0.0, 0.0], 256);
+    assert!((svf_empty - 1.0).abs() < 1e-6, "empty SVF must be 1.0, got {svf_empty}");
+
+    // 2. Enclosed hollow brick box -> SVF == 0.0
+    let mut box_voxels = Vec::new();
+    for z in 0..16 {
+        for y in 0..16 {
+            for x in 0..16 {
+                if x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15 {
+                    box_voxels.push([x, y, z]);
+                }
+            }
+        }
+    }
+    let box_grid = SparseBrickGrid::from_voxels(&box_voxels, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let svf_box = compute_svf(&box_grid, [0.8, 0.8, 0.8], 256);
+    assert!((svf_box - 0.0).abs() < 1e-6, "enclosed box SVF must be 0.0, got {svf_box}");
+
+    // 3. Large vertical half-wall immediately to +X of origin -> SVF in 0.48..=0.52.
+    // Wall at x = 0 (spans [0.0, 1.0]), y in [-64, 64), z in [0, 64), voxel size = 1.0 m.
+    // Origin at [-0.01, 0.0, 0.5] sees completely open -X sky and fully blocked +X sky.
+    let mut wall_voxels = Vec::new();
+    for z in 0..64 {
+        for y in -64..64 {
+            wall_voxels.push([0, y, z]);
+        }
+    }
+    let wall_grid = SparseBrickGrid::from_voxels(&wall_voxels, [0.0, 0.0, 0.0], 1.0).unwrap();
+    let svf_wall = compute_svf(&wall_grid, [-0.01, 0.0, 0.5], 256);
+    assert!(
+        (0.48..=0.52).contains(&svf_wall),
+        "half-wall SVF must be in 0.48..=0.52, got {svf_wall:.4}"
+    );
+}
+
+#[test]
+fn spray_penetration_and_variable_rate_map_with_gap_shutoff() {
+    // 1. Empty grid -> full exit transmission, zero hits.
+    let empty_grid = SparseBrickGrid::empty([0.0, 0.0, 0.0], 0.1).unwrap();
+    let pen_empty = compute_spray_penetration(&empty_grid, &NozzleConfig::default());
+    assert_eq!(pen_empty.hit_fraction, 0.0);
+    assert!((pen_empty.exit_transmission - 1.0).abs() < 1e-6);
+    assert_eq!(pen_empty.interception_ratio, 0.0);
+
+    // 2. Solid vertical slab of thickness 0.4 m (4 voxels of 0.1 m) at y in [0.0, 0.4].
+    let mut slab_voxels = Vec::new();
+    for z in 0..24 {
+        for y in 0..4 {
+            for x in -8..8 {
+                slab_voxels.push([x, y, z]);
+            }
+        }
+    }
+    let slab_grid = SparseBrickGrid::from_voxels(&slab_voxels, [0.0, 0.0, 0.0], 0.1).unwrap();
+    let nozzle = NozzleConfig {
+        origin_m: [0.0, -1.0, 1.2],
+        aim_dir: [0.0, 1.0, 0.0],
+        fan_half_angle_rad: 0.0, // straight horizontal rays
+        n_rays: 16,
+        max_dist_m: 4.0,
+        extinction_coeff: 2.0,
+    };
+    let pen = compute_spray_penetration(&slab_grid, &nozzle);
+    assert!((pen.hit_fraction - 1.0).abs() < 1e-6);
+    assert!((pen.mean_first_hit_m - 1.0).abs() < 1e-4);
+    assert!((pen.mean_optical_depth_m - 0.4).abs() < 1e-4);
+    let expected_tx = (-2.0_f32 * 0.4_f32).exp();
+    assert!((pen.exit_transmission - expected_tx).abs() < 1e-4);
+    assert!((pen.interception_ratio - (1.0 - expected_tx)).abs() < 1e-4);
+
+    // 3. Variable-rate L/ha spray map including automatic 0.0 L/ha gap shutoff & clamping.
+    let spray_cfg = SprayMapConfig {
+        base_l_ha: 500.0,
+        ref_volume_m3: 1.0,
+        alpha_void: 0.4,
+        min_l_ha: 120.0,
+        max_l_ha: 900.0,
+        gap_threshold_m3: 0.03,
+    };
+    let trees = [
+        // Empty gap -> automatic 0.0 L/ha shutoff
+        TreeSprayInput {
+            tree_id: 1,
+            x_m: 0.0,
+            y_m: 0.0,
+            effective_volume_m3: 0.0,
+            porosity_ratio: 1.0,
+        },
+        // At threshold -> shutoff
+        TreeSprayInput {
+            tree_id: 2,
+            x_m: 2.0,
+            y_m: 0.0,
+            effective_volume_m3: 0.03,
+            porosity_ratio: 0.8,
+        },
+        // Young replant -> clamped to min_l_ha
+        TreeSprayInput {
+            tree_id: 3,
+            x_m: 4.0,
+            y_m: 0.0,
+            effective_volume_m3: 0.15,
+            porosity_ratio: 0.6,
+        },
+        // Nominal porous canopy -> 500 * 1.0 * (1 - 0.4 * 0.5) = 400.0 L/ha
+        TreeSprayInput {
+            tree_id: 4,
+            x_m: 6.0,
+            y_m: 0.0,
+            effective_volume_m3: 1.0,
+            porosity_ratio: 0.5,
+        },
+        // Very dense oversized tree -> clamped to max_l_ha
+        TreeSprayInput {
+            tree_id: 5,
+            x_m: 8.0,
+            y_m: 0.0,
+            effective_volume_m3: 3.0,
+            porosity_ratio: 0.1,
+        },
+    ];
+    let cells = compute_spray_map(&trees, &spray_cfg);
+    assert_eq!(cells.len(), 5);
+    assert_eq!(cells[0].dose_l_ha, 0.0);
+    assert!(cells[0].shutoff);
+    assert_eq!(cells[1].dose_l_ha, 0.0);
+    assert!(cells[1].shutoff);
+    assert!((cells[2].dose_l_ha - 120.0).abs() < 1e-4);
+    assert!(!cells[2].shutoff);
+    assert!((cells[3].dose_l_ha - 400.0).abs() < 1e-4);
+    assert!(!cells[3].shutoff);
+    assert!((cells[4].dose_l_ha - 900.0).abs() < 1e-4);
+    assert!(!cells[4].shutoff);
+}
+
+#[test]
+fn adaptive_voxel_size_accuracy_and_clamping() {
+    // Empty and single point fall back to 0.05 m.
+    assert!((adaptive_voxel_size(&[]) - 0.05).abs() < 1e-6);
+    assert!((adaptive_voxel_size(&[[1.0, 2.0, 3.0]]) - 0.05).abs() < 1e-6);
+
+    // Regular 3D lattice with spacing 0.06 m -> d_nn == 0.06 m.
+    let mut lat = Vec::new();
+    for z in 0..8 {
+        for y in 0..8 {
+            for x in 0..8 {
+                lat.push([x as f32 * 0.06, y as f32 * 0.06, z as f32 * 0.06]);
+            }
+        }
+    }
+    let d_lat = adaptive_voxel_size(&lat);
+    assert!(
+        (d_lat - 0.06).abs() < 1e-3,
+        "expected 0.06 m on 6 cm lattice, got {d_lat:.4}"
+    );
+
+    // Very dense cloud (0.004 m spacing) -> clamped to 0.02 m.
+    let dense: Vec<[f32; 3]> = (0..64).map(|i| [i as f32 * 0.004, 0.0, 0.0]).collect();
+    assert!((adaptive_voxel_size(&dense) - 0.02).abs() < 1e-6);
+
+    // Very sparse cloud (0.50 m spacing) -> clamped to 0.15 m.
+    let sparse: Vec<[f32; 3]> = (0..32).map(|i| [i as f32 * 0.50, 0.0, 0.0]).collect();
+    assert!((adaptive_voxel_size(&sparse) - 0.15).abs() < 1e-6);
+}
