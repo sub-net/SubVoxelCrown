@@ -779,6 +779,7 @@ name = "sub-voxelcrown-cli"
 version = "0.3.0"
 dependencies = [
  "sub-voxelcrown-core",
+ "sub-voxelcrown-wgpu",
 ]
 
 [[package]]

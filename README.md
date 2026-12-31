@@ -11,7 +11,7 @@
 | Crate | Artifact | Purpose |
 |---|---|---|
 | `sub-voxelcrown-core` | `sub_voxelcrown_core` | `#![no_std]` + `alloc` sparse `8×8×8` bitmask voxel grid, `SVC1` wire codec, adaptive Canopy Effective Volume (`EV`) estimator, Fast GICP registration, trunk caliper fitter, 3D DDA raycaster (`raycast_dda`, `raycast_dda_packet4`), variable-rate `L/ha` spray mapper, optional `simd` acceleration, and optional `parallel` (`rayon`) batch APIs. |
-| `sub-voxelcrown-cli` | `sub-voxelcrown` | Command-line interface (`voxelize`, `metrics`, `caliper`, `raycast`, `spray-map`, `bench`) with `simd` and `parallel` enabled by default. |
+| `sub-voxelcrown-cli` | `sub-voxelcrown` | Command-line interface (`voxelize`, `metrics`, `caliper`, `raycast`, `spray-map`, `bench`) with `simd` and `parallel` enabled by default (lean binary with zero GPU runtime dependency) plus optional `gpu` feature (`--features gpu`) for `bench --gpu`. |
 | `sub-voxelcrown-ffi` | `libsub_voxelcrown` | Panic-safe C99 FFI (`cdylib` + `staticlib` + `rlib`), header `include/sub_voxelcrown.h`, ELF SONAME `libsub_voxelcrown.so.0`, and `sub-voxelcrown.pc` pkg-config metadata (`simd` enabled by default). |
 | `sub-voxelcrown-wasm` | `sub_voxelcrown_wasm` | `wasm-bindgen` bindings for browser-side `SVC1` brick decoding, encoding, and canopy metrics inspection (optional `simd` feature for WebAssembly `simd128`). |
 | `sub-voxelcrown-wgpu` | `sub_voxelcrown_wgpu` | Portable `#![forbid(unsafe_code)]` WGSL GPU compute engine (`wgpu` 24) with 5 baseline compute shaders and zero-reallocation `GpuWorkspace` buffer/bind-group reuse, validating all shaders under `naga::valid::Capabilities::empty()` for Vulkan, Metal, DX12, and WebGPU (`wasm32-unknown-unknown`). |
@@ -93,7 +93,7 @@ The decoder strictly validates magic, version, CRC32C, positive finite `voxel_si
 
 4. **Multi-Core `rayon` Batching & Portable WGSL GPU Compute**
    - **CPU multi-core (`--features parallel`):** Deterministic `rayon` batch APIs (`voxelize_batch`, `compute_metrics_batch`, `raycast_batch`, `compute_svf_batch`, `align_gicp_batch`) scale orchard-row processing across all CPU cores while matching sequential output bit-for-bit.
-   - **Portable GPU compute (`sub-voxelcrown-wgpu`):** Five baseline WGSL compute shaders (`dda_raycast.wgsl`, `svf_hemisphere.wgsl`, `voxelize.wgsl`, `canopy_neighbors.wgsl`, `spray_penetration.wgsl`) with 1-bit brick occupancy pre-filtering (`occ_words`) and zero-reallocation `GpuWorkspace` buffer/bind-group reuse, validated offline against `naga::valid::Capabilities::empty()` (no subgroups, `<= 5` storage buffers per shader, no 64-bit atomics) for portable execution on Vulkan, Metal, DX12, and WebGPU.
+   - **Portable GPU compute (`sub-voxelcrown-wgpu`):** Five baseline WGSL compute shaders (`dda_raycast.wgsl`, workgroup-parallel `svf_hemisphere.wgsl`, `voxelize.wgsl`, `canopy_neighbors.wgsl`, `spray_penetration.wgsl`) with 1-bit brick occupancy pre-filtering (`occ_words`) and zero-reallocation `GpuWorkspace` buffer/bind-group reuse, validated offline against `naga::valid::Capabilities::empty()` (no subgroups, `<= 5` storage buffers per shader, `<= 4 KiB` workgroup memory, no 64-bit atomics) for portable execution on Vulkan, Metal, DX12, and WebGPU. `svf_hemisphere.wgsl` dispatches one `@workgroup_size(64, 1, 1)` workgroup per query origin, striding hemisphere rays across 64 lanes and combining visibility via a uniform shared-memory binary tree reduction (`512 B` workgroup memory) for high GPU occupancy even on small sensor batches.
 
 ## Usage
 
@@ -138,7 +138,7 @@ let batch_svf = compute_svf_batch(&restored, &[[0.0, 0.0, 0.5], [0.2, 0.0, 0.5]]
 
 ### Portable GPU Compute (`sub-voxelcrown-wgpu`)
 
-`sub-voxelcrown-wgpu` compiles with `#![forbid(unsafe_code)]` on both native platforms and `wasm32-unknown-unknown`, and all 5 WGSL shaders (`dda_raycast`, `svf_hemisphere`, `voxelize`, `canopy_neighbors`, `spray_penetration`) are verified offline with `naga::valid::Capabilities::empty()` during `cargo test -p sub-voxelcrown-wgpu`.
+`sub-voxelcrown-wgpu` compiles with `#![forbid(unsafe_code)]` on both native platforms and `wasm32-unknown-unknown`, and all 5 WGSL shaders (`dda_raycast`, workgroup-parallel `svf_hemisphere`, `voxelize`, `canopy_neighbors`, `spray_penetration`) are verified offline with `naga::valid::Capabilities::empty()` during `cargo test -p sub-voxelcrown-wgpu`.
 
 ```rust
 use sub_voxelcrown_core::{NozzleConfig, SparseBrickGrid};
@@ -150,11 +150,11 @@ let mut ws = GpuWorkspace::new(); // reusable grow-only buffers & cached bind gr
 
 // Batch 3D bitmask DDA raycasting on GPU (zero per-call buffer reallocation)
 let rays = [GpuRay::new([-2.5, 0.0, 1.8], [1.0, 0.0, 0.0], 10.0)];
-let hits = gpu_grid.raycast_batch_with(&ctx, &mut ws, &rays)?;
+let hits = gpu_grid.raycast_batch_with(&ctx, &rays, &mut ws)?;
 
-// Batch hemispherical SVF, side-row spray penetration, and SWAR interior/boundary voxel stats
-let svfs = gpu_grid.compute_svf_batch_with(&ctx, &mut ws, &[[0.0, 0.0, 0.5]], 256)?;
-let spray = gpu_grid.compute_spray_penetration_with(&ctx, &mut ws, &NozzleConfig::default())?;
+// Workgroup-parallel hemispherical SVF (64 lanes/origin), side-row spray penetration, and SWAR voxel stats
+let svfs = gpu_grid.compute_svf_batch_with(&ctx, &[[0.0, 0.0, 0.5]], 256, &mut ws)?;
+let spray = gpu_grid.compute_spray_penetration_with(&ctx, &NozzleConfig::default(), &mut ws)?;
 let stats = gpu_grid.compute_voxel_stats_with(&ctx, &mut ws)?;
 ```
 
@@ -183,9 +183,14 @@ sub-voxelcrown raycast --input tree.svc1 --origin -3,0,1.5 --dir 1,0,0 --max-dis
 # Generate variable-rate L/ha spray prescription cells
 sub-voxelcrown spray-map --synthetic --trees 8 --json
 
-# Run deterministic performance benchmarks (reports active SIMD backend, packet DDA, and rayon batching)
+# Run deterministic CPU performance benchmarks (reports active SIMD backend, packet DDA, and rayon batching)
 sub-voxelcrown bench
 sub-voxelcrown bench --json
+
+# Optional GPU compute benchmark (requires rebuilding with `--features gpu`; default builds omit wgpu)
+cargo build --release -p sub-voxelcrown-cli --features gpu
+sub-voxelcrown bench --gpu
+sub-voxelcrown bench --gpu --json
 ```
 
 ### C99 FFI (`libsub_voxelcrown`)

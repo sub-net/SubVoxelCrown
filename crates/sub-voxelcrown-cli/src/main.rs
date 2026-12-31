@@ -20,6 +20,10 @@ use sub_voxelcrown_core::{
     fit_trunk_caliper, raycast_dda, simd_backend_name, GicpConfig, NozzleConfig, Se3Transform,
     SparseBrickGrid, SprayMapConfig, TreeSprayInput, BRICK_BYTES,
 };
+#[cfg(feature = "gpu")]
+use sub_voxelcrown_wgpu::{
+    voxelize_points_with, GpuBrickGrid, GpuContext, GpuRay, GpuWorkspace, WgpuError,
+};
 
 fn main() {
     let mut args = env::args().skip(1);
@@ -61,7 +65,7 @@ USAGE:
   sub-voxelcrown caliper   [--input <xyz|csv> | --dormant <path> --leafed <path> | --synthetic] [--z-min <m>] [--z-max <m>] [--json]
   sub-voxelcrown raycast   [--input <in.svc1> | --synthetic] [--origin <x,y,z>] [--dir <x,y,z>] [--max-dist <m>] [--svf] [--rays <n>] [--json]
   sub-voxelcrown spray-map [--input <csv|xyz> | --synthetic] [--trees <n>] [--base-l-ha <v>] [--min-l-ha <v>] [--max-l-ha <v>] [--ref-volume <m3>] [--alpha-void <v>] [--gap-threshold <m3>] [--csv | --json]
-  sub-voxelcrown bench     [--iters <n>] [--json]
+  sub-voxelcrown bench     [--iters <n>] [--gpu] [--json]
   sub-voxelcrown --version | --help",
         env!("CARGO_PKG_VERSION")
     );
@@ -1017,14 +1021,22 @@ impl BenchMetrics {
     }
 }
 
-fn cmd_bench(args: &[String]) -> Result<(), String> {
+struct BenchArgs {
+    json: bool,
+    gpu: bool,
+    iters_override: Option<usize>,
+}
+
+fn parse_bench_args(args: &[String]) -> Result<BenchArgs, String> {
     let mut json = false;
+    let mut gpu = false;
     let mut iters_override: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--gpu" => gpu = true,
             "--iters" => {
                 let n = parse_usize(next_arg(args, &mut i, "--iters")?, "--iters")?;
                 if n == 0 {
@@ -1036,6 +1048,533 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+
+    Ok(BenchArgs {
+        json,
+        gpu,
+        iters_override,
+    })
+}
+
+fn build_bench_direction_table<const N: usize>() -> [[f32; 3]; N] {
+    let mut dirs = [[0.0f32; 3]; N];
+    let golden = PI * (3.0 - 5.0_f32.sqrt());
+    for (k, d) in dirs.iter_mut().enumerate() {
+        let z = (k as f32 + 0.5) / (N as f32);
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let theta = golden * (k as f32);
+        *d = [r * theta.cos(), r * theta.sin(), z];
+    }
+    dirs
+}
+
+fn build_svf_grid_origins() -> Vec<[f32; 3]> {
+    let mut origins = Vec::with_capacity(64);
+    for gy in 0..8usize {
+        for gx in 0..8usize {
+            let ox = -0.7 + (gx as f32) * 0.2;
+            let oy = -0.7 + (gy as f32) * 0.2;
+            origins.push([ox, oy, 0.6]);
+        }
+    }
+    origins
+}
+
+#[cfg(feature = "gpu")]
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(feature = "gpu")]
+fn dense_voxelize_bounds(grid: &SparseBrickGrid) -> ([f32; 3], [u32; 3]) {
+    let origin = grid.origin_xyz_m();
+    let vs = grid.voxel_size_m();
+    let [min_bx, min_by, min_bz, max_bx, max_by, max_bz] = grid.bbox_bricks();
+    let brick_m = 8.0 * vs;
+    let dense_origin = [
+        origin[0] + f32::from(min_bx) * brick_m,
+        origin[1] + f32::from(min_by) * brick_m,
+        origin[2] + f32::from(min_bz) * brick_m,
+    ];
+    let dims = [
+        (i32::from(max_bx) - i32::from(min_bx) + 1).max(1) as u32,
+        (i32::from(max_by) - i32::from(min_by) + 1).max(1) as u32,
+        (i32::from(max_bz) - i32::from(min_bz) + 1).max(1) as u32,
+    ];
+    (dense_origin, dims)
+}
+
+#[cfg(feature = "gpu")]
+struct GpuBenchMetrics {
+    adapter_name: String,
+    adapter_backend: String,
+    adapter_device_type: String,
+    tree_points: usize,
+    tree_vox_ms: f64,
+    tree_vox_mpts_per_s: f64,
+    plot_points: usize,
+    plot_vox_ms: f64,
+    plot_vox_mpts_per_s: f64,
+    dda_bricks: usize,
+    dda_rays: usize,
+    dda_ms: f64,
+    dda_mrays_per_sec: f64,
+    dda_hits: u64,
+    dda_cpu_hits: u64,
+    dda_parity_ok: bool,
+    svf_rays_per_origin: u32,
+    svf_single_ms: f64,
+    svf_single_mrays_per_sec: f64,
+    svf_single_val: f32,
+    svf_batch_origins: usize,
+    svf_batch_ms: f64,
+    svf_batch_mrays_per_sec: f64,
+    spray_64_ms: f64,
+    spray_64_interception: f32,
+    spray_1024_ms: f64,
+    spray_1024_interception: f32,
+    neighbors_small_bricks: usize,
+    neighbors_small_ms: f64,
+    neighbors_small_occupied: u32,
+    neighbors_large_bricks: usize,
+    neighbors_large_ms: f64,
+    neighbors_large_occupied: u32,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuBenchMetrics {
+    fn format_json(&self) -> String {
+        format!(
+            "{{\"gpu\":{{\"available\":true,\"adapter\":{{\"name\":\"{}\",\"backend\":\"{}\",\"device_type\":\"{}\"}},\"voxelize\":{{\"tree_points\":{},\"tree_ms\":{:.3},\"tree_mpts_per_s\":{:.2},\"plot_points\":{},\"plot_ms\":{:.3},\"plot_mpts_per_s\":{:.2}}},\"dda_raycast\":{{\"bricks\":{},\"rays_per_batch\":{},\"median_ms\":{:.3},\"mrays_per_sec\":{:.3},\"hits\":{},\"cpu_hits\":{},\"parity_ok\":{}}},\"svf_256\":{{\"rays_per_origin\":{},\"single_ms\":{:.4},\"single_mrays_per_sec\":{:.3},\"single_svf\":{:.4},\"batch_origins\":{},\"batch_ms\":{:.4},\"batch_mrays_per_sec\":{:.3}}},\"spray_penetration\":{{\"rays_64_ms\":{:.4},\"rays_64_interception\":{:.4},\"rays_1024_ms\":{:.4},\"rays_1024_interception\":{:.4}}},\"canopy_neighbors\":{{\"small_bricks\":{},\"small_ms\":{:.4},\"small_occupied\":{},\"large_bricks\":{},\"large_ms\":{:.4},\"large_occupied\":{}}}}}}}",
+            escape_json_str(&self.adapter_name),
+            escape_json_str(&self.adapter_backend),
+            escape_json_str(&self.adapter_device_type),
+            self.tree_points,
+            self.tree_vox_ms,
+            self.tree_vox_mpts_per_s,
+            self.plot_points,
+            self.plot_vox_ms,
+            self.plot_vox_mpts_per_s,
+            self.dda_bricks,
+            self.dda_rays,
+            self.dda_ms,
+            self.dda_mrays_per_sec,
+            self.dda_hits,
+            self.dda_cpu_hits,
+            self.dda_parity_ok,
+            self.svf_rays_per_origin,
+            self.svf_single_ms,
+            self.svf_single_mrays_per_sec,
+            self.svf_single_val,
+            self.svf_batch_origins,
+            self.svf_batch_ms,
+            self.svf_batch_mrays_per_sec,
+            self.spray_64_ms,
+            self.spray_64_interception,
+            self.spray_1024_ms,
+            self.spray_1024_interception,
+            self.neighbors_small_bricks,
+            self.neighbors_small_ms,
+            self.neighbors_small_occupied,
+            self.neighbors_large_bricks,
+            self.neighbors_large_ms,
+            self.neighbors_large_occupied,
+        )
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn cmd_bench_gpu(json: bool, iters_override: Option<usize>) -> Result<(), String> {
+    let ctx = match GpuContext::new_blocking() {
+        Ok(ctx) => ctx,
+        Err(WgpuError::NoAdapter) => {
+            if json {
+                println!(
+                    "{{\"gpu\":{{\"available\":false,\"reason\":\"no GPU adapter available\"}}}}"
+                );
+            } else {
+                println!("gpu         : no GPU adapter available");
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(format!("GPU initialization failed: {e}")),
+    };
+
+    let info = ctx.adapter_info();
+    let mut ws = GpuWorkspace::new();
+
+    let is_debug = cfg!(debug_assertions);
+    let iters = iters_override.unwrap_or(if is_debug { 3 } else { 7 });
+    let warmup = if is_debug { 1 } else { 2 };
+    let rays_per_batch = if is_debug { 20_000usize } else { 200_000usize };
+
+    // Shared synthetic scenes matching the CPU benchmark.
+    let tree_cfg = SyntheticTreeConfig {
+        point_count: 25_000,
+        crown_radii_m: [0.75, 0.75, 0.85],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        ..SyntheticTreeConfig::default()
+    };
+    let tree_pts = generate_tree_point_cloud(&tree_cfg);
+    let tree_grid = SparseBrickGrid::from_points(&tree_pts, 0.05).map_err(|e| e.to_string())?;
+    let (tree_origin, tree_dims) = dense_voxelize_bounds(&tree_grid);
+
+    let plot_pts = generate_large_plot_points();
+    let plot_grid = SparseBrickGrid::from_points(&plot_pts, 0.05).map_err(|e| e.to_string())?;
+    let (plot_origin, plot_dims) = dense_voxelize_bounds(&plot_grid);
+
+    let dda_cfg = SyntheticTreeConfig {
+        seed: 0x4444_4100_0000_0200,
+        point_count: 35_000,
+        crown_center_m: [0.0, 0.0, 2.2],
+        crown_radii_m: [1.18, 1.18, 1.25],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    };
+    let dda_pts = generate_tree_point_cloud(&dda_cfg);
+    let dda_grid = SparseBrickGrid::from_points(&dda_pts, 0.05).map_err(|e| e.to_string())?;
+    let gpu_dda_grid = GpuBrickGrid::upload(&ctx, &dda_grid).map_err(|e| e.to_string())?;
+    let gpu_plot_grid = GpuBrickGrid::upload(&ctx, &plot_grid).map_err(|e| e.to_string())?;
+
+    // 1. GPU voxelize (25k pts & 200k pts)
+    for _ in 0..warmup {
+        let b = voxelize_points_with(&ctx, &tree_pts, tree_origin, 0.05, tree_dims, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(b.len());
+    }
+    let mut tree_vox_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let b = voxelize_points_with(&ctx, &tree_pts, tree_origin, 0.05, tree_dims, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(b.len());
+        tree_vox_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let tree_vox_ms = median_f64(&mut tree_vox_samples);
+    let tree_vox_mpts_per_s = (tree_pts.len() as f64) / (tree_vox_ms.max(1e-6) * 1_000.0);
+
+    for _ in 0..warmup {
+        let b = voxelize_points_with(&ctx, &plot_pts, plot_origin, 0.05, plot_dims, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(b.len());
+    }
+    let mut plot_vox_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let b = voxelize_points_with(&ctx, &plot_pts, plot_origin, 0.05, plot_dims, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(b.len());
+        plot_vox_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let plot_vox_ms = median_f64(&mut plot_vox_samples);
+    let plot_vox_mpts_per_s = (plot_pts.len() as f64) / (plot_vox_ms.max(1e-6) * 1_000.0);
+
+    // 2. GPU dda_raycast (200k rays on 190-brick crown + exact CPU hit parity check)
+    const DIR_TABLE: usize = 1024;
+    let dirs = build_bench_direction_table::<DIR_TABLE>();
+    let svf_origin = [0.0f32, 0.0, 0.6];
+    let mut cpu_dir_hits = [false; DIR_TABLE];
+    for (k, &d) in dirs.iter().enumerate() {
+        cpu_dir_hits[k] = raycast_dda(&dda_grid, svf_origin, d, 12.0).is_some();
+    }
+    let mut gpu_rays = Vec::with_capacity(rays_per_batch);
+    let mut dda_cpu_hits = 0u64;
+    for r in 0..rays_per_batch {
+        let k = r & (DIR_TABLE - 1);
+        gpu_rays.push(GpuRay::new(svf_origin, dirs[k], 12.0));
+        if cpu_dir_hits[k] {
+            dda_cpu_hits += 1;
+        }
+    }
+
+    for _ in 0..warmup {
+        let hits = gpu_dda_grid
+            .raycast_batch_with(&ctx, &gpu_rays, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(hits.len());
+    }
+    let mut dda_samples = Vec::with_capacity(iters);
+    let mut dda_hits = 0u64;
+    let mut dda_parity_ok = true;
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let hits = gpu_dda_grid
+            .raycast_batch_with(&ctx, &gpu_rays, &mut ws)
+            .map_err(|e| e.to_string())?;
+        dda_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        let mut h_count = 0u64;
+        let mut all_match = hits.len() == rays_per_batch;
+        for (r, h) in hits.iter().enumerate() {
+            let is_hit = h.is_hit();
+            if is_hit {
+                h_count += 1;
+            }
+            if is_hit != cpu_dir_hits[r & (DIR_TABLE - 1)] {
+                all_match = false;
+            }
+        }
+        dda_hits = black_box(h_count);
+        dda_parity_ok = all_match && dda_hits == dda_cpu_hits;
+    }
+    let dda_ms = median_f64(&mut dda_samples);
+    let dda_mrays_per_sec = (rays_per_batch as f64) / (dda_ms.max(1e-6) * 1_000.0);
+
+    // 3. GPU svf_256 (single origin & 64-origin batch using workgroup-parallel shader)
+    const SVF_RAYS: u32 = 256;
+    let single_origins = [svf_origin];
+    let mut svf_single_val = 0.0f32;
+    for _ in 0..warmup {
+        let svfs = gpu_dda_grid
+            .compute_svf_batch_with(&ctx, &single_origins, SVF_RAYS, &mut ws)
+            .map_err(|e| e.to_string())?;
+        svf_single_val = black_box(svfs[0]);
+    }
+    let mut svf_single_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let svfs = gpu_dda_grid
+            .compute_svf_batch_with(&ctx, &single_origins, SVF_RAYS, &mut ws)
+            .map_err(|e| e.to_string())?;
+        svf_single_val = black_box(svfs[0]);
+        svf_single_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let svf_single_ms = median_f64(&mut svf_single_samples);
+    let svf_single_mrays_per_sec = f64::from(SVF_RAYS) / (svf_single_ms.max(1e-6) * 1_000.0);
+
+    let batch_origins = build_svf_grid_origins();
+    for _ in 0..warmup {
+        let svfs = gpu_dda_grid
+            .compute_svf_batch_with(&ctx, &batch_origins, SVF_RAYS, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(svfs.len());
+    }
+    let mut svf_batch_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let svfs = gpu_dda_grid
+            .compute_svf_batch_with(&ctx, &batch_origins, SVF_RAYS, &mut ws)
+            .map_err(|e| e.to_string())?;
+        black_box(svfs.len());
+        svf_batch_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let svf_batch_ms = median_f64(&mut svf_batch_samples);
+    let svf_batch_mrays_per_sec =
+        ((batch_origins.len() * SVF_RAYS as usize) as f64) / (svf_batch_ms.max(1e-6) * 1_000.0);
+
+    // 4. GPU spray_penetration (64 & 1024 rays)
+    let nozzle_64 = NozzleConfig {
+        origin_m: [0.0, -2.0, 2.2],
+        aim_dir: [0.0, 1.0, 0.0],
+        max_dist_m: 5.0,
+        n_rays: 64,
+        ..NozzleConfig::default()
+    };
+    let nozzle_1024 = NozzleConfig {
+        n_rays: 1024,
+        ..nozzle_64
+    };
+
+    let mut spray_64_interception = 0.0f32;
+    for _ in 0..warmup {
+        let sp = gpu_dda_grid
+            .compute_spray_penetration_with(&ctx, &nozzle_64, &mut ws)
+            .map_err(|e| e.to_string())?;
+        spray_64_interception = black_box(sp.interception_ratio);
+    }
+    let mut spray_64_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let sp = gpu_dda_grid
+            .compute_spray_penetration_with(&ctx, &nozzle_64, &mut ws)
+            .map_err(|e| e.to_string())?;
+        spray_64_interception = black_box(sp.interception_ratio);
+        spray_64_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let spray_64_ms = median_f64(&mut spray_64_samples);
+
+    let mut spray_1024_interception = 0.0f32;
+    for _ in 0..warmup {
+        let sp = gpu_dda_grid
+            .compute_spray_penetration_with(&ctx, &nozzle_1024, &mut ws)
+            .map_err(|e| e.to_string())?;
+        spray_1024_interception = black_box(sp.interception_ratio);
+    }
+    let mut spray_1024_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let sp = gpu_dda_grid
+            .compute_spray_penetration_with(&ctx, &nozzle_1024, &mut ws)
+            .map_err(|e| e.to_string())?;
+        spray_1024_interception = black_box(sp.interception_ratio);
+        spray_1024_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let spray_1024_ms = median_f64(&mut spray_1024_samples);
+
+    // 5. GPU canopy_neighbors (190 & 1,332 bricks)
+    let mut small_occupied = 0u32;
+    for _ in 0..warmup {
+        let st = gpu_dda_grid
+            .compute_voxel_stats_with(&ctx, &mut ws)
+            .map_err(|e| e.to_string())?;
+        small_occupied = black_box(st.occupied);
+    }
+    let mut nb_small_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let st = gpu_dda_grid
+            .compute_voxel_stats_with(&ctx, &mut ws)
+            .map_err(|e| e.to_string())?;
+        small_occupied = black_box(st.occupied);
+        nb_small_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let neighbors_small_ms = median_f64(&mut nb_small_samples);
+
+    let mut large_occupied = 0u32;
+    for _ in 0..warmup {
+        let st = gpu_plot_grid
+            .compute_voxel_stats_with(&ctx, &mut ws)
+            .map_err(|e| e.to_string())?;
+        large_occupied = black_box(st.occupied);
+    }
+    let mut nb_large_samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t0 = Instant::now();
+        let st = gpu_plot_grid
+            .compute_voxel_stats_with(&ctx, &mut ws)
+            .map_err(|e| e.to_string())?;
+        large_occupied = black_box(st.occupied);
+        nb_large_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let neighbors_large_ms = median_f64(&mut nb_large_samples);
+
+    let report = GpuBenchMetrics {
+        adapter_name: info.name.clone(),
+        adapter_backend: info.backend.clone(),
+        adapter_device_type: info.device_type.clone(),
+        tree_points: tree_pts.len(),
+        tree_vox_ms,
+        tree_vox_mpts_per_s,
+        plot_points: plot_pts.len(),
+        plot_vox_ms,
+        plot_vox_mpts_per_s,
+        dda_bricks: dda_grid.brick_count(),
+        dda_rays: rays_per_batch,
+        dda_ms,
+        dda_mrays_per_sec,
+        dda_hits,
+        dda_cpu_hits,
+        dda_parity_ok,
+        svf_rays_per_origin: SVF_RAYS,
+        svf_single_ms,
+        svf_single_mrays_per_sec,
+        svf_single_val,
+        svf_batch_origins: batch_origins.len(),
+        svf_batch_ms,
+        svf_batch_mrays_per_sec,
+        spray_64_ms,
+        spray_64_interception,
+        spray_1024_ms,
+        spray_1024_interception,
+        neighbors_small_bricks: dda_grid.brick_count(),
+        neighbors_small_ms,
+        neighbors_small_occupied: small_occupied,
+        neighbors_large_bricks: plot_grid.brick_count(),
+        neighbors_large_ms,
+        neighbors_large_occupied: large_occupied,
+    };
+
+    if json {
+        println!("{}", report.format_json());
+    } else {
+        println!("=== SubVoxelCrown GPU Benchmark ===");
+        println!(
+            "adapter     : {} ({}, {})",
+            report.adapter_name, report.adapter_backend, report.adapter_device_type
+        );
+        println!(
+            "voxelize    : {} pts={:.3} ms ({:.2} M pts/s) | {} pts={:.3} ms ({:.2} M pts/s)",
+            report.tree_points,
+            report.tree_vox_ms,
+            report.tree_vox_mpts_per_s,
+            report.plot_points,
+            report.plot_vox_ms,
+            report.plot_vox_mpts_per_s
+        );
+        println!(
+            "dda_raycast : bricks={} rays={} median={:.3} ms ({:.3} M rays/s, hits={}/{}, parity_ok={})",
+            report.dda_bricks,
+            report.dda_rays,
+            report.dda_ms,
+            report.dda_mrays_per_sec,
+            report.dda_hits,
+            report.dda_cpu_hits,
+            report.dda_parity_ok
+        );
+        println!(
+            "svf_256     : 1x{}={:.4} ms ({:.3} M rays/s, svf={:.4}) | {}x{}={:.4} ms ({:.3} M rays/s)",
+            report.svf_rays_per_origin,
+            report.svf_single_ms,
+            report.svf_single_mrays_per_sec,
+            report.svf_single_val,
+            report.svf_batch_origins,
+            report.svf_rays_per_origin,
+            report.svf_batch_ms,
+            report.svf_batch_mrays_per_sec
+        );
+        println!(
+            "spray_pen   : 64={:.4} ms (interception={:.4}) | 1024={:.4} ms (interception={:.4})",
+            report.spray_64_ms,
+            report.spray_64_interception,
+            report.spray_1024_ms,
+            report.spray_1024_interception
+        );
+        println!(
+            "neighbors   : {} bricks={:.4} ms (occupied={}) | {} bricks={:.4} ms (occupied={})",
+            report.neighbors_small_bricks,
+            report.neighbors_small_ms,
+            report.neighbors_small_occupied,
+            report.neighbors_large_bricks,
+            report.neighbors_large_ms,
+            report.neighbors_large_occupied
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "gpu"))]
+fn cmd_bench_gpu(_json: bool, _iters_override: Option<usize>) -> Result<(), String> {
+    Err(
+        "bench --gpu requires the optional 'gpu' feature; rebuild with `cargo build -p sub-voxelcrown-cli --features gpu`"
+            .into(),
+    )
+}
+
+fn cmd_bench(args: &[String]) -> Result<(), String> {
+    let parsed = parse_bench_args(args)?;
+    if parsed.gpu {
+        return cmd_bench_gpu(parsed.json, parsed.iters_override);
+    }
+    let json = parsed.json;
+    let iters_override = parsed.iters_override;
 
     let is_debug = cfg!(debug_assertions);
     let ev_iters = iters_override.unwrap_or(if is_debug { 3 } else { 15 });
@@ -1137,14 +1676,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     // Deterministic precomputed direction fan so timing measures pure DDA traversal.
     const DIR_TABLE: usize = 1024;
-    let mut dirs = [[0.0f32; 3]; DIR_TABLE];
-    let golden = PI * (3.0 - 5.0_f32.sqrt());
-    for (k, d) in dirs.iter_mut().enumerate() {
-        let z = (k as f32 + 0.5) / (DIR_TABLE as f32);
-        let r = (1.0 - z * z).max(0.0).sqrt();
-        let theta = golden * (k as f32);
-        *d = [r * theta.cos(), r * theta.sin(), z];
-    }
+    let dirs = build_bench_direction_table::<DIR_TABLE>();
     let svf_origin = [0.0f32, 0.0, 0.6];
 
     for _ in 0..ray_warmup {
@@ -1479,14 +2011,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let par_metrics_ms = median_f64(&mut par_metrics_times_ms);
     let par_metrics_trees_per_sec = (PAR_TREES as f64) * 1000.0 / par_metrics_ms.max(1e-6);
 
-    let mut par_svf_origins = Vec::with_capacity(PAR_SVF_ORIGINS);
-    for gy in 0..8usize {
-        for gx in 0..8usize {
-            let ox = -0.7 + (gx as f32) * 0.2;
-            let oy = -0.7 + (gy as f32) * 0.2;
-            par_svf_origins.push([ox, oy, 0.6]);
-        }
-    }
+    let par_svf_origins = build_svf_grid_origins();
     for _ in 0..par_warmup {
         let svfs = compute_svf_batch(
             black_box(&dda_grid),
@@ -1727,6 +2252,106 @@ mod tests {
             "expected >= 1000 bricks, got {}",
             grid.brick_count()
         );
+    }
+
+    #[test]
+    fn parse_bench_args_supports_gpu_and_json_flags() {
+        let def = parse_bench_args(&[]).unwrap();
+        assert!(!def.gpu);
+        assert!(!def.json);
+        assert_eq!(def.iters_override, None);
+
+        let gpu_only = parse_bench_args(&["--gpu".to_string()]).unwrap();
+        assert!(gpu_only.gpu);
+        assert!(!gpu_only.json);
+        assert_eq!(gpu_only.iters_override, None);
+
+        let all = parse_bench_args(&[
+            "--gpu".to_string(),
+            "--json".to_string(),
+            "--iters".to_string(),
+            "3".to_string(),
+        ])
+        .unwrap();
+        assert!(all.gpu);
+        assert!(all.json);
+        assert_eq!(all.iters_override, Some(3));
+
+        assert!(parse_bench_args(&["--iters".to_string(), "0".to_string()]).is_err());
+        assert!(parse_bench_args(&["--nope".to_string()]).is_err());
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    #[test]
+    fn bench_gpu_without_feature_returns_clear_error() {
+        let err = cmd_bench(&["--gpu".to_string()]).unwrap_err();
+        assert!(
+            err.contains("--features gpu"),
+            "expected --features gpu hint, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_bench_json_contains_required_keys() {
+        let sample = GpuBenchMetrics {
+            adapter_name: "Test \"GPU\"\\0".to_string(),
+            adapter_backend: "Vulkan".to_string(),
+            adapter_device_type: "DiscreteGpu".to_string(),
+            tree_points: 25_000,
+            tree_vox_ms: 0.42,
+            tree_vox_mpts_per_s: 59.52,
+            plot_points: 200_000,
+            plot_vox_ms: 1.85,
+            plot_vox_mpts_per_s: 108.11,
+            dda_bricks: 190,
+            dda_rays: 200_000,
+            dda_ms: 1.25,
+            dda_mrays_per_sec: 160.0,
+            dda_hits: 75_270,
+            dda_cpu_hits: 75_270,
+            dda_parity_ok: true,
+            svf_rays_per_origin: 256,
+            svf_single_ms: 0.08,
+            svf_single_mrays_per_sec: 3.2,
+            svf_single_val: 0.58,
+            svf_batch_origins: 64,
+            svf_batch_ms: 0.12,
+            svf_batch_mrays_per_sec: 136.5,
+            spray_64_ms: 0.05,
+            spray_64_interception: 0.51,
+            spray_1024_ms: 0.09,
+            spray_1024_interception: 0.52,
+            neighbors_small_bricks: 190,
+            neighbors_small_ms: 0.04,
+            neighbors_small_occupied: 12_345,
+            neighbors_large_bricks: 1_332,
+            neighbors_large_ms: 0.07,
+            neighbors_large_occupied: 98_765,
+        };
+        let js = sample.format_json();
+        assert!(js.contains("Test \\\"GPU\\\"\\\\0"));
+        for key in [
+            "\"gpu\"",
+            "\"available\":true",
+            "\"adapter\"",
+            "\"backend\"",
+            "\"device_type\"",
+            "\"voxelize\"",
+            "\"tree_ms\"",
+            "\"plot_mpts_per_s\"",
+            "\"dda_raycast\"",
+            "\"cpu_hits\"",
+            "\"parity_ok\":true",
+            "\"svf_256\"",
+            "\"batch_mrays_per_sec\"",
+            "\"spray_penetration\"",
+            "\"rays_1024_interception\"",
+            "\"canopy_neighbors\"",
+            "\"large_ms\"",
+        ] {
+            assert!(js.contains(key), "missing GPU JSON key {key} in {js}");
+        }
     }
 
     #[test]

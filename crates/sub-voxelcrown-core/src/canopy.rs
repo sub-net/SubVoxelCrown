@@ -167,24 +167,6 @@ fn checked_dense_dims(
     }
 }
 
-#[inline]
-fn checked_pow2_dims(
-    nx: usize,
-    ny: usize,
-    nz: usize,
-    max_cells: usize,
-) -> Option<(usize, usize, usize, usize)> {
-    let px = nx.checked_next_power_of_two()?;
-    let py = ny.checked_next_power_of_two()?;
-    let pz = nz.checked_next_power_of_two()?;
-    let len = px.checked_mul(py)?.checked_mul(pz)?;
-    if len <= max_cells {
-        Some((px, py, pz, len))
-    } else {
-        None
-    }
-}
-
 #[inline(always)]
 fn stratified_query_index(next_k: usize, n_pts: usize, max_queries: usize) -> usize {
     if next_k < max_queries {
@@ -240,29 +222,28 @@ fn scan_points_bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3], usize, bool) 
     ([min_x, min_y, min_z], [max_x, max_y, max_z], cnt, false)
 }
 
-/// Scan a contiguous slice of `[f32; 3]` points for the nearest distinct neighbor (`d2 > 1e-12`).
+/// Scan a bucket of point indices in `points` for the nearest distinct neighbor (`d2 > 1e-12`).
 #[inline(always)]
-fn scan_cell_aos(
-    px: f32,
-    py: f32,
-    pz: f32,
-    pts: &[[f32; 3]],
-    skip: usize,
+fn scan_cell_indexed(
+    p: [f32; 3],
+    points: &[[f32; 3]],
+    indices: &[u32],
+    skip_pt_idx: u32,
     best_d2: &mut f32,
     saw_dup: &mut bool,
 ) {
+    let [px, py, pz] = p;
     let mut local_best = *best_d2;
     let mut dup = *saw_dup;
-    for (idx, &[qx, qy, qz]) in pts.iter().enumerate() {
+    for &idx in indices {
+        let [qx, qy, qz] = points[idx as usize];
         let dx = px - qx;
         let dy = py - qy;
         let dz = pz - qz;
         let d2 = dx * dx + dy * dy + dz * dz;
         if d2 > 1e-12 {
-            if d2 < local_best {
-                local_best = d2;
-            }
-        } else if idx != skip {
+            local_best = local_best.min(d2);
+        } else if idx != skip_pt_idx {
             dup = true;
         }
     }
@@ -270,27 +251,27 @@ fn scan_cell_aos(
     *saw_dup = dup;
 }
 
-/// Scan a neighbor cell (no self-point) for the nearest distinct neighbor (`d2 > 1e-12`).
+/// Scan a neighbor cell's point indices (no self-point) for the nearest distinct neighbor (`d2 > 1e-12`).
 #[inline(always)]
-fn scan_neighbor_cell_aos(
+fn scan_neighbor_cell_indexed(
     px: f32,
     py: f32,
     pz: f32,
-    pts: &[[f32; 3]],
+    points: &[[f32; 3]],
+    indices: &[u32],
     best_d2: &mut f32,
     saw_dup: &mut bool,
 ) {
     let mut local_best = *best_d2;
     let mut dup = *saw_dup;
-    for &[qx, qy, qz] in pts {
+    for &idx in indices {
+        let [qx, qy, qz] = points[idx as usize];
         let dx = px - qx;
         let dy = py - qy;
         let dz = pz - qz;
         let d2 = dx * dx + dy * dy + dz * dz;
         if d2 > 1e-12 {
-            if d2 < local_best {
-                local_best = d2;
-            }
+            local_best = local_best.min(d2);
         } else {
             dup = true;
         }
@@ -302,11 +283,12 @@ fn scan_neighbor_cell_aos(
 /// Estimate adaptive voxel size from the mean nearest-neighbor point distance `d_nn`,
 /// clamped to `[0.02, 0.15]` m.
 ///
-/// Uses a heap-backed power-of-two 3D CSR cell grid (`<= 4,096` cells, single contiguous
-/// `[f32; 3]` scatter, exact 6-face AABB pruning, 512 deterministic stratified queries on
-/// clouds `> 1,024` points), falling back to a compact dense CSR grid (`<= 16,384` cells)
-/// or open-addressed 3D spatial hash for very wide clouds, with exact linear-scan fallback
-/// whenever rings `0..=2` do not certify the nearest neighbor.
+/// Uses a compact heap-backed dense 3D CSR cell grid (`<= 16,384` cells, single in-place
+/// `offsets: Vec<u32>` with backward-fill scatter into `sorted_idx: Vec<u32>`, exact 6-face
+/// cell-wall early exit and axis-bounded neighbor pruning, deterministic stratified queries on
+/// clouds `> 1,024` points), falling back to an open-addressed 3D spatial hash for very wide
+/// clouds, with exact linear-scan fallback whenever rings `0..=2` do not certify the nearest
+/// neighbor.
 pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     if points.len() < 2 {
         return DEFAULT_VOXEL_SIZE_M;
@@ -331,11 +313,10 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     } else {
         0.22
     };
-    let mut cell = (approx_spacing * 1.75).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
+    let mut cell = (approx_spacing * 1.55).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
 
     const LARGE_CLOUD_THRESHOLD: usize = 1_024;
-    const LARGE_CLOUD_QUERIES: usize = 512;
-    const POW2_GRID_MAX: usize = 4_096;
+    const LARGE_CLOUD_QUERIES: usize = 256;
     const HEAP_GRID_MAX: usize = 16_384;
 
     let max_abs_coord = min_x
@@ -349,447 +330,169 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     let mut inv_cell = 1.0 / cell;
     let mut dense_dims =
         checked_dense_dims(span_x, span_y, span_z, f64::from(inv_cell), HEAP_GRID_MAX);
-    let mut pow2_dims =
-        dense_dims.and_then(|(nx, ny, nz, _)| checked_pow2_dims(nx, ny, nz, POW2_GRID_MAX));
 
-    // Gently widen `cell` up to 0.22 m when doing so fits the power-of-two L1-friendly CSR grid
-    // (`<= 4,096` slots, e.g. 16x16x16 for single crowns up to ~3.2 m diameter).
-    if pow2_dims.is_none() && cell < 0.22 {
+    // Gently widen `cell` up to 0.22 m when doing so fits the compact L1/L2-friendly
+    // dense CSR grid (`<= 16,384` cells).
+    if dense_dims.is_none() && cell < 0.22 {
         let max_span = span_x.max(span_y).max(span_z);
-        if max_span.is_finite() && max_span / 15.0 <= 0.22 {
-            let fit_16 = ((max_span / 15.0) as f32).max(cell);
-            if fit_16 <= 0.22 {
-                let w_inv = 1.0 / fit_16;
-                if let Some((w_nx, w_ny, w_nz, w_dense_len)) =
-                    checked_dense_dims(span_x, span_y, span_z, f64::from(w_inv), POW2_GRID_MAX)
+        if max_span.is_finite() && max_span / 24.0 <= 0.22 {
+            let fit_cell = ((max_span / 24.0) as f32).max(cell);
+            if fit_cell <= 0.22 {
+                let w_inv = 1.0 / fit_cell;
+                if let Some(w_dense) =
+                    checked_dense_dims(span_x, span_y, span_z, f64::from(w_inv), HEAP_GRID_MAX)
                 {
-                    if let Some(w_pow2) = checked_pow2_dims(w_nx, w_ny, w_nz, POW2_GRID_MAX) {
-                        cell = fit_16;
-                        inv_cell = w_inv;
-                        dense_dims = Some((w_nx, w_ny, w_nz, w_dense_len));
-                        pow2_dims = Some(w_pow2);
-                    }
+                    cell = fit_cell;
+                    inv_cell = w_inv;
+                    dense_dims = Some(w_dense);
                 }
             }
         }
     }
 
-    // Fast Path 1: heap-backed power-of-two CSR (`<= 4,096` slots, bit-shift indexing,
-    // single contiguous `[f32; 3]` scatter, exact 6-face lower-bound pruning).
-    if let (Some((ncx, ncy, ncz, _)), Some((pow_x, pow_y, _pow_z, grid_len))) =
-        (dense_dims, pow2_dims)
+    // Fast Path: compact heap-backed dense 3D CSR (`<= 16,384` cells) with single in-place
+    // `offsets: Vec<u32>`, 4-point unrolled branchless cell binning, backward-fill scatter into
+    // `sorted_idx: Vec<u32>` (avoiding 300 KB+ AoS scatter), immediate 6-face cell-wall early
+    // exit, and axis-bounded ring-1 / ring-2 neighbor scans.
+    if let (Some((ncx, ncy, ncz, dense_len)), true) =
+        (dense_dims, points.len() <= u32::MAX as usize)
     {
-        let shift_y = pow_x.trailing_zeros();
-        let shift_z = shift_y + pow_y.trailing_zeros();
-        let mask_x = pow_x - 1;
-        let mask_y = pow_y - 1;
-        let max_cx = ncx - 1;
-        let max_cy = ncy - 1;
-        let max_cz = ncz - 1;
-
-        let mut counts = vec![0u32; grid_len + 1];
-        let mut cell_of = vec![u16::MAX; points.len()];
-
-        if all_finite {
-            for (dst_slot, &[px, py, pz]) in cell_of.iter_mut().zip(points.iter()) {
-                let cx = (((px - min_x) * inv_cell) as usize).min(max_cx);
-                let cy = (((py - min_y) * inv_cell) as usize).min(max_cy);
-                let cz = (((pz - min_z) * inv_cell) as usize).min(max_cz);
-                let slot = (cz << shift_z) | (cy << shift_y) | cx;
-                *dst_slot = slot as u16;
-                counts[slot + 1] += 1;
-            }
-        } else {
-            for (idx, &[px, py, pz]) in points.iter().enumerate() {
-                if !pt_finite([px, py, pz]) {
-                    continue;
-                }
-                let cx = (((px - min_x) * inv_cell) as usize).min(max_cx);
-                let cy = (((py - min_y) * inv_cell) as usize).min(max_cy);
-                let cz = (((pz - min_z) * inv_cell) as usize).min(max_cz);
-                let slot = (cz << shift_z) | (cy << shift_y) | cx;
-                cell_of[idx] = slot as u16;
-                counts[slot + 1] += 1;
-            }
-        }
-
-        for s in 1..=grid_len {
-            counts[s] += counts[s - 1];
-        }
-        let mut write_pos = counts[..grid_len].to_vec();
-
-        let mut sorted_pts = vec![[0.0f32; 3]; finite_count];
-        let mut queries: Vec<(u32, u16)> =
-            Vec::with_capacity(if points.len() <= LARGE_CLOUD_THRESHOLD {
-                finite_count
-            } else {
-                LARGE_CLOUD_QUERIES
-            });
-
-        if points.len() <= LARGE_CLOUD_THRESHOLD {
-            for (&p, &slot_u16) in points.iter().zip(cell_of.iter()) {
-                if slot_u16 == u16::MAX {
-                    continue;
-                }
-                let slot = usize::from(slot_u16);
-                let dst = write_pos[slot] as usize;
-                write_pos[slot] = (dst + 1) as u32;
-                sorted_pts[dst] = p;
-                queries.push((dst as u32, slot_u16));
-            }
-        } else {
-            let n_pts = points.len();
-            let mut next_k = 0usize;
-            let mut next_q_idx = 0usize;
-            if all_finite {
-                for (idx, (&p, &slot_u16)) in points.iter().zip(cell_of.iter()).enumerate() {
-                    let slot = usize::from(slot_u16);
-                    let dst = write_pos[slot] as usize;
-                    write_pos[slot] = (dst + 1) as u32;
-                    sorted_pts[dst] = p;
-                    if idx == next_q_idx {
-                        queries.push((dst as u32, slot_u16));
-                        next_k += 1;
-                        next_q_idx = stratified_query_index(next_k, n_pts, LARGE_CLOUD_QUERIES);
-                    }
-                }
-            } else {
-                for (idx, (&p, &slot_u16)) in points.iter().zip(cell_of.iter()).enumerate() {
-                    let is_q = idx == next_q_idx;
-                    if is_q {
-                        next_k += 1;
-                        next_q_idx = stratified_query_index(next_k, n_pts, LARGE_CLOUD_QUERIES);
-                    }
-                    if slot_u16 == u16::MAX {
-                        continue;
-                    }
-                    let slot = usize::from(slot_u16);
-                    let dst = write_pos[slot] as usize;
-                    write_pos[slot] = (dst + 1) as u32;
-                    sorted_pts[dst] = p;
-                    if is_q {
-                        queries.push((dst as u32, slot_u16));
-                    }
-                }
-            }
-        }
-
-        if queries.is_empty() {
-            return DEFAULT_VOXEL_SIZE_M;
-        }
-
-        let face_eps = (1e-4 * cell).max(4.0 * f32::EPSILON * max_abs_coord);
-        let mut sum_dist = 0.0f64;
-
-        for &(self_pos_u32, slot_u16) in &queries {
-            let self_pos = self_pos_u32 as usize;
-            let slot = usize::from(slot_u16);
-            let [px, py, pz] = sorted_pts[self_pos];
-
-            let cx = slot & mask_x;
-            let cy = (slot >> shift_y) & mask_y;
-            let cz = slot >> shift_z;
-
-            let mut best_d2 = f32::INFINITY;
-            let mut saw_dup = false;
-
-            // 0-shell (own cell): establishes tight upper bound for 6-face neighbor pruning.
-            let c_start = counts[slot] as usize;
-            let c_end = counts[slot + 1] as usize;
-            if c_end - c_start > 1 {
-                scan_cell_aos(
-                    px,
-                    py,
-                    pz,
-                    &sorted_pts[c_start..c_end],
-                    self_pos - c_start,
-                    &mut best_d2,
-                    &mut saw_dup,
-                );
-            }
-
-            // 1-shell with exact conservative cell-face lower-bound pruning.
-            let cell_x0 = min_x + (cx as f32) * cell;
-            let cell_y0 = min_y + (cy as f32) * cell;
-            let cell_z0 = min_z + (cz as f32) * cell;
-            let dx_lo = (px - cell_x0 - face_eps).max(0.0);
-            let dx_hi = ((cell_x0 + cell) - px - face_eps).max(0.0);
-            let dy_lo = (py - cell_y0 - face_eps).max(0.0);
-            let dy_hi = ((cell_y0 + cell) - py - face_eps).max(0.0);
-            let dz_lo = (pz - cell_z0 - face_eps).max(0.0);
-            let dz_hi = ((cell_z0 + cell) - pz - face_eps).max(0.0);
-
-            let z_lo = cz.saturating_sub(1);
-            let z_hi = (cz + 1).min(max_cz);
-            let y_lo = cy.saturating_sub(1);
-            let y_hi = (cy + 1).min(max_cy);
-            let x_lo = cx.saturating_sub(1);
-            let x_hi = (cx + 1).min(max_cx);
-
-            for z in z_lo..=z_hi {
-                let lb_z = if z < cz {
-                    dz_lo
-                } else if z > cz {
-                    dz_hi
-                } else {
-                    0.0
-                };
-                let lb_z2 = lb_z * lb_z;
-                if lb_z2 >= best_d2 {
-                    continue;
-                }
-                let z_off = z << shift_z;
-                for y in y_lo..=y_hi {
-                    let lb_y = if y < cy {
-                        dy_lo
-                    } else if y > cy {
-                        dy_hi
-                    } else {
-                        0.0
-                    };
-                    let lb_yz2 = lb_z2 + lb_y * lb_y;
-                    if lb_yz2 >= best_d2 {
-                        continue;
-                    }
-                    let row_off = z_off | (y << shift_y);
-                    for x in x_lo..=x_hi {
-                        if x == cx && y == cy && z == cz {
-                            continue;
-                        }
-                        let lb_x = if x < cx {
-                            dx_lo
-                        } else if x > cx {
-                            dx_hi
-                        } else {
-                            0.0
-                        };
-                        if lb_yz2 + lb_x * lb_x >= best_d2 {
-                            continue;
-                        }
-                        let nslot = row_off | x;
-                        let nstart = counts[nslot] as usize;
-                        let nend = counts[nslot + 1] as usize;
-                        if nstart == nend {
-                            continue;
-                        }
-                        scan_neighbor_cell_aos(
-                            px,
-                            py,
-                            pz,
-                            &sorted_pts[nstart..nend],
-                            &mut best_d2,
-                            &mut saw_dup,
-                        );
-                    }
-                }
-            }
-
-            let min_face_d = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi).min(dz_lo).min(dz_hi);
-            let ring1_lb = (min_face_d + cell - 2.0 * face_eps).max(0.0);
-            let has_ring2 = cx >= 2
-                || cx + 2 <= max_cx
-                || cy >= 2
-                || cy + 2 <= max_cy
-                || cz >= 2
-                || cz + 2 <= max_cz;
-
-            // Ring-2 search whenever 0-shell + 1-shell do not certify `best_d2 <= ring1_lb^2`.
-            if has_ring2 && (!best_d2.is_finite() || best_d2 > ring1_lb * ring1_lb) {
-                let z2_lo = cz.saturating_sub(2);
-                let z2_hi = (cz + 2).min(max_cz);
-                let y2_lo = cy.saturating_sub(2);
-                let y2_hi = (cy + 2).min(max_cy);
-                let x2_lo = cx.saturating_sub(2);
-                let x2_hi = (cx + 2).min(max_cx);
-                let dx_lo2 = (dx_lo + cell - face_eps).max(0.0);
-                let dx_hi2 = (dx_hi + cell - face_eps).max(0.0);
-                let dy_lo2 = (dy_lo + cell - face_eps).max(0.0);
-                let dy_hi2 = (dy_hi + cell - face_eps).max(0.0);
-                let dz_lo2 = (dz_lo + cell - face_eps).max(0.0);
-                let dz_hi2 = (dz_hi + cell - face_eps).max(0.0);
-
-                for z in z2_lo..=z2_hi {
-                    let dz_c = z.abs_diff(cz);
-                    let lb_z = if z < cz {
-                        if dz_c == 2 {
-                            dz_lo2
-                        } else {
-                            dz_lo
-                        }
-                    } else if z > cz {
-                        if dz_c == 2 {
-                            dz_hi2
-                        } else {
-                            dz_hi
-                        }
-                    } else {
-                        0.0
-                    };
-                    let lb_z2 = lb_z * lb_z;
-                    if lb_z2 >= best_d2 {
-                        continue;
-                    }
-                    let z_off = z << shift_z;
-                    for y in y2_lo..=y2_hi {
-                        let dy_c = y.abs_diff(cy);
-                        let lb_y = if y < cy {
-                            if dy_c == 2 {
-                                dy_lo2
-                            } else {
-                                dy_lo
-                            }
-                        } else if y > cy {
-                            if dy_c == 2 {
-                                dy_hi2
-                            } else {
-                                dy_hi
-                            }
-                        } else {
-                            0.0
-                        };
-                        let lb_yz2 = lb_z2 + lb_y * lb_y;
-                        if lb_yz2 >= best_d2 {
-                            continue;
-                        }
-                        let dzy_c = dz_c.max(dy_c);
-                        let row_off = z_off | (y << shift_y);
-                        for x in x2_lo..=x2_hi {
-                            let dx_c = x.abs_diff(cx);
-                            if dzy_c.max(dx_c) != 2 {
-                                continue;
-                            }
-                            let lb_x = if x < cx {
-                                if dx_c == 2 {
-                                    dx_lo2
-                                } else {
-                                    dx_lo
-                                }
-                            } else if x > cx {
-                                if dx_c == 2 {
-                                    dx_hi2
-                                } else {
-                                    dx_hi
-                                }
-                            } else {
-                                0.0
-                            };
-                            if lb_yz2 + lb_x * lb_x >= best_d2 {
-                                continue;
-                            }
-                            let nslot = row_off | x;
-                            let nstart = counts[nslot] as usize;
-                            let nend = counts[nslot + 1] as usize;
-                            if nstart == nend {
-                                continue;
-                            }
-                            scan_neighbor_cell_aos(
-                                px,
-                                py,
-                                pz,
-                                &sorted_pts[nstart..nend],
-                                &mut best_d2,
-                                &mut saw_dup,
-                            );
-                        }
-                    }
-                }
-            }
-
-            let ring2_lb = (min_face_d + 2.0 * cell - 3.0 * face_eps).max(0.0);
-            let has_outside_ring2 = cx >= 3
-                || cx + 3 <= max_cx
-                || cy >= 3
-                || cy + 3 <= max_cy
-                || cz >= 3
-                || cz + 3 <= max_cz;
-            if has_outside_ring2 && (!best_d2.is_finite() || best_d2 > ring2_lb * ring2_lb) {
-                scan_cell_aos(
-                    px,
-                    py,
-                    pz,
-                    &sorted_pts,
-                    self_pos,
-                    &mut best_d2,
-                    &mut saw_dup,
-                );
-            }
-
-            if best_d2.is_finite() {
-                sum_dist += f64::from(sqrt_f32(best_d2));
-            } else if saw_dup {
-                sum_dist += f64::from(MIN_ADAPTIVE_VOXEL_M);
-            } else {
-                sum_dist += f64::from(MAX_ADAPTIVE_VOXEL_M);
-            }
-        }
-
-        return ((sum_dist / (queries.len() as f64)) as f32)
-            .clamp(MIN_ADAPTIVE_VOXEL_M, MAX_ADAPTIVE_VOXEL_M);
-    }
-
-    // Fast Path 2: compact heap-backed dense CSR (`<= 16,384` cells) for medium clouds.
-    if let Some((ncx, ncy, ncz, dense_len)) = dense_dims {
         let stride_z = ncx * ncy;
         let max_cx = ncx - 1;
         let max_cy = ncy - 1;
         let max_cz = ncz - 1;
-        let mut counts = vec![0u32; dense_len + 1];
-        let mut cell_of = vec![u16::MAX; points.len()];
+        let max_cx_f = max_cx as f32;
+        let max_cy_f = max_cy as f32;
+        let max_cz_f = max_cz as f32;
+
+        let mut offsets = vec![0u32; dense_len + 1];
+        let mut cell_of = if all_finite {
+            vec![0u16; points.len()]
+        } else {
+            vec![u16::MAX; points.len()]
+        };
 
         if all_finite {
-            for (dst_slot, &[px, py, pz]) in cell_of.iter_mut().zip(points.iter()) {
-                let cx = (((px - min_x) * inv_cell) as usize).min(max_cx);
-                let cy = (((py - min_y) * inv_cell) as usize).min(max_cy);
-                let cz = (((pz - min_z) * inv_cell) as usize).min(max_cz);
+            let mut dst_chunks = cell_of.chunks_exact_mut(4);
+            let mut src_chunks = points.chunks_exact(4);
+            for (dc, sc) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                let [x0, y0, z0] = sc[0];
+                let [x1, y1, z1] = sc[1];
+                let [x2, y2, z2] = sc[2];
+                let [x3, y3, z3] = sc[3];
+
+                let s0 = (((z0 - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize)
+                    * stride_z
+                    + (((y0 - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize) * ncx
+                    + (((x0 - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize);
+                let s1 = (((z1 - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize)
+                    * stride_z
+                    + (((y1 - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize) * ncx
+                    + (((x1 - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize);
+                let s2 = (((z2 - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize)
+                    * stride_z
+                    + (((y2 - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize) * ncx
+                    + (((x2 - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize);
+                let s3 = (((z3 - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize)
+                    * stride_z
+                    + (((y3 - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize) * ncx
+                    + (((x3 - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize);
+
+                dc[0] = s0 as u16;
+                dc[1] = s1 as u16;
+                dc[2] = s2 as u16;
+                dc[3] = s3 as u16;
+                offsets[s0] += 1;
+                offsets[s1] += 1;
+                offsets[s2] += 1;
+                offsets[s3] += 1;
+            }
+            for (dst_slot, &[px, py, pz]) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder().iter())
+            {
+                let cx = ((px - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize;
+                let cy = ((py - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize;
+                let cz = ((pz - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize;
                 let slot = cz * stride_z + cy * ncx + cx;
                 *dst_slot = slot as u16;
-                counts[slot + 1] += 1;
+                offsets[slot] += 1;
             }
         } else {
-            for (idx, &[px, py, pz]) in points.iter().enumerate() {
+            for (dst_slot, &[px, py, pz]) in cell_of.iter_mut().zip(points.iter()) {
                 if !pt_finite([px, py, pz]) {
                     continue;
                 }
-                let cx = (((px - min_x) * inv_cell) as usize).min(max_cx);
-                let cy = (((py - min_y) * inv_cell) as usize).min(max_cy);
-                let cz = (((pz - min_z) * inv_cell) as usize).min(max_cz);
+                let cx = ((px - min_x) * inv_cell).max(0.0).min(max_cx_f) as u32 as usize;
+                let cy = ((py - min_y) * inv_cell).max(0.0).min(max_cy_f) as u32 as usize;
+                let cz = ((pz - min_z) * inv_cell).max(0.0).min(max_cz_f) as u32 as usize;
                 let slot = cz * stride_z + cy * ncx + cx;
-                cell_of[idx] = slot as u16;
-                counts[slot + 1] += 1;
+                *dst_slot = slot as u16;
+                offsets[slot] += 1;
             }
         }
 
-        for s in 1..=dense_len {
-            counts[s] += counts[s - 1];
+        // In-place prefix sum: after this loop `offsets[s]` holds bucket `s`'s exclusive end,
+        // and `offsets[dense_len]` holds `finite_count`. Backward-fill scatter decrements each
+        // `offsets[s]` back down to bucket `s`'s inclusive start, eliminating `write_pos`.
+        let mut sum = 0u32;
+        for o in &mut offsets[..dense_len] {
+            sum += *o;
+            *o = sum;
         }
-        let mut write_pos = counts[..dense_len].to_vec();
-        let mut sorted_pts = vec![[0.0f32; 3]; finite_count];
-        let mut queries: Vec<(u32, u16)> =
-            Vec::with_capacity(if points.len() <= LARGE_CLOUD_THRESHOLD {
-                finite_count
-            } else {
-                LARGE_CLOUD_QUERIES
-            });
+        offsets[dense_len] = sum;
+
+        let mut sorted_idx = vec![0u32; finite_count];
         let n_pts = points.len();
-        let mut next_k = 0usize;
-        let mut next_q_idx = 0usize;
         let sample_all = n_pts <= LARGE_CLOUD_THRESHOLD;
+        let mut queries: Vec<(u32, u16)> = Vec::with_capacity(if sample_all {
+            finite_count
+        } else {
+            LARGE_CLOUD_QUERIES
+        });
 
-        for (idx, (&p, &slot_u16)) in points.iter().zip(cell_of.iter()).enumerate() {
-            let is_q = sample_all || idx == next_q_idx;
-            if !sample_all && is_q {
-                next_k += 1;
-                next_q_idx = stratified_query_index(next_k, n_pts, LARGE_CLOUD_QUERIES);
+        if sample_all {
+            for (idx, &slot_u16) in cell_of.iter().enumerate() {
+                if !all_finite && slot_u16 == u16::MAX {
+                    continue;
+                }
+                let slot = usize::from(slot_u16);
+                let dst = (offsets[slot] - 1) as usize;
+                offsets[slot] = dst as u32;
+                sorted_idx[dst] = idx as u32;
+                queries.push((idx as u32, slot_u16));
             }
-            if slot_u16 == u16::MAX {
-                continue;
+        } else if all_finite {
+            for (idx, &slot_u16) in cell_of.iter().enumerate() {
+                let slot = usize::from(slot_u16);
+                let dst = (offsets[slot] - 1) as usize;
+                offsets[slot] = dst as u32;
+                sorted_idx[dst] = idx as u32;
             }
-            let slot = usize::from(slot_u16);
-            let dst = write_pos[slot] as usize;
-            write_pos[slot] = (dst + 1) as u32;
-            sorted_pts[dst] = p;
-            if is_q {
-                queries.push((dst as u32, slot_u16));
+            for k in 0..LARGE_CLOUD_QUERIES {
+                let q_idx = stratified_query_index(k, n_pts, LARGE_CLOUD_QUERIES);
+                queries.push((q_idx as u32, cell_of[q_idx]));
+            }
+        } else {
+            let mut next_k = 0usize;
+            let mut next_q_idx = 0usize;
+            for (idx, &slot_u16) in cell_of.iter().enumerate() {
+                let is_q = idx == next_q_idx;
+                if is_q {
+                    next_k += 1;
+                    next_q_idx = stratified_query_index(next_k, n_pts, LARGE_CLOUD_QUERIES);
+                }
+                if slot_u16 == u16::MAX {
+                    continue;
+                }
+                let slot = usize::from(slot_u16);
+                let dst = (offsets[slot] - 1) as usize;
+                offsets[slot] = dst as u32;
+                sorted_idx[dst] = idx as u32;
+                if is_q {
+                    queries.push((idx as u32, slot_u16));
+                }
             }
         }
 
@@ -800,10 +503,9 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         let face_eps = (1e-4 * cell).max(4.0 * f32::EPSILON * max_abs_coord);
         let mut sum_dist = 0.0f64;
 
-        for &(self_pos_u32, slot_u16) in &queries {
-            let self_pos = self_pos_u32 as usize;
+        for &(pt_idx, slot_u16) in &queries {
             let slot = usize::from(slot_u16);
-            let [px, py, pz] = sorted_pts[self_pos];
+            let [px, py, pz] = points[pt_idx as usize];
 
             let cz = slot / stride_z;
             let rem = slot - cz * stride_z;
@@ -813,15 +515,15 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
             let mut best_d2 = f32::INFINITY;
             let mut saw_dup = false;
 
-            let c_start = counts[slot] as usize;
-            let c_end = counts[slot + 1] as usize;
+            // 0-shell (own cell): establishes tight upper bound for 6-face early exit.
+            let c_start = offsets[slot] as usize;
+            let c_end = offsets[slot + 1] as usize;
             if c_end - c_start > 1 {
-                scan_cell_aos(
-                    px,
-                    py,
-                    pz,
-                    &sorted_pts[c_start..c_end],
-                    self_pos - c_start,
+                scan_cell_indexed(
+                    [px, py, pz],
+                    points,
+                    &sorted_idx[c_start..c_end],
+                    pt_idx,
                     &mut best_d2,
                     &mut saw_dup,
                 );
@@ -836,13 +538,45 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
             let dy_hi = ((cell_y0 + cell) - py - face_eps).max(0.0);
             let dz_lo = (pz - cell_z0 - face_eps).max(0.0);
             let dz_hi = ((cell_z0 + cell) - pz - face_eps).max(0.0);
+            let min_face_d = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi).min(dz_lo).min(dz_hi);
 
-            let z_lo = cz.saturating_sub(1);
-            let z_hi = (cz + 1).min(max_cz);
-            let y_lo = cy.saturating_sub(1);
-            let y_hi = (cy + 1).min(max_cy);
-            let x_lo = cx.saturating_sub(1);
-            let x_hi = (cx + 1).min(max_cx);
+            // Immediate 6-face cell-wall certification: skip ALL 26 ring-1, ring-2, and fallback scans!
+            if best_d2 <= min_face_d * min_face_d {
+                sum_dist += f64::from(sqrt_f32(best_d2));
+                continue;
+            }
+
+            // Axis-bounded 1-shell scan: only visit faces/edges/corners whose lower bound < best_d2.
+            let z_lo = if cz > 0 && dz_lo * dz_lo < best_d2 {
+                cz - 1
+            } else {
+                cz
+            };
+            let z_hi = if cz < max_cz && dz_hi * dz_hi < best_d2 {
+                cz + 1
+            } else {
+                cz
+            };
+            let y_lo = if cy > 0 && dy_lo * dy_lo < best_d2 {
+                cy - 1
+            } else {
+                cy
+            };
+            let y_hi = if cy < max_cy && dy_hi * dy_hi < best_d2 {
+                cy + 1
+            } else {
+                cy
+            };
+            let x_lo = if cx > 0 && dx_lo * dx_lo < best_d2 {
+                cx - 1
+            } else {
+                cx
+            };
+            let x_hi = if cx < max_cx && dx_hi * dx_hi < best_d2 {
+                cx + 1
+            } else {
+                cx
+            };
 
             for z in z_lo..=z_hi {
                 let lb_z = if z < cz {
@@ -885,16 +619,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                             continue;
                         }
                         let nslot = row_off + x;
-                        let nstart = counts[nslot] as usize;
-                        let nend = counts[nslot + 1] as usize;
+                        let nstart = offsets[nslot] as usize;
+                        let nend = offsets[nslot + 1] as usize;
                         if nstart == nend {
                             continue;
                         }
-                        scan_neighbor_cell_aos(
+                        scan_neighbor_cell_indexed(
                             px,
                             py,
                             pz,
-                            &sorted_pts[nstart..nend],
+                            points,
+                            &sorted_idx[nstart..nend],
                             &mut best_d2,
                             &mut saw_dup,
                         );
@@ -902,7 +637,6 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                 }
             }
 
-            let min_face_d = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi).min(dz_lo).min(dz_hi);
             let ring1_lb = (min_face_d + cell - 2.0 * face_eps).max(0.0);
             let has_ring2 = cx >= 2
                 || cx + 2 <= max_cx
@@ -994,16 +728,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                                 continue;
                             }
                             let nslot = row_off + x;
-                            let nstart = counts[nslot] as usize;
-                            let nend = counts[nslot + 1] as usize;
+                            let nstart = offsets[nslot] as usize;
+                            let nend = offsets[nslot + 1] as usize;
                             if nstart == nend {
                                 continue;
                             }
-                            scan_neighbor_cell_aos(
+                            scan_neighbor_cell_indexed(
                                 px,
                                 py,
                                 pz,
-                                &sorted_pts[nstart..nend],
+                                points,
+                                &sorted_idx[nstart..nend],
                                 &mut best_d2,
                                 &mut saw_dup,
                             );
@@ -1020,12 +755,11 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                 || cz >= 3
                 || cz + 3 <= max_cz;
             if has_outside_ring2 && (!best_d2.is_finite() || best_d2 > ring2_lb * ring2_lb) {
-                scan_cell_aos(
-                    px,
-                    py,
-                    pz,
-                    &sorted_pts,
-                    self_pos,
+                scan_cell_indexed(
+                    [px, py, pz],
+                    points,
+                    &sorted_idx,
+                    pt_idx,
                     &mut best_d2,
                     &mut saw_dup,
                 );

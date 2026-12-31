@@ -403,6 +403,19 @@ fn compute_dispatch_grid(count: u32, wg_size: u32) -> (u32, u32, u32) {
 }
 
 #[inline]
+fn compute_workgroup_dispatch_grid(workgroup_count: u32) -> Result<(u32, u32, u32), WgpuError> {
+    let total_wg = workgroup_count.max(1);
+    let wg_x = total_wg.min(MAX_WG_PER_DIM);
+    let wg_y = total_wg.div_ceil(wg_x);
+    if wg_y > MAX_WG_PER_DIM {
+        return Err(WgpuError::InvalidInput(
+            "workgroup count exceeds 2D WebGPU dispatch limit",
+        ));
+    }
+    Ok((wg_x, wg_y, wg_x))
+}
+
+#[inline]
 fn next_grow_capacity(
     current: usize,
     needed: usize,
@@ -743,6 +756,35 @@ impl Pipelines {
     }
 }
 
+/// Portable metadata describing the `wgpu` adapter backing a [`GpuContext`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapterInfo {
+    /// Human-readable adapter name reported by the graphics backend.
+    pub name: String,
+    /// Graphics backend name (e.g. `"Vulkan"`, `"Metal"`, `"Dx12"`, `"Gl"`, `"BrowserWebGpu"`).
+    pub backend: String,
+    /// Adapter device class (e.g. `"DiscreteGpu"`, `"IntegratedGpu"`, `"VirtualGpu"`, `"Cpu"`).
+    pub device_type: String,
+}
+
+impl GpuAdapterInfo {
+    fn from_wgpu(info: &wgpu::AdapterInfo) -> Self {
+        Self {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+        }
+    }
+
+    fn external_default() -> Self {
+        Self {
+            name: "external-device".to_string(),
+            backend: "Unknown".to_string(),
+            device_type: "Other".to_string(),
+        }
+    }
+}
+
 /// Shared `wgpu` device, queue, and pre-compiled baseline WGSL compute pipelines.
 ///
 /// Construct once via [`Self::request_default`], [`Self::new_blocking`] (native), or
@@ -752,6 +794,7 @@ pub struct GpuContext {
     id: u64,
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    adapter_info: GpuAdapterInfo,
     pipelines: Pipelines,
 }
 
@@ -760,11 +803,20 @@ impl GpuContext {
     ///
     /// Portable across native backends (Vulkan, Metal, DX12) and `wasm32-unknown-unknown`.
     pub fn from_device_queue(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
+        Self::from_device_queue_with_info(device, queue, GpuAdapterInfo::external_default())
+    }
+
+    fn from_device_queue_with_info(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        adapter_info: GpuAdapterInfo,
+    ) -> Self {
         let pipelines = Pipelines::new(&device);
         Self {
             id: next_unique_id(),
             device,
             queue,
+            adapter_info,
             pipelines,
         }
     }
@@ -783,6 +835,8 @@ impl GpuContext {
             .await
             .ok_or(WgpuError::NoAdapter)?;
 
+        let adapter_info = GpuAdapterInfo::from_wgpu(&adapter.get_info());
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -796,13 +850,23 @@ impl GpuContext {
             .await
             .map_err(|err| WgpuError::DeviceRequest(err.to_string()))?;
 
-        Ok(Self::from_device_queue(Arc::new(device), Arc::new(queue)))
+        Ok(Self::from_device_queue_with_info(
+            Arc::new(device),
+            Arc::new(queue),
+            adapter_info,
+        ))
     }
 
     /// Synchronously request a default `wgpu` adapter and device on native platforms.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_blocking() -> Result<Self, WgpuError> {
         pollster::block_on(Self::request_default())
+    }
+
+    /// Borrow metadata describing the underlying `wgpu` adapter.
+    #[inline]
+    pub fn adapter_info(&self) -> &GpuAdapterInfo {
+        &self.adapter_info
     }
 
     /// Borrow the underlying `wgpu::Device`.
@@ -1750,7 +1814,12 @@ impl GpuBrickGrid {
         if query_count == 0 {
             return Ok(());
         }
-        let (wg_x, wg_y, row_stride) = compute_dispatch_grid(query_count, WG_SIZE_64);
+        if n_rays > u32::MAX - WG_SIZE_64 {
+            return Err(WgpuError::InvalidInput(
+                "SVF ray count exceeds workgroup stride limit",
+            ));
+        }
+        let (wg_x, wg_y, row_stride) = compute_workgroup_dispatch_grid(query_count)?;
         let dispatch = DispatchParams {
             count: query_count,
             param_a: n_rays,
@@ -1831,6 +1900,11 @@ impl GpuBrickGrid {
         if origins.is_empty() {
             return Ok(());
         }
+        if n_rays > u32::MAX - WG_SIZE_64 {
+            return Err(WgpuError::InvalidInput(
+                "SVF ray count exceeds workgroup stride limit",
+            ));
+        }
         let query_count = u32::try_from(origins.len())
             .map_err(|_| WgpuError::InvalidInput("SVF query count exceeds u32::MAX"))?;
         ws.ensure_svf_buffers(ctx, origins.len())?;
@@ -1839,7 +1913,7 @@ impl GpuBrickGrid {
         ws.svf_queries_scratch
             .extend(origins.iter().copied().map(GpuSvfQuery::new));
 
-        let (wg_x, wg_y, row_stride) = compute_dispatch_grid(query_count, WG_SIZE_64);
+        let (wg_x, wg_y, row_stride) = compute_workgroup_dispatch_grid(query_count)?;
         let dispatch = DispatchParams {
             count: query_count,
             param_a: n_rays,
@@ -2844,5 +2918,28 @@ mod tests {
                 assert!(u64::from(wg_x) * u64::from(wg_y) * u64::from(wg_size) >= u64::from(count));
             }
         }
+    }
+
+    #[test]
+    fn workgroup_dispatch_grid_handles_2d_and_enforces_limit() {
+        let max_2d = MAX_WG_PER_DIM * MAX_WG_PER_DIM;
+        for count in [
+            1u32,
+            64,
+            MAX_WG_PER_DIM,
+            MAX_WG_PER_DIM + 1,
+            100_000,
+            max_2d,
+        ] {
+            let (wg_x, wg_y, stride) = compute_workgroup_dispatch_grid(count).unwrap();
+            assert!((1..=MAX_WG_PER_DIM).contains(&wg_x));
+            assert!((1..=MAX_WG_PER_DIM).contains(&wg_y));
+            assert_eq!(stride, wg_x);
+            assert!(u64::from(wg_x) * u64::from(wg_y) >= u64::from(count));
+        }
+        assert!(matches!(
+            compute_workgroup_dispatch_grid(max_2d + 1),
+            Err(WgpuError::InvalidInput(_))
+        ));
     }
 }

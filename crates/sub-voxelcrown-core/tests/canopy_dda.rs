@@ -897,8 +897,8 @@ fn adaptive_voxel_size_512_sample_matches_exact_dnn_within_one_percent() {
     let exact = ((sum / (pts.len() as f64)) as f32).clamp(0.02, 0.15);
     let rel_err = (est - exact).abs() / exact;
     assert!(
-        rel_err < 0.025,
-        "512-query adaptive_voxel_size drifted from exact d_nn: est={est:.5}, exact={exact:.5} (rel={:.2}%)",
+        rel_err < 0.01,
+        "stratified adaptive_voxel_size drifted from exact d_nn: est={est:.5}, exact={exact:.5} (rel={:.2}%)",
         rel_err * 100.0
     );
 }

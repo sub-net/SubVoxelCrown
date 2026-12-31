@@ -574,9 +574,12 @@ jobs:
             exit 0
           fi
           python3 - "${DIST_DIR}" <<'PY'
+          import hashlib
+          import http.client
           import json
           import os
           import sys
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -585,6 +588,15 @@ jobs:
           tag = os.environ["RELEASE_TAG"]
           gh_repo = os.environ["GH_TARGET_REPO"]
           canonical = os.environ["CANONICAL_REPO"]
+
+          MAX_ATTEMPTS = 5
+          BACKOFF_SECS = (5, 10, 20, 40)
+          TRANSIENT_ERRORS = (
+              urllib.error.URLError,
+              http.client.HTTPException,
+              TimeoutError,
+              OSError,
+          )
 
           files = []
           for arg in sys.argv[1:]:
@@ -598,10 +610,25 @@ jobs:
           if not files:
               raise SystemExit("no release assets found to mirror to GitHub")
 
-          def gh_req(method, url, body=None, content_type="application/json"):
+          def is_retryable_status(status):
+              return status == 429 or (500 <= status <= 599)
+
+          class StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req is not None:
+                      old_host = urllib.parse.urlparse(req.full_url).hostname
+                      new_host = urllib.parse.urlparse(newurl).hostname
+                      if old_host != new_host:
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          dl_opener = urllib.request.build_opener(StripAuthRedirectHandler())
+
+          def gh_req_once(method, url, body=None, content_type="application/json"):
               data = body
               if isinstance(body, dict):
-                  data = json.dumps(body).encode()
+                  data = json.dumps(body).encode("utf-8")
               req = urllib.request.Request(url, data=data, method=method)
               req.add_header("Authorization", f"Bearer {token}")
               req.add_header("Accept", "application/vnd.github+json")
@@ -611,41 +638,226 @@ jobs:
                   req.add_header("Content-Type", content_type)
               try:
                   with urllib.request.urlopen(req, timeout=120) as resp:
-                      raw = resp.read().decode()
+                      raw = resp.read().decode("utf-8", errors="replace")
                       return resp.status, json.loads(raw) if raw else None
               except urllib.error.HTTPError as e:
-                  raw = e.read().decode(errors="replace")
+                  raw = e.read().decode("utf-8", errors="replace")
                   return e.code, raw
+
+          def gh_req(method, url, body=None, content_type="application/json", label=None):
+              op = label or f"{method} {url}"
+              last_err = None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  try:
+                      st, res = gh_req_once(method, url, body=body, content_type=content_type)
+                  except TRANSIENT_ERRORS as exc:
+                      last_err = exc
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub API transient error on {op} (attempt {attempt}/{MAX_ATTEMPTS}: {exc}); "
+                              f"retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      raise SystemExit(
+                          f"GitHub API failed on {op} after {MAX_ATTEMPTS} attempts: {last_err}"
+                      )
+                  if is_retryable_status(st):
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub API HTTP {st} on {op} (attempt {attempt}/{MAX_ATTEMPTS}); "
+                              f"retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                  return st, res
+              raise SystemExit(f"GitHub API exhausted retries on {op}")
+
+          def download_asset_sha256(asset):
+              url = asset.get("url") or asset.get("browser_download_url")
+              if not url:
+                  return None, None
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  req = urllib.request.Request(url, method="GET")
+                  req.add_header("Authorization", f"Bearer {token}")
+                  req.add_header("Accept", "application/octet-stream")
+                  req.add_header("X-GitHub-Api-Version", "2022-11-28")
+                  req.add_header("User-Agent", "sub-net-release-mirror")
+                  try:
+                      with dl_opener.open(req, timeout=120) as resp:
+                          h = hashlib.sha256()
+                          total = 0
+                          while True:
+                              chunk = resp.read(65536)
+                              if not chunk:
+                                  break
+                              h.update(chunk)
+                              total += len(chunk)
+                          return total, h.hexdigest()
+                  except urllib.error.HTTPError as e:
+                      if is_retryable_status(e.code) and attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset verify HTTP {e.code} for {asset.get('name')} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      return None, None
+                  except TRANSIENT_ERRORS as exc:
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset verify transient error for {asset.get('name')} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}: {exc}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      return None, None
+              return None, None
 
           api = f"https://api.github.com/repos/{gh_repo}"
           tag_q = urllib.parse.quote(tag, safe="")
-          st, rel = gh_req("GET", f"{api}/releases/tags/{tag_q}")
+          st, rel = gh_req("GET", f"{api}/releases/tags/{tag_q}", label=f"lookup release {tag}")
           if st == 404:
-              body_md = f"Mirrored release `{tag}` of `{gh_repo.split('/')[-1]}`.\n\n---\nCanonical release: <https://git.exil.es/{canonical}/releases/tag/{tag}>"
-              st, rel = gh_req("POST", f"{api}/releases", {
-                  "tag_name": tag,
-                  "name": f"{gh_repo.split('/')[-1]} {tag}",
-                  "body": body_md,
-                  "draft": False,
-                  "prerelease": "-" in tag,
-              })
+              body_md = (
+                  f"Mirrored release `{tag}` of `{gh_repo.split('/')[-1]}`.\n\n---\n"
+                  f"Canonical release: <https://git.exil.es/{canonical}/releases/tag/{tag}>"
+              )
+              st, rel = gh_req(
+                  "POST",
+                  f"{api}/releases",
+                  {
+                      "tag_name": tag,
+                      "name": f"{gh_repo.split('/')[-1]} {tag}",
+                      "body": body_md,
+                      "draft": False,
+                      "prerelease": "-" in tag,
+                  },
+                  label=f"create release {tag}",
+              )
+              # If a previous attempt succeeded server-side before returning a transient 5xx,
+              # a subsequent POST returns 422 (already_exists); resolve idempotently via GET.
+              if st == 422:
+                  st, rel = gh_req(
+                      "GET",
+                      f"{api}/releases/tags/{tag_q}",
+                      label=f"re-lookup release {tag} after 422",
+                  )
               if st not in (200, 201) or not isinstance(rel, dict):
                   raise SystemExit(f"failed to create GitHub release {tag}: HTTP {st} {rel}")
-              print(f"Created GitHub release {gh_repo}@{tag} (id={rel['id']})")
+              print(f"Created/resolved GitHub release {gh_repo}@{tag} (id={rel['id']})")
           elif st != 200 or not isinstance(rel, dict):
               raise SystemExit(f"failed to query GitHub release {tag}: HTTP {st} {rel}")
 
           rel_id = rel["id"]
-          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
           for path in files:
               name = os.path.basename(path)
-              if name in existing:
-                  gh_req("DELETE", f"{api}/releases/assets/{existing[name]}")
-              payload = open(path, "rb").read()
+              with open(path, "rb") as fh:
+                  payload = fh.read()
+              expected_size = len(payload)
+              expected_sha = hashlib.sha256(payload).hexdigest()
               name_q = urllib.parse.quote(name, safe="")
               up_url = f"https://uploads.github.com/repos/{gh_repo}/releases/{rel_id}/assets?name={name_q}"
-              ust, ures = gh_req("POST", up_url, body=payload, content_type="application/octet-stream")
-              if ust not in (200, 201) or not isinstance(ures, dict) or ures.get("size") != len(payload):
-                  raise SystemExit(f"failed to upload GitHub asset {name}: HTTP {ust} {ures}")
-              print(f"Uploaded GitHub asset: {name} ({len(payload)} B)")
+
+              uploaded_ok = False
+              last_failure = ""
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  if attempt > 1:
+                      rst, current_rel = gh_req(
+                          "GET",
+                          f"{api}/releases/{rel_id}",
+                          label=f"refresh release {rel_id} before retry {attempt} of {name}",
+                      )
+                      if rst == 200 and isinstance(current_rel, dict):
+                          rel = current_rel
+
+                  existing = next(
+                      (a for a in rel.get("assets", []) if a.get("name") == name),
+                      None,
+                  )
+                  if existing is not None:
+                      if (
+                          existing.get("state") == "uploaded"
+                          and existing.get("size") == expected_size
+                      ):
+                          dl_size, dl_sha = download_asset_sha256(existing)
+                          if dl_size == expected_size and dl_sha == expected_sha:
+                              print(
+                                  f"Verified existing GitHub asset: {name} "
+                                  f"({expected_size} B, sha256={expected_sha})"
+                              )
+                              uploaded_ok = True
+                              break
+                      dst, dres = gh_req(
+                          "DELETE",
+                          f"{api}/releases/assets/{existing['id']}",
+                          label=f"delete stale GitHub asset {name} (id={existing['id']})",
+                      )
+                      if dst not in (200, 204, 404):
+                          raise SystemExit(
+                              f"failed to delete stale GitHub asset {name}: HTTP {dst} {dres}"
+                          )
+                      rel["assets"] = [
+                          a for a in rel.get("assets", []) if a.get("id") != existing.get("id")
+                      ]
+
+                  try:
+                      ust, ures = gh_req_once(
+                          "POST",
+                          up_url,
+                          body=payload,
+                          content_type="application/octet-stream",
+                      )
+                  except TRANSIENT_ERRORS as exc:
+                      last_failure = f"transient transport error: {exc}"
+                      if attempt < MAX_ATTEMPTS:
+                          delay = BACKOFF_SECS[attempt - 1]
+                          print(
+                              f"GitHub asset upload error for {name} "
+                              f"(attempt {attempt}/{MAX_ATTEMPTS}: {exc}); retrying in {delay}s",
+                              file=sys.stderr,
+                          )
+                          time.sleep(delay)
+                          continue
+                      break
+
+                  if (
+                      ust in (200, 201)
+                      and isinstance(ures, dict)
+                      and ures.get("size") == expected_size
+                      and ures.get("state", "uploaded") == "uploaded"
+                  ):
+                      rel.setdefault("assets", []).append(ures)
+                      print(f"Uploaded GitHub asset: {name} ({expected_size} B)")
+                      uploaded_ok = True
+                      break
+
+                  last_failure = f"HTTP {ust} {ures}"
+                  retryable = (
+                      is_retryable_status(ust)
+                      or ust == 422
+                      or ust in (200, 201)
+                  )
+                  if retryable and attempt < MAX_ATTEMPTS:
+                      delay = BACKOFF_SECS[attempt - 1]
+                      print(
+                          f"GitHub asset upload failed for {name} "
+                          f"(attempt {attempt}/{MAX_ATTEMPTS}: HTTP {ust}); retrying in {delay}s",
+                          file=sys.stderr,
+                      )
+                      time.sleep(delay)
+                      continue
+                  break
+
+              if not uploaded_ok:
+                  raise SystemExit(
+                      f"failed to upload GitHub asset {name} after {MAX_ATTEMPTS} attempts: {last_failure}"
+                  )
           PY

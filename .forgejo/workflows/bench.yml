@@ -170,8 +170,104 @@ jobs:
           print("All benchmark DoD thresholds passed.")
           PY
 
+      - name: Build and run GPU benchmarks (--features gpu)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          gpu_root="${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-gpu-target"
+          work="${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench"
+          rm -rf "${gpu_root}"
+          mkdir -p "${gpu_root}" "${work}"
+
+          CARGO_TARGET_DIR="${gpu_root}" \
+            cargo build --locked --release -p sub-voxelcrown-cli --features gpu --bin sub-voxelcrown
+
+          gpu_bin="${gpu_root}/release/sub-voxelcrown"
+          gpu_json="${work}/bench-gpu.json"
+          "${gpu_bin}" bench --gpu
+          "${gpu_bin}" bench --gpu --json | tee "${gpu_json}"
+
+          python3 - "${gpu_json}" <<'PY'
+          import json
+          import math
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fp:
+              data = json.load(fp)
+
+          gpu = data.get("gpu")
+          if not isinstance(gpu, dict):
+              raise SystemExit(f"missing 'gpu' object in bench --gpu --json output: {data!r}")
+
+          if not gpu.get("available"):
+              print(f"GPU benchmark skipped cleanly: {gpu.get('reason', 'no GPU adapter available')}")
+              sys.exit(0)
+
+          failures = []
+
+          def check_finite_pos(name, val):
+              if not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0.0:
+                  failures.append(f"{name}={val!r} (expected finite > 0)")
+
+          adapter = gpu.get("adapter", {})
+          for k in ("name", "backend", "device_type"):
+              if not isinstance(adapter.get(k), str) or not adapter.get(k):
+                  failures.append(f"gpu.adapter.{k}={adapter.get(k)!r} (expected non-empty string)")
+
+          vox = gpu["voxelize"]
+          dda = gpu["dda_raycast"]
+          svf = gpu["svf_256"]
+          spray = gpu["spray_penetration"]
+          nb = gpu["canopy_neighbors"]
+
+          check_finite_pos("gpu.voxelize.tree_ms", vox["tree_ms"])
+          check_finite_pos("gpu.voxelize.tree_mpts_per_s", vox["tree_mpts_per_s"])
+          check_finite_pos("gpu.voxelize.plot_ms", vox["plot_ms"])
+          check_finite_pos("gpu.voxelize.plot_mpts_per_s", vox["plot_mpts_per_s"])
+
+          check_finite_pos("gpu.dda_raycast.median_ms", dda["median_ms"])
+          check_finite_pos("gpu.dda_raycast.mrays_per_sec", dda["mrays_per_sec"])
+          if dda.get("parity_ok") is not True or dda.get("hits") != dda.get("cpu_hits"):
+              failures.append(
+                  f"gpu.dda_raycast parity mismatch: parity_ok={dda.get('parity_ok')!r}, "
+                  f"hits={dda.get('hits')!r}, cpu_hits={dda.get('cpu_hits')!r}"
+              )
+
+          check_finite_pos("gpu.svf_256.single_ms", svf["single_ms"])
+          check_finite_pos("gpu.svf_256.single_mrays_per_sec", svf["single_mrays_per_sec"])
+          check_finite_pos("gpu.svf_256.batch_ms", svf["batch_ms"])
+          check_finite_pos("gpu.svf_256.batch_mrays_per_sec", svf["batch_mrays_per_sec"])
+
+          check_finite_pos("gpu.spray_penetration.rays_64_ms", spray["rays_64_ms"])
+          check_finite_pos("gpu.spray_penetration.rays_1024_ms", spray["rays_1024_ms"])
+          for k in ("rays_64_interception", "rays_1024_interception"):
+              v = spray.get(k)
+              if not isinstance(v, (int, float)) or not math.isfinite(v) or not (0.0 <= v <= 1.0):
+                  failures.append(f"gpu.spray_penetration.{k}={v!r} (expected finite in [0, 1])")
+
+          check_finite_pos("gpu.canopy_neighbors.small_ms", nb["small_ms"])
+          check_finite_pos("gpu.canopy_neighbors.large_ms", nb["large_ms"])
+
+          print("=== GPU Benchmark Summary ===")
+          print(f"adapter           : {adapter['name']} ({adapter['backend']}, {adapter['device_type']})")
+          print(f"voxelize          : {vox['tree_points']} pts={vox['tree_ms']:.3f} ms ({vox['tree_mpts_per_s']:.1f} M pts/s), {vox['plot_points']} pts={vox['plot_ms']:.3f} ms ({vox['plot_mpts_per_s']:.1f} M pts/s)")
+          print(f"dda_raycast       : {dda['rays_per_batch']} rays={dda['median_ms']:.3f} ms ({dda['mrays_per_sec']:.2f} M rays/s, hits={dda['hits']}/{dda['cpu_hits']}, parity_ok={dda['parity_ok']})")
+          print(f"svf_256           : 1x{svf['rays_per_origin']}={svf['single_ms']:.3f} ms ({svf['single_mrays_per_sec']:.2f} M rays/s), {svf['batch_origins']}x{svf['rays_per_origin']}={svf['batch_ms']:.3f} ms ({svf['batch_mrays_per_sec']:.2f} M rays/s)")
+          print(f"spray_penetration : 64={spray['rays_64_ms']:.3f} ms (interception={spray['rays_64_interception']:.3f}), 1024={spray['rays_1024_ms']:.3f} ms (interception={spray['rays_1024_interception']:.3f})")
+          print(f"canopy_neighbors  : {nb['small_bricks']} bricks={nb['small_ms']:.3f} ms, {nb['large_bricks']} bricks={nb['large_ms']:.3f} ms")
+
+          if failures:
+              print("GPU BENCHMARK FAILURES:", file=sys.stderr)
+              for f in failures:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print("All GPU benchmark checks passed.")
+          PY
+
       - name: Clean up temporary directories
         if: always()
         run: |
           set -euo pipefail
-          rm -rf "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench" "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-target"
+          rm -rf "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench" \
+            "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-target" \
+            "${RUNNER_TEMP:-/tmp}/subvoxelcrown-bench-gpu-target"

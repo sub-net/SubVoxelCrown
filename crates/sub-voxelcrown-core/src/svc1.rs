@@ -610,28 +610,31 @@ const fn compute_below_adj_mask(prev_slice: u64) -> u64 {
         | (prev_slice >> 8)
 }
 
-/// Precomputed `(next1 << 16) | next0` probability transition table for `v in 0..=4095`.
-///
-/// Matches the exact exponential moving update rule from `SVC1` v1 (`0x01`) bit-for-bit.
-static UPDATE_PAIR: [u32; 4096] = {
-    let mut lut = [0u32; 4096];
-    let mut v = 0u32;
-    while v < 4096 {
-        let raw1 = (4096 - v) >> 5;
-        let floor1 = if v < 4088 { 1 } else { 0 };
-        let d1 = if raw1 > floor1 { raw1 } else { floor1 };
-
-        let raw0 = v >> 5;
-        let floor0 = if v > 8 { 1 } else { 0 };
-        let d0 = if raw0 > floor0 { raw0 } else { floor0 };
-
-        let next1 = v + d1;
-        let next0 = v - d0;
-        lut[v as usize] = (next1 << 16) | next0;
-        v += 1;
+/// Bit-exact probability update for `bit == 0` matching `SVC1` v1 (`0x01`) for all `p in 8..=4088`.
+#[inline(always)]
+const fn update_prob_0(p: u16) -> u16 {
+    let raw = p >> 5;
+    let d = if raw > 1 { raw } else { 1 };
+    let next = p - d;
+    if next > 8 {
+        next
+    } else {
+        8
     }
-    lut
-};
+}
+
+/// Bit-exact probability update for `bit == 1` matching `SVC1` v1 (`0x01`) for all `p in 8..=4088`.
+#[inline(always)]
+const fn update_prob_1(p: u16) -> u16 {
+    let raw = (4096 - p) >> 5;
+    let d = if raw > 1 { raw } else { 1 };
+    let next = p + d;
+    if next < 4088 {
+        next
+    } else {
+        4088
+    }
+}
 
 #[inline]
 const fn initial_ctx_v() -> [u16; 32] {
@@ -659,15 +662,23 @@ const fn initial_ctx_v() -> [u16; 32] {
 
 #[inline(always)]
 fn encode_voxel_bit(ctx_v: &mut [u16; 32], v_ctx: usize, bit: bool) -> u16 {
-    let p = ctx_v[v_ctx];
-    let pair = UPDATE_PAIR[p as usize];
+    let idx = v_ctx & 31;
+    let p = ctx_v[idx];
     let (freq, next_p) = if bit {
-        (p, (pair >> 16) as u16)
+        (p, update_prob_1(p))
     } else {
-        (4096 - p, pair as u16)
+        (4096 - p, update_prob_0(p))
     };
-    ctx_v[v_ctx] = next_p;
+    ctx_v[idx] = next_p;
     (u16::from(bit) << 12) | freq
+}
+
+#[inline(always)]
+fn encode_voxel_bit_0(ctx_v: &mut [u16; 32], v_ctx: usize) -> u16 {
+    let idx = v_ctx & 31;
+    let p = ctx_v[idx];
+    ctx_v[idx] = update_prob_0(p);
+    4096 - p
 }
 
 #[inline(always)]
@@ -678,8 +689,8 @@ fn decode_voxel_bit_fast(
     ctx_v: &mut [u16; 32],
     v_ctx: usize,
 ) -> usize {
-    let p = u32::from(ctx_v[v_ctx]);
-    let pair = UPDATE_PAIR[p as usize];
+    let idx = v_ctx & 31;
+    let p = u32::from(ctx_v[idx]);
     let q = *state >> 12;
     let r = *state & 0x0FFF;
     let rp = r + p;
@@ -688,14 +699,14 @@ fn decode_voxel_bit_fast(
     let state0 = state.wrapping_sub(pq);
     let state1 = pq.wrapping_add(rp & 0x0FFF);
     *state = if bit { state1 } else { state0 };
-    ctx_v[v_ctx] = if bit {
-        (pair >> 16) as u16
-    } else {
-        pair as u16
-    };
+    let d0 = (p >> 5).max(1);
+    let next0 = (p - d0).max(8);
+    let d1 = ((4096 - p) >> 5).max(1);
+    let next1 = (p + d1).min(4088);
+    ctx_v[idx] = (if bit { next1 } else { next0 }) as u16;
     if *state < RANS_L {
-        let idx = *pos & 126;
-        let w = u16::from_le_bytes([fast[idx], fast[idx + 1]]);
+        let off = *pos & 126;
+        let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
         *state = (*state << 16) | u32::from(w);
         *pos += 2;
     }
@@ -748,19 +759,60 @@ fn process_brick_range<const EMIT: bool>(
 ) {
     let coords = grid.coords();
     let bricks = grid.bricks();
+    let dense_lut = grid.dense_lut();
     let mut ops_buf = [0u16; 64];
 
     for (bi, brick) in bricks[start..end].iter().enumerate() {
         let c = coords[start + bi];
-        let left_brick =
-            c.x.checked_sub(1)
-                .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z));
-        let back_brick =
-            c.y.checked_sub(1)
-                .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z));
-        let below_brick =
-            c.z.checked_sub(1)
-                .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz));
+        let (left_brick, back_brick, below_brick) = if let Some(lut) = dense_lut {
+            let slots = lut.slots;
+            let ox = (i32::from(c.x) - i32::from(lut.min_b[0])) as usize;
+            let oy = (i32::from(c.y) - i32::from(lut.min_b[1])) as usize;
+            let oz = (i32::from(c.z) - i32::from(lut.min_b[2])) as usize;
+            let stride_y = lut.dims[0];
+            let stride_z = stride_y * lut.dims[1];
+            let base = oz * stride_z + oy * stride_y + ox;
+            let lb = if ox > 0 {
+                let s = slots[base - 1];
+                if s != u32::MAX {
+                    bricks.get(s as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let bb = if oy > 0 {
+                let s = slots[base - stride_y];
+                if s != u32::MAX {
+                    bricks.get(s as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let db = if oz > 0 {
+                let s = slots[base - stride_z];
+                if s != u32::MAX {
+                    bricks.get(s as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (lb, bb, db)
+        } else {
+            (
+                c.x.checked_sub(1)
+                    .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z)),
+                c.y.checked_sub(1)
+                    .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z)),
+                c.z.checked_sub(1)
+                    .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz)),
+            )
+        };
 
         let mut prev_slice = below_brick.map_or(0u64, |b| b.slices[7]);
         let mut prev_z_ne = usize::from(prev_slice != 0);
@@ -772,11 +824,10 @@ fn process_brick_range<const EMIT: bool>(
                     e.push(z_ne, p_z);
                 }
             }
-            let pair_z = UPDATE_PAIR[p_z as usize];
             ctx_z[prev_z_ne] = if z_ne {
-                (pair_z >> 16) as u16
+                update_prob_1(p_z)
             } else {
-                pair_z as u16
+                update_prob_0(p_z)
             };
             if !z_ne {
                 prev_slice = 0;
@@ -786,13 +837,17 @@ fn process_brick_range<const EMIT: bool>(
             let left_slice = left_brick.map_or(0u64, |b| b.slices[z]);
             let back_slice = back_brick.map_or(0u64, |b| b.slices[z]);
 
-            // Precompute all 5 context bitmasks for the entire 8x8 slice.
+            // Precompute all 5 context bitmasks for the entire 8x8 slice (skipping
+            // below-slice masks whenever `prev_slice == 0`).
             let left_col0 = (left_slice & COL7) >> 7;
             let m0 = ((slice << 1) & !COL0) | left_col0;
             let m1 = (slice << 8) | (back_slice >> 56);
-            let m2 = prev_slice;
             let m3 = ((m1 << 1) & !COL0) | (left_col0 << 8);
-            let m4 = compute_below_adj_mask(prev_slice);
+            let (m2, m4) = if prev_slice == 0 {
+                (0u64, 0u64)
+            } else {
+                (prev_slice, compute_below_adj_mask(prev_slice))
+            };
             let any_mask = slice | m0 | m1 | m2 | m3 | m4;
 
             for y in 0..8usize {
@@ -810,7 +865,7 @@ fn process_brick_range<const EMIT: bool>(
                             if EMIT {
                                 *slot = 4096 - p0;
                             }
-                            p0 = UPDATE_PAIR[p0 as usize] as u16;
+                            p0 = update_prob_0(p0);
                         }
                         ctx_v[0] = p0;
                     }
@@ -823,6 +878,61 @@ fn process_brick_range<const EMIT: bool>(
                 let r2 = (((m2 >> shift) & 0xFF) as u32) << 2;
                 let r3 = (((m3 >> shift) & 0xFF) as u32) << 3;
                 let r4 = (((m4 >> shift) & 0xFF) as u32) << 4;
+
+                if sr == 0 {
+                    // Empty voxel row with non-zero causal neighbor contexts: all 8 bits are 0
+                    // and intra-row `m0` is zero for x in 1..8.
+                    let op0 = encode_voxel_bit_0(
+                        ctx_v,
+                        ((r0 & 1) | (r1 & 2) | (r2 & 4) | (r3 & 8) | (r4 & 16)) as usize,
+                    );
+                    let op1 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 1) & 2) | ((r2 >> 1) & 4) | ((r3 >> 1) & 8) | ((r4 >> 1) & 16))
+                            as usize,
+                    );
+                    let op2 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 2) & 2) | ((r2 >> 2) & 4) | ((r3 >> 2) & 8) | ((r4 >> 2) & 16))
+                            as usize,
+                    );
+                    let op3 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 3) & 2) | ((r2 >> 3) & 4) | ((r3 >> 3) & 8) | ((r4 >> 3) & 16))
+                            as usize,
+                    );
+                    let op4 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 4) & 2) | ((r2 >> 4) & 4) | ((r3 >> 4) & 8) | ((r4 >> 4) & 16))
+                            as usize,
+                    );
+                    let op5 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 5) & 2) | ((r2 >> 5) & 4) | ((r3 >> 5) & 8) | ((r4 >> 5) & 16))
+                            as usize,
+                    );
+                    let op6 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 6) & 2) | ((r2 >> 6) & 4) | ((r3 >> 6) & 8) | ((r4 >> 6) & 16))
+                            as usize,
+                    );
+                    let op7 = encode_voxel_bit_0(
+                        ctx_v,
+                        (((r1 >> 7) & 2) | ((r2 >> 7) & 4) | ((r3 >> 7) & 8) | ((r4 >> 7) & 16))
+                            as usize,
+                    );
+                    if EMIT {
+                        row_ops[0] = op0;
+                        row_ops[1] = op1;
+                        row_ops[2] = op2;
+                        row_ops[3] = op3;
+                        row_ops[4] = op4;
+                        row_ops[5] = op5;
+                        row_ops[6] = op6;
+                        row_ops[7] = op7;
+                    }
+                    continue;
+                }
 
                 let op0 = encode_voxel_bit(
                     ctx_v,
@@ -1167,31 +1277,31 @@ fn decode_compressed_payload(
     let mut occupied_voxels = 0u64;
 
     for (bi, &c) in coords.iter().enumerate() {
-        let lookup_prior = |bx: i16, by: i16, bz: i16| -> Option<&Brick64> {
-            let idx = if let Some(ref d) = dense_lut {
-                d.get(bx, by, bz)?
-            } else {
-                lookup.get(bx, by, bz)?
-            } as usize;
-            if idx < bi {
-                Some(&bricks[idx])
-            } else {
-                None
-            }
+        let (left_slices, back_slices, below_top) = {
+            let lookup_prior = |bx: i16, by: i16, bz: i16| -> Option<&Brick64> {
+                let idx = if let Some(ref d) = dense_lut {
+                    d.get(bx, by, bz)?
+                } else {
+                    lookup.get(bx, by, bz)?
+                } as usize;
+                if idx < bi {
+                    Some(&bricks[idx])
+                } else {
+                    None
+                }
+            };
+            (
+                c.x.checked_sub(1)
+                    .and_then(|nx| lookup_prior(nx, c.y, c.z))
+                    .map(|b| &b.slices),
+                c.y.checked_sub(1)
+                    .and_then(|ny| lookup_prior(c.x, ny, c.z))
+                    .map(|b| &b.slices),
+                c.z.checked_sub(1)
+                    .and_then(|nz| lookup_prior(c.x, c.y, nz))
+                    .map_or(0u64, |b| b.slices[7]),
+            )
         };
-
-        let left_slices =
-            c.x.checked_sub(1)
-                .and_then(|nx| lookup_prior(nx, c.y, c.z))
-                .map(|b| b.slices);
-        let back_slices =
-            c.y.checked_sub(1)
-                .and_then(|ny| lookup_prior(c.x, ny, c.z))
-                .map(|b| b.slices);
-        let below_top =
-            c.z.checked_sub(1)
-                .and_then(|nz| lookup_prior(c.x, c.y, nz))
-                .map_or(0u64, |b| b.slices[7]);
 
         let mut brick = Brick64::EMPTY;
         let mut prev_slice = below_top;
@@ -1199,11 +1309,10 @@ fn decode_compressed_payload(
         for (z, slice_slot) in brick.slices.iter_mut().enumerate() {
             let p_z = ctx_z[prev_z_ne];
             let z_ne = decode_bit_checked(&mut state, &mut rem, p_z)?;
-            let pair_z = UPDATE_PAIR[p_z as usize];
             ctx_z[prev_z_ne] = if z_ne {
-                (pair_z >> 16) as u16
+                update_prob_1(p_z)
             } else {
-                pair_z as u16
+                update_prob_0(p_z)
             };
             if !z_ne {
                 prev_slice = 0;
@@ -1212,7 +1321,11 @@ fn decode_compressed_payload(
             }
             let left_slice = left_slices.map_or(0u64, |s| s[z]);
             let back_slice = back_slices.map_or(0u64, |s| s[z]);
-            let below_adj_mask = compute_below_adj_mask(prev_slice);
+            let below_adj_mask = if prev_slice == 0 {
+                0u64
+            } else {
+                compute_below_adj_mask(prev_slice)
+            };
 
             let mut slice = 0u64;
             let mut prev_row = (back_slice >> 56) as u8;
@@ -1228,61 +1341,95 @@ fn decode_compressed_payload(
                     let below_adj_row = ((below_adj_mask >> row_shift) & 0xFF) as u8;
                     let left_edge = ((left_slice >> (row_shift + 7)) & 1) as u8;
 
-                    if (prev_row | below_row | below_adj_row | left_edge | prev_left_edge) == 0
-                        && ctx_v[0] == 8
-                    {
+                    if (prev_row | below_row | below_adj_row | left_edge | prev_left_edge) == 0 {
                         let mut cur_row = 0u8;
                         let mut hit_x = 8u32;
-                        if state >= 67_000 {
-                            // `state >= 67_000` guarantees 8 consecutive `(bit=0, p=8)` steps
-                            // remain `>= RANS_L` (65_536) without any refill checks.
-                            let mut s = state;
-                            for x in 0..8u32 {
-                                let q = s >> 12;
-                                let r = s & 0x0FFF;
-                                if r < 4088 {
-                                    s = s.wrapping_sub(q << 3);
-                                } else {
-                                    s = (q << 3).wrapping_add(r - 4088);
-                                    if s < RANS_L {
-                                        let idx = pos & 126;
-                                        let w = u16::from_le_bytes([fast[idx], fast[idx + 1]]);
-                                        s = (s << 16) | u32::from(w);
-                                        pos += 2;
+                        let p0_init = ctx_v[0];
+                        if p0_init == 8 {
+                            if state >= 66_600 {
+                                // `state >= 66_600` guarantees 8 consecutive `(bit=0, p=8)` steps
+                                // remain `>= RANS_L` (65_536) without any refill checks.
+                                let mut s = state;
+                                for x in 0..8u32 {
+                                    let q = s >> 12;
+                                    let r = s & 0x0FFF;
+                                    if r < 4088 {
+                                        s = s.wrapping_sub(q << 3);
+                                    } else {
+                                        s = (q << 3).wrapping_add(r - 4088);
+                                        if s < RANS_L {
+                                            let off = pos & 126;
+                                            let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
+                                            s = (s << 16) | u32::from(w);
+                                            pos += 2;
+                                        }
+                                        ctx_v[0] = update_prob_1(8);
+                                        cur_row = 1u8 << x;
+                                        hit_x = x;
+                                        break;
                                     }
-                                    ctx_v[0] = (UPDATE_PAIR[8] >> 16) as u16;
-                                    cur_row = 1u8 << x;
-                                    hit_x = x;
-                                    break;
+                                }
+                                state = s;
+                            } else {
+                                for x in 0..8u32 {
+                                    let q = state >> 12;
+                                    let r = state & 0x0FFF;
+                                    if r < 4088 {
+                                        state = state.wrapping_sub(q << 3);
+                                        if state < RANS_L {
+                                            let off = pos & 126;
+                                            let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
+                                            state = (state << 16) | u32::from(w);
+                                            pos += 2;
+                                        }
+                                    } else {
+                                        state = (q << 3).wrapping_add(r - 4088);
+                                        if state < RANS_L {
+                                            let off = pos & 126;
+                                            let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
+                                            state = (state << 16) | u32::from(w);
+                                            pos += 2;
+                                        }
+                                        ctx_v[0] = update_prob_1(8);
+                                        cur_row = 1u8 << x;
+                                        hit_x = x;
+                                        break;
+                                    }
                                 }
                             }
-                            state = s;
                         } else {
+                            // Zero-context row with `ctx_v[0] > 8`: keep `p0` in a register.
+                            let mut p0 = p0_init;
                             for x in 0..8u32 {
+                                let p = u32::from(p0);
                                 let q = state >> 12;
                                 let r = state & 0x0FFF;
-                                if r < 4088 {
-                                    state = state.wrapping_sub(q << 3);
+                                let rp = r + p;
+                                let pq = p * q;
+                                if rp < 4096 {
+                                    state = state.wrapping_sub(pq);
+                                    p0 = update_prob_0(p0);
                                     if state < RANS_L {
-                                        let idx = pos & 126;
-                                        let w = u16::from_le_bytes([fast[idx], fast[idx + 1]]);
+                                        let off = pos & 126;
+                                        let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
                                         state = (state << 16) | u32::from(w);
                                         pos += 2;
                                     }
                                 } else {
-                                    state = (q << 3).wrapping_add(r - 4088);
+                                    state = pq.wrapping_add(rp & 0x0FFF);
+                                    p0 = update_prob_1(p0);
                                     if state < RANS_L {
-                                        let idx = pos & 126;
-                                        let w = u16::from_le_bytes([fast[idx], fast[idx + 1]]);
+                                        let off = pos & 126;
+                                        let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
                                         state = (state << 16) | u32::from(w);
                                         pos += 2;
                                     }
-                                    ctx_v[0] = (UPDATE_PAIR[8] >> 16) as u16;
                                     cur_row = 1u8 << x;
                                     hit_x = x;
                                     break;
                                 }
                             }
+                            ctx_v[0] = p0;
                         }
                         if hit_x < 7 {
                             let mut left_bit = 1usize;
@@ -1301,89 +1448,149 @@ fn decode_compressed_payload(
                     }
 
                     let pr = usize::from(prev_row);
-                    let br = usize::from(below_row);
-                    let bar = usize::from(below_adj_row);
                     let pr1 = pr << 1;
-                    let br2 = br << 2;
                     let pr3 = pr << 4;
-                    let bar4 = bar << 4;
 
-                    let ctx0 = usize::from(left_edge)
-                        | (pr1 & 2)
-                        | (br2 & 4)
-                        | (usize::from(prev_left_edge) << 3)
-                        | (bar4 & 16);
-                    let b0 = decode_voxel_bit_fast(&mut state, &mut pos, fast, &mut ctx_v, ctx0);
-                    let b1 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b0 | ((pr1 >> 1) & 2)
-                            | ((br2 >> 1) & 4)
-                            | ((pr3 >> 1) & 8)
-                            | ((bar4 >> 1) & 16),
-                    );
-                    let b2 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b1 | ((pr1 >> 2) & 2)
-                            | ((br2 >> 2) & 4)
-                            | ((pr3 >> 2) & 8)
-                            | ((bar4 >> 2) & 16),
-                    );
-                    let b3 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b2 | ((pr1 >> 3) & 2)
-                            | ((br2 >> 3) & 4)
-                            | ((pr3 >> 3) & 8)
-                            | ((bar4 >> 3) & 16),
-                    );
-                    let b4 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b3 | ((pr1 >> 4) & 2)
-                            | ((br2 >> 4) & 4)
-                            | ((pr3 >> 4) & 8)
-                            | ((bar4 >> 4) & 16),
-                    );
-                    let b5 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b4 | ((pr1 >> 5) & 2)
-                            | ((br2 >> 5) & 4)
-                            | ((pr3 >> 5) & 8)
-                            | ((bar4 >> 5) & 16),
-                    );
-                    let b6 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b5 | ((pr1 >> 6) & 2)
-                            | ((br2 >> 6) & 4)
-                            | ((pr3 >> 6) & 8)
-                            | ((bar4 >> 6) & 16),
-                    );
-                    let b7 = decode_voxel_bit_fast(
-                        &mut state,
-                        &mut pos,
-                        fast,
-                        &mut ctx_v,
-                        b6 | ((pr1 >> 7) & 2)
-                            | ((br2 >> 7) & 4)
-                            | ((pr3 >> 7) & 8)
-                            | ((bar4 >> 7) & 16),
-                    );
+                    let (b0, b1, b2, b3, b4, b5, b6, b7) = if (below_row | below_adj_row) == 0 {
+                        let ctx0 =
+                            usize::from(left_edge) | (pr1 & 2) | (usize::from(prev_left_edge) << 3);
+                        let b0 =
+                            decode_voxel_bit_fast(&mut state, &mut pos, fast, &mut ctx_v, ctx0);
+                        let b1 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b0 | ((pr1 >> 1) & 2) | ((pr3 >> 1) & 8),
+                        );
+                        let b2 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b1 | ((pr1 >> 2) & 2) | ((pr3 >> 2) & 8),
+                        );
+                        let b3 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b2 | ((pr1 >> 3) & 2) | ((pr3 >> 3) & 8),
+                        );
+                        let b4 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b3 | ((pr1 >> 4) & 2) | ((pr3 >> 4) & 8),
+                        );
+                        let b5 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b4 | ((pr1 >> 5) & 2) | ((pr3 >> 5) & 8),
+                        );
+                        let b6 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b5 | ((pr1 >> 6) & 2) | ((pr3 >> 6) & 8),
+                        );
+                        let b7 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b6 | ((pr1 >> 7) & 2) | ((pr3 >> 7) & 8),
+                        );
+                        (b0, b1, b2, b3, b4, b5, b6, b7)
+                    } else {
+                        let br = usize::from(below_row);
+                        let bar = usize::from(below_adj_row);
+                        let br2 = br << 2;
+                        let bar4 = bar << 4;
+
+                        let ctx0 = usize::from(left_edge)
+                            | (pr1 & 2)
+                            | (br2 & 4)
+                            | (usize::from(prev_left_edge) << 3)
+                            | (bar4 & 16);
+                        let b0 =
+                            decode_voxel_bit_fast(&mut state, &mut pos, fast, &mut ctx_v, ctx0);
+                        let b1 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b0 | ((pr1 >> 1) & 2)
+                                | ((br2 >> 1) & 4)
+                                | ((pr3 >> 1) & 8)
+                                | ((bar4 >> 1) & 16),
+                        );
+                        let b2 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b1 | ((pr1 >> 2) & 2)
+                                | ((br2 >> 2) & 4)
+                                | ((pr3 >> 2) & 8)
+                                | ((bar4 >> 2) & 16),
+                        );
+                        let b3 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b2 | ((pr1 >> 3) & 2)
+                                | ((br2 >> 3) & 4)
+                                | ((pr3 >> 3) & 8)
+                                | ((bar4 >> 3) & 16),
+                        );
+                        let b4 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b3 | ((pr1 >> 4) & 2)
+                                | ((br2 >> 4) & 4)
+                                | ((pr3 >> 4) & 8)
+                                | ((bar4 >> 4) & 16),
+                        );
+                        let b5 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b4 | ((pr1 >> 5) & 2)
+                                | ((br2 >> 5) & 4)
+                                | ((pr3 >> 5) & 8)
+                                | ((bar4 >> 5) & 16),
+                        );
+                        let b6 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b5 | ((pr1 >> 6) & 2)
+                                | ((br2 >> 6) & 4)
+                                | ((pr3 >> 6) & 8)
+                                | ((bar4 >> 6) & 16),
+                        );
+                        let b7 = decode_voxel_bit_fast(
+                            &mut state,
+                            &mut pos,
+                            fast,
+                            &mut ctx_v,
+                            b6 | ((pr1 >> 7) & 2)
+                                | ((br2 >> 7) & 4)
+                                | ((pr3 >> 7) & 8)
+                                | ((bar4 >> 7) & 16),
+                        );
+                        (b0, b1, b2, b3, b4, b5, b6, b7)
+                    };
 
                     let cur_row = (b0
                         | (b1 << 1)
@@ -1412,11 +1619,10 @@ fn decode_compressed_payload(
                         | (usize::from(below_adj_row & 1) << 4);
                     let p0 = ctx_v[v_ctx0];
                     let bit0 = decode_bit_checked(&mut state, &mut rem, p0)?;
-                    let pair0 = UPDATE_PAIR[p0 as usize];
                     ctx_v[v_ctx0] = if bit0 {
-                        (pair0 >> 16) as u16
+                        update_prob_1(p0)
                     } else {
-                        pair0 as u16
+                        update_prob_0(p0)
                     };
 
                     let mut cur_row = u8::from(bit0);
@@ -1433,11 +1639,10 @@ fn decode_compressed_payload(
                             | ((ba_row & 1) << 4);
                         let pv = ctx_v[v_ctx];
                         let bit = decode_bit_checked(&mut state, &mut rem, pv)?;
-                        let pair = UPDATE_PAIR[pv as usize];
                         ctx_v[v_ctx] = if bit {
-                            (pair >> 16) as u16
+                            update_prob_1(pv)
                         } else {
-                            pair as u16
+                            update_prob_0(pv)
                         };
                         left_bit = usize::from(bit);
                         cur_row |= (left_bit as u8) << x;
@@ -1622,15 +1827,14 @@ mod tests {
     }
 
     #[test]
-    fn update_pair_matches_reference_update_exact() {
-        for v in 0..4096u32 {
+    fn update_prob_matches_reference_update_exact() {
+        for v in 8..=4088u32 {
             let d1 = ((4096 - v) >> 5).max(u32::from(v < 4088));
             let d0 = (v >> 5).max(u32::from(v > 8));
             let exp1 = (v + d1) as u16;
             let exp0 = (v - d0) as u16;
-            let pair = UPDATE_PAIR[v as usize];
-            assert_eq!(pair as u16, exp0, "next0 mismatch at v={v}");
-            assert_eq!((pair >> 16) as u16, exp1, "next1 mismatch at v={v}");
+            assert_eq!(update_prob_0(v as u16), exp0, "next0 mismatch at v={v}");
+            assert_eq!(update_prob_1(v as u16), exp1, "next1 mismatch at v={v}");
         }
     }
 

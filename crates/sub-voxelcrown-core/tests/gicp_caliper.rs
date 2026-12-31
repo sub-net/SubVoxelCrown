@@ -673,6 +673,12 @@ fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
         err_bench * 1000.0,
         tf_bench.iterations
     );
+    assert!(
+        tf_bench.converged && tf_bench.iterations <= 9,
+        "expected converged bench pair in <= 9 iters, got converged={} iters={}",
+        tf_bench.converged,
+        tf_bench.iterations
+    );
 
     // 2. Small epsilon (< 1e-4) exercises f64 covariance inverse fallback path.
     let cfg_small_eps = GicpConfig {

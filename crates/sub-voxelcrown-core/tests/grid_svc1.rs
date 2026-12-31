@@ -459,3 +459,60 @@ fn rans4_codec_edge_cases() {
         assert_eq!(decode_rans4(&enc, len).unwrap(), data);
     }
 }
+
+#[test]
+fn svc1_v010_bit_exact_compressed_byte_lengths_on_bench_tree_and_large_plot() {
+    // Bench 190-brick porous crown (exact CLI `dda_cfg` parameters -> 3,730 B).
+    let dda_cfg = SyntheticTreeConfig {
+        seed: 0x4444_4100_0000_0200,
+        point_count: 35_000,
+        crown_center_m: [0.0, 0.0, 2.2],
+        crown_radii_m: [1.18, 1.18, 1.25],
+        target_porosity: 0.55,
+        trunk_diameter_m: 0.0,
+        trunk_height_m: 0.0,
+        range_noise_m: 0.002,
+    };
+    let dda_pts = generate_porous_crown(&dda_cfg).points;
+    let dda_grid = SparseBrickGrid::from_points(&dda_pts, 0.05).unwrap();
+    assert_eq!(dda_grid.brick_count(), 190);
+    let svc_comp = encode_svc1(&dda_grid, true).unwrap();
+    assert_eq!(
+        svc_comp.len(),
+        3_730,
+        "SVC1 v0.1.0 bit-exact compressed byte length regressed on 190-brick bench tree"
+    );
+    assert_eq!(decode_svc1(&svc_comp).unwrap(), dda_grid);
+
+    // Multi-tree large plot (exact CLI `generate_large_plot_points` parameters -> 26,830 B).
+    let mut plot_pts = Vec::with_capacity(2 * 4 * 25_000);
+    for row in 0..2usize {
+        for col in 0..4usize {
+            let idx = row * 4 + col;
+            let scale = 0.95 + 0.05 * ((idx % 4) as f32);
+            let cfg = SyntheticTreeConfig {
+                seed: 0x504C_4F54_0000_0001 + idx as u64,
+                point_count: 25_000,
+                crown_center_m: [
+                    (col as f32) * 2.8,
+                    (row as f32) * 3.4,
+                    2.0 + 0.1 * ((idx % 3) as f32),
+                ],
+                crown_radii_m: [1.05 * scale, 1.05 * scale, 1.15 * scale],
+                target_porosity: 0.55,
+                trunk_diameter_m: 0.0,
+                trunk_height_m: 0.0,
+                range_noise_m: 0.002,
+            };
+            plot_pts.extend(generate_porous_crown(&cfg).points);
+        }
+    }
+    let plot_grid = SparseBrickGrid::from_points(&plot_pts, 0.05).unwrap();
+    let plot_comp = encode_svc1(&plot_grid, true).unwrap();
+    assert_eq!(
+        plot_comp.len(),
+        26_830,
+        "SVC1 v0.1.0 bit-exact compressed byte length regressed on large_plot"
+    );
+    assert_eq!(decode_svc1(&plot_comp).unwrap(), plot_grid);
+}

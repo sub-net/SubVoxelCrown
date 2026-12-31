@@ -19,6 +19,8 @@ path = "src/main.rs"
 default = ["simd", "parallel"]
 simd = ["sub-voxelcrown-core/simd"]
 parallel = ["sub-voxelcrown-core/parallel"]
+gpu = ["dep:sub-voxelcrown-wgpu"]
 
 [dependencies]
 sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }
+sub-voxelcrown-wgpu = { version = "0.3.0", path = "../sub-voxelcrown-wgpu", optional = true }

@@ -1,8 +1,10 @@
-// Portable baseline WGSL compute shader: batch hemispherical Sky-View Factor (SVF).
+// Portable baseline WGSL compute shader: workgroup-parallel hemispherical Sky-View Factor (SVF).
 //
-// Casts `dispatch.param_a` (`n_rays`) deterministic Fibonacci-hemisphere upward rays
-// (cosine-weighted hemisphere fraction) per query origin through the dense brick LUT.
-// Validates under `naga::valid::Capabilities::empty()`.
+// Dispatches 1 workgroup (`@workgroup_size(64, 1, 1)`) per query origin (`wg_id.y * stride + wg_id.x`).
+// All 64 lanes stride across `dispatch.param_a` (`n_rays`) deterministic Fibonacci-hemisphere upward
+// rays (`i = lid.x; i < n_rays; i += 64u`) and combine cosine-weighted visibility via a 64-lane
+// workgroup shared-memory binary tree reduction (512 B workgroup memory << 4 KiB).
+// Validates under `naga::valid::Capabilities::empty()` + `ValidationFlags::all()`.
 
 const EMPTY_BRICK_SLOT: u32 = 0xFFFFFFFFu;
 const BIG_T: f32 = 1e30;
@@ -45,6 +47,9 @@ struct DispatchParams {
 @group(0) @binding(4) var<storage, read> occ_words: array<u32>;
 @group(0) @binding(5) var<storage, read> queries: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> out_svf: array<f32>;
+
+var<workgroup> shared_vis: array<f32, 64>;
+var<workgroup> shared_tot: array<f32, 64>;
 
 fn is_finite_f32(x: f32) -> bool {
     return (bitcast<u32>(x) & 0x7F800000u) != 0x7F800000u;
@@ -283,28 +288,31 @@ fn ray_any_hit_upward(
     return false;
 }
 
-@compute @workgroup_size(64)
-fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.y * dispatch.dispatch_row_stride + gid.x;
+@compute @workgroup_size(64, 1, 1)
+fn svf_hemisphere(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    // Workgroup-uniform origin index: 1 workgroup (64 lanes) per query origin.
+    let idx = wg_id.y * dispatch.dispatch_row_stride + wg_id.x;
     if (idx >= dispatch.count) {
         return;
     }
 
+    let lane = lid.x;
     let n_rays = dispatch.param_a;
     if (n_rays == 0u) {
-        out_svf[idx] = 0.0;
+        if (lane == 0u) {
+            out_svf[idx] = 0.0;
+        }
         return;
     }
 
+    // All loads from `queries` (storage buffer) are statically non-uniform in WGSL,
+    // so never early-return on origin/ro validation before `workgroupBarrier()`.
     let origin = queries[idx].xyz;
-    if (!is_finite_f32(origin.x) || !is_finite_f32(origin.y) || !is_finite_f32(origin.z)) {
-        out_svf[idx] = 0.0;
-        return;
-    }
-    if (grid.brick_count == 0u || grid.lut_dim_x == 0u || grid.lut_dim_y == 0u || grid.lut_dim_z == 0u) {
-        out_svf[idx] = 1.0;
-        return;
-    }
+    let origin_finite = is_finite_f32(origin.x) && is_finite_f32(origin.y) && is_finite_f32(origin.z);
+    let grid_empty = grid.brick_count == 0u || grid.lut_dim_x == 0u || grid.lut_dim_y == 0u || grid.lut_dim_z == 0u;
 
     let min_b = vec3<i32>(grid.min_brick_x, grid.min_brick_y, grid.min_brick_z);
     let max_b = vec3<i32>(
@@ -323,61 +331,83 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let ro = (origin - grid_origin) * grid.inv_voxel_size;
     let max_t_vox = min(max_dist_m * grid.inv_voxel_size, BIG_T);
-    if (!is_finite_f32(ro.x) || !is_finite_f32(ro.y) || !is_finite_f32(ro.z) || !is_finite_f32(max_t_vox)) {
-        out_svf[idx] = 1.0;
-        return;
-    }
-    let bmin_v = vec3<f32>(min_b * 8);
-    let bmax_v = vec3<f32>((max_b + vec3<i32>(1, 1, 1)) * 8);
+    let ro_valid = is_finite_f32(ro.x) && is_finite_f32(ro.y) && is_finite_f32(ro.z) && is_finite_f32(max_t_vox);
 
-    let inv_n = 1.0 / f32(n_rays);
-    var visible_weight: f32 = 0.0;
-    var total_weight: f32 = 0.0;
+    var lane_vis: f32 = 0.0;
+    var lane_tot: f32 = 0.0;
 
-    for (var i: u32 = 0u; i < n_rays; i = i + 1u) {
-        let fi = f32(i);
-        let cos_theta = (fi + 0.5) * inv_n;
-        let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
-        let turn_hi = f32(i * GOLDEN_TURN_U32) * INV_TWO_POW_32;
-        let frac = fract(turn_hi + fi * GOLDEN_TURN_REM);
-        let phi = frac * TAU;
-        let rd = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
+    if (origin_finite && !grid_empty && ro_valid) {
+        let bmin_v = vec3<f32>(min_b * 8);
+        let bmax_v = vec3<f32>((max_b + vec3<i32>(1, 1, 1)) * 8);
+        let inv_n = 1.0 / f32(n_rays);
 
-        total_weight = total_weight + cos_theta;
+        for (var i: u32 = lane; i < n_rays; i = i + 64u) {
+            let fi = f32(i);
+            let cos_theta = (fi + 0.5) * inv_n;
+            let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+            let turn_hi = f32(i * GOLDEN_TURN_U32) * INV_TWO_POW_32;
+            let frac = fract(turn_hi + fi * GOLDEN_TURN_REM);
+            let phi = frac * TAU;
+            let rd = vec3<f32>(sin_theta * cos(phi), sin_theta * sin(phi), cos_theta);
 
-        let sx_slab = slab_axis(ro.x, rd.x, bmin_v.x, bmax_v.x);
-        let sy_slab = slab_axis(ro.y, rd.y, bmin_v.y, bmax_v.y);
-        let inv_z = 1.0 / rd.z;
-        let tz_near = (bmin_v.z - ro.z) * inv_z;
-        let tz_far = (bmax_v.z - ro.z) * inv_z;
+            lane_tot = lane_tot + cos_theta;
 
-        let t_enter = max(max(0.0, sx_slab.x), max(sy_slab.x, tz_near));
-        let t_exit = min(min(max_t_vox, sx_slab.y), min(sy_slab.y, tz_far));
+            let sx_slab = slab_axis(ro.x, rd.x, bmin_v.x, bmax_v.x);
+            let sy_slab = slab_axis(ro.y, rd.y, bmin_v.y, bmax_v.y);
+            let inv_z = 1.0 / rd.z;
+            let tz_near = (bmin_v.z - ro.z) * inv_z;
+            let tz_far = (bmax_v.z - ro.z) * inv_z;
 
-        var hit = false;
-        if (is_finite_f32(t_enter) && is_finite_f32(t_exit) && t_enter <= t_exit) {
-            var enter_axis: i32 = -1;
-            if (t_enter > 0.0) {
-                if (sx_slab.x >= sy_slab.x && sx_slab.x >= tz_near) {
-                    enter_axis = 0;
-                } else if (sy_slab.x >= tz_near) {
-                    enter_axis = 1;
-                } else {
-                    enter_axis = 2;
+            let t_enter = max(max(0.0, sx_slab.x), max(sy_slab.x, tz_near));
+            let t_exit = min(min(max_t_vox, sx_slab.y), min(sy_slab.y, tz_far));
+
+            var hit = false;
+            if (is_finite_f32(t_enter) && is_finite_f32(t_exit) && t_enter <= t_exit) {
+                var enter_axis: i32 = -1;
+                if (t_enter > 0.0) {
+                    if (sx_slab.x >= sy_slab.x && sx_slab.x >= tz_near) {
+                        enter_axis = 0;
+                    } else if (sy_slab.x >= tz_near) {
+                        enter_axis = 1;
+                    } else {
+                        enter_axis = 2;
+                    }
                 }
+                let inv_d = vec3<f32>(sx_slab.z, sy_slab.z, inv_z);
+                hit = ray_any_hit_upward(ro, rd, inv_d, t_enter, t_exit, enter_axis, min_b, max_b);
             }
-            let inv_d = vec3<f32>(sx_slab.z, sy_slab.z, inv_z);
-            hit = ray_any_hit_upward(ro, rd, inv_d, t_enter, t_exit, enter_axis, min_b, max_b);
-        }
 
-        if (!hit) {
-            visible_weight = visible_weight + cos_theta;
+            if (!hit) {
+                lane_vis = lane_vis + cos_theta;
+            }
         }
     }
 
-    if (total_weight <= 0.0) {
-        out_svf[idx] = 1.0;
-    } else {
-        out_svf[idx] = clamp(visible_weight / total_weight, 0.0, 1.0);
+    shared_vis[lane] = lane_vis;
+    shared_tot[lane] = lane_tot;
+    workgroupBarrier();
+
+    // Standard 64-lane binary tree reduction (`stride = 32, 16, 8, 4, 2, 1`).
+    for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
+        if (lane < stride) {
+            shared_vis[lane] = shared_vis[lane] + shared_vis[lane + stride];
+            shared_tot[lane] = shared_tot[lane] + shared_tot[lane + stride];
+        }
+        workgroupBarrier();
+    }
+
+    if (lane == 0u) {
+        if (!origin_finite) {
+            out_svf[idx] = 0.0;
+        } else if (grid_empty || !ro_valid) {
+            out_svf[idx] = 1.0;
+        } else {
+            let total_weight = shared_tot[0];
+            if (total_weight <= 0.0) {
+                out_svf[idx] = 1.0;
+            } else {
+                out_svf[idx] = clamp(shared_vis[0] / total_weight, 0.0, 1.0);
+            }
+        }
     }
 }

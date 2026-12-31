@@ -519,6 +519,54 @@ fn smw_rank2_weights(c: f64, eps: f64, quarter_s: f64, w: f64) -> (f64, f64, f64
     (0.5 * w, inv_prod * d_minus, inv_prod * d_plus)
 }
 
+#[derive(Default)]
+struct NormalEq6 {
+    h00: f64,
+    h01: f64,
+    h02: f64,
+    h03: f64,
+    h04: f64,
+    h05: f64,
+    h11: f64,
+    h12: f64,
+    h13: f64,
+    h14: f64,
+    h15: f64,
+    h22: f64,
+    h23: f64,
+    h24: f64,
+    h25: f64,
+    h33: f64,
+    h34: f64,
+    h35: f64,
+    h44: f64,
+    h45: f64,
+    h55: f64,
+    g0: f64,
+    g1: f64,
+    g2: f64,
+    g3: f64,
+    g4: f64,
+    g5: f64,
+    cost: f64,
+}
+
+impl NormalEq6 {
+    #[inline(always)]
+    fn to_hessian_grad(&self) -> ([[f64; 6]; 6], [f64; 6]) {
+        let h = [
+            [self.h00, self.h01, self.h02, self.h03, self.h04, self.h05],
+            [self.h01, self.h11, self.h12, self.h13, self.h14, self.h15],
+            [self.h02, self.h12, self.h22, self.h23, self.h24, self.h25],
+            [self.h03, self.h13, self.h23, self.h33, self.h34, self.h35],
+            [self.h04, self.h14, self.h24, self.h34, self.h44, self.h45],
+            [self.h05, self.h15, self.h25, self.h35, self.h45, self.h55],
+        ];
+        let g = [self.g0, self.g1, self.g2, self.g3, self.g4, self.g5];
+        (h, g)
+    }
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_gicp_pair(
@@ -536,9 +584,7 @@ fn accumulate_gicp_pair(
     rot: &[[f64; 3]; 3],
     eps: f64,
     quarter_s: f64,
-    h: &mut [[f64; 6]; 6],
-    g: &mut [f64; 6],
-    cost_before: &mut f64,
+    neq: &mut NormalEq6,
     matches: &mut Vec<GicpMatch>,
     src_rot_n: &mut [[f64; 3]],
 ) {
@@ -589,19 +635,19 @@ fn accumulate_gicp_pair(
     let wmr_z = alpha * rz + kp_epr * epz + km_emr * emz;
 
     // Cost = r^T (w * M) r (all terms strictly non-negative).
-    *cost_before += alpha * d2 + kp_epr * epr + km_emr * emr;
+    neq.cost += alpha * d2 + kp_epr * epr + km_emr * emr;
 
     let qx = q[0];
     let qy = q[1];
     let qz = q[2];
 
     // g = J^T * wMr = [q x wMr, wMr].
-    g[0] += qy * wmr_z - qz * wmr_y;
-    g[1] += qz * wmr_x - qx * wmr_z;
-    g[2] += qx * wmr_y - qy * wmr_x;
-    g[3] += wmr_x;
-    g[4] += wmr_y;
-    g[5] += wmr_z;
+    neq.g0 += qy * wmr_z - qz * wmr_y;
+    neq.g1 += qz * wmr_x - qx * wmr_z;
+    neq.g2 += qx * wmr_y - qy * wmr_x;
+    neq.g3 += wmr_x;
+    neq.g4 += wmr_y;
+    neq.g5 += wmr_z;
 
     // Reconstruct symmetric wM = alpha * I + (kp * ep) * ep^T + (km * em) * em^T.
     let kpx = kp * epx;
@@ -619,12 +665,12 @@ fn accumulate_gicp_pair(
     let wm22 = alpha + epz * kpz + emz * kmz;
 
     // Lower-right 3x3 block: H_vv += wM.
-    h[3][3] += wm00;
-    h[3][4] += wm01;
-    h[3][5] += wm02;
-    h[4][4] += wm11;
-    h[4][5] += wm12;
-    h[5][5] += wm22;
+    neq.h33 += wm00;
+    neq.h34 += wm01;
+    neq.h35 += wm02;
+    neq.h44 += wm11;
+    neq.h45 += wm12;
+    neq.h55 += wm22;
 
     // Upper-right 3x3 block: B = H_wv = [q]_x * wM.
     let b00 = qy * wm02 - qz * wm01;
@@ -637,23 +683,72 @@ fn accumulate_gicp_pair(
     let b21 = qx * wm11 - qy * wm01;
     let b22 = qx * wm12 - qy * wm02;
 
-    h[0][3] += b00;
-    h[0][4] += b01;
-    h[0][5] += b02;
-    h[1][3] += b10;
-    h[1][4] += b11;
-    h[1][5] += b12;
-    h[2][3] += b20;
-    h[2][4] += b21;
-    h[2][5] += b22;
+    neq.h03 += b00;
+    neq.h04 += b01;
+    neq.h05 += b02;
+    neq.h13 += b10;
+    neq.h14 += b11;
+    neq.h15 += b12;
+    neq.h23 += b20;
+    neq.h24 += b21;
+    neq.h25 += b22;
 
     // Upper-left 3x3 symmetric block: H_ww = B * (-[q]_x).
-    h[0][0] += b02 * qy - b01 * qz;
-    h[0][1] += b00 * qz - b02 * qx;
-    h[0][2] += b01 * qx - b00 * qy;
-    h[1][1] += b10 * qz - b12 * qx;
-    h[1][2] += b11 * qx - b10 * qy;
-    h[2][2] += b21 * qx - b20 * qy;
+    neq.h00 += b02 * qy - b01 * qz;
+    neq.h01 += b00 * qz - b02 * qx;
+    neq.h02 += b01 * qx - b00 * qy;
+    neq.h11 += b10 * qz - b12 * qx;
+    neq.h12 += b11 * qx - b10 * qy;
+    neq.h22 += b21 * qx - b20 * qy;
+}
+
+#[inline(always)]
+fn eval_lm_cost(
+    matches: &[GicpMatch],
+    src_pn: &[PointNormal],
+    dst_grid: &SpatialGrid3,
+    dst_normals: &[[f32; 3]],
+    src_rot_n: &[[f64; 3]],
+    r_cand: &[[f64; 3]; 3],
+    t_cand: [f64; 3],
+) -> f64 {
+    let r00 = r_cand[0][0];
+    let r01 = r_cand[0][1];
+    let r02 = r_cand[0][2];
+    let r10 = r_cand[1][0];
+    let r11 = r_cand[1][1];
+    let r12 = r_cand[1][2];
+    let r20 = r_cand[2][0];
+    let r21 = r_cand[2][1];
+    let r22 = r_cand[2][2];
+    let t0 = t_cand[0];
+    let t1 = t_cand[1];
+    let t2 = t_cand[2];
+    let dxs = &dst_grid.xs;
+    let dys = &dst_grid.ys;
+    let dzs = &dst_grid.zs;
+
+    let mut cost_after = 0.0f64;
+    for m in matches {
+        let si = m.src_idx as usize;
+        let dj = m.dst_idx as usize;
+        let sp = src_pn[si].p;
+        let px = sp[0] as f64;
+        let py = sp[1] as f64;
+        let pz = sp[2] as f64;
+        let rx = (dxs[dj] as f64) - (r00 * px + r01 * py + r02 * pz + t0);
+        let ry = (dys[dj] as f64) - (r10 * px + r11 * py + r12 * pz + t1);
+        let rz = (dzs[dj] as f64) - (r20 * px + r21 * py + r22 * pz + t2);
+        let v = src_rot_n[si];
+        let u = dst_normals[dj];
+        let ur = (u[0] as f64) * rx + (u[1] as f64) * ry + (u[2] as f64) * rz;
+        let vr = v[0] * rx + v[1] * ry + v[2] * rz;
+        let epr = ur + vr;
+        let emr = ur - vr;
+        let d2 = rx * rx + ry * ry + rz * rz;
+        cost_after += m.alpha * d2 + m.kp * epr * epr + m.km * emr * emr;
+    }
+    cost_after
 }
 
 #[inline(always)]
@@ -803,6 +898,7 @@ fn run_gicp_centered(
     let mut last_step_moved = false;
     let mut iterations = 0usize;
     let mut prev_huber_clamped = false;
+    let mut prev_xi = [0.0f64; 6];
     scratch.nn_cache.fill(NnCache::EMPTY);
     let mut bvh_stack = [(0u32, 0.0f32); 32];
 
@@ -811,9 +907,7 @@ fn run_gicp_centered(
         scratch.matches.clear();
         last_step_moved = false;
 
-        let mut h = [[0.0f64; 6]; 6];
-        let mut g = [0.0f64; 6];
-        let mut cost_before = 0.0f64;
+        let mut neq = NormalEq6::default();
 
         // When the previous iteration's median distance was <= 0.025 m (so Huber delta was
         // clamped at the 0.05 m floor), fuse NN lookup + normal-equation accumulation into a
@@ -863,9 +957,7 @@ fn run_gicp_centered(
                             &rot,
                             eps,
                             quarter_s,
-                            &mut h,
-                            &mut g,
-                            &mut cost_before,
+                            &mut neq,
                             &mut scratch.matches,
                             &mut scratch.src_rot_n,
                         );
@@ -940,9 +1032,7 @@ fn run_gicp_centered(
                     &rot,
                     eps,
                     quarter_s,
-                    &mut h,
-                    &mut g,
-                    &mut cost_before,
+                    &mut neq,
                     &mut scratch.matches,
                     &mut scratch.src_rot_n,
                 );
@@ -953,14 +1043,11 @@ fn run_gicp_centered(
             return Err(Error::DegenerateGeometry);
         }
 
-        // Mirror upper triangle of H to lower triangle.
-        for a in 0..6 {
-            for b in 0..a {
-                h[a][b] = h[b][a];
-            }
-        }
+        let cost_before = neq.cost;
+        let (h, g) = neq.to_hessian_grad();
 
-        // 3. Levenberg-Marquardt damped 6x6 Cholesky solve with backtracking.
+        // 3. Levenberg-Marquardt damped 6x6 Cholesky solve with backtracking and
+        //    strictly cost-verified successive over-relaxation for linear ICP valleys.
         let mut accepted = false;
         let mut step_xi = [0.0f64; 6];
 
@@ -981,29 +1068,71 @@ fn run_gicp_centered(
                 let r_cand = orthonormalize_rotation(&mat3_mul(&r_delta, &rot));
                 let t_cand = vec3_add(mat3_vec(&r_delta, trans), t_delta);
 
-                let mut cost_after = 0.0f64;
-                for m in &scratch.matches {
-                    let si = m.src_idx as usize;
-                    let dj = m.dst_idx as usize;
-                    let sp = src_pn[si].p;
-                    let q = vec3_add(mat3_vec(&r_cand, vec3_f32_to_f64(sp)), t_cand);
-                    let rx = (dst_grid.xs[dj] as f64) - q[0];
-                    let ry = (dst_grid.ys[dj] as f64) - q[1];
-                    let rz = (dst_grid.zs[dj] as f64) - q[2];
-                    let v = scratch.src_rot_n[si];
-                    let u = dst_normals[dj];
-                    let ur = (u[0] as f64) * rx + (u[1] as f64) * ry + (u[2] as f64) * rz;
-                    let vr = v[0] * rx + v[1] * ry + v[2] * rz;
-                    let epr = ur + vr;
-                    let emr = ur - vr;
-                    let d2 = rx * rx + ry * ry + rz * rz;
-                    cost_after += m.alpha * d2 + m.kp * epr * epr + m.km * emr * emr;
-                }
+                let cost_after = eval_lm_cost(
+                    &scratch.matches,
+                    src_pn,
+                    dst_grid,
+                    dst_normals,
+                    &scratch.src_rot_n,
+                    &r_cand,
+                    t_cand,
+                );
 
                 if cost_after.is_finite() && cost_after <= cost_before * (1.0 + 1e-12) {
-                    rot = r_cand;
-                    trans = t_cand;
-                    step_xi = xi;
+                    let mut final_r = r_cand;
+                    let mut final_t = t_cand;
+                    let mut final_xi = xi;
+                    let mut did_sor = false;
+
+                    if iter >= 2 {
+                        let mut dot = 0.0f64;
+                        let mut n2 = 0.0f64;
+                        let mut pn2 = 0.0f64;
+                        for k in 0..6 {
+                            dot += xi[k] * prev_xi[k];
+                            n2 += xi[k] * xi[k];
+                            pn2 += prev_xi[k] * prev_xi[k];
+                        }
+                        if pn2 > 1e-18
+                            && n2 < pn2
+                            && n2 > 0.08 * pn2
+                            && dot > 0.85 * sqrt_f64(n2 * pn2)
+                        {
+                            let rho = (dot / pn2).clamp(0.1, 0.85);
+                            let alpha = (1.0 / (1.0 - 0.85 * rho)).min(1.85);
+                            let xi_sor = [
+                                alpha * xi[0],
+                                alpha * xi[1],
+                                alpha * xi[2],
+                                alpha * xi[3],
+                                alpha * xi[4],
+                                alpha * xi[5],
+                            ];
+                            let (r_sdelta, t_sdelta) = exp_se3(&xi_sor);
+                            let r_sor = orthonormalize_rotation(&mat3_mul(&r_sdelta, &rot));
+                            let t_sor = vec3_add(mat3_vec(&r_sdelta, trans), t_sdelta);
+                            let cost_sor = eval_lm_cost(
+                                &scratch.matches,
+                                src_pn,
+                                dst_grid,
+                                dst_normals,
+                                &scratch.src_rot_n,
+                                &r_sor,
+                                t_sor,
+                            );
+                            if cost_sor.is_finite() && cost_sor < cost_before {
+                                final_r = r_sor;
+                                final_t = t_sor;
+                                final_xi = xi_sor;
+                                did_sor = true;
+                            }
+                        }
+                    }
+
+                    rot = final_r;
+                    trans = final_t;
+                    step_xi = final_xi;
+                    prev_xi = if did_sor { [0.0; 6] } else { xi };
                     lambda = (lambda * 0.3).max(1e-7);
                     accepted = true;
                     break;
@@ -2065,14 +2194,39 @@ const NBR_LUT_26: [(u8, u8, u8); 26] = [
     (2, 2, 2),
 ];
 
+const fn nbr_axis_mask(axis: usize, sign: i8) -> u32 {
+    let mut mask = 0u32;
+    let mut i = 0usize;
+    while i < 26 {
+        let (ox, oy, oz) = NBR_OFFSETS_26[i];
+        let v = match axis {
+            0 => ox,
+            1 => oy,
+            _ => oz,
+        };
+        if v == sign {
+            mask |= 1u32 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// 9-bit half-space masks for the 6 faces of the 3x3x3 neighborhood (`NBR_OFFSETS_26`).
+const NBR_MASK_X_NEG: u32 = nbr_axis_mask(0, -1);
+const NBR_MASK_X_POS: u32 = nbr_axis_mask(0, 1);
+const NBR_MASK_Y_NEG: u32 = nbr_axis_mask(1, -1);
+const NBR_MASK_Y_POS: u32 = nbr_axis_mask(1, 1);
+const NBR_MASK_Z_NEG: u32 = nbr_axis_mask(2, -1);
+const NBR_MASK_Z_POS: u32 = nbr_axis_mask(2, 1);
+
+const OCC_NONE: u16 = u16::MAX;
+
+/// Compact 32-byte occupied cell descriptor (2 per 64 B cache line, zero straddling).
 #[derive(Clone, Copy)]
 struct OccCell {
     bmin: [f32; 3],
     bmax: [f32; 3],
-    cx: u16,
-    cy: u16,
-    cz: u16,
-    cell_idx: u32,
     start: u32,
     end: u32,
 }
@@ -2104,14 +2258,16 @@ struct SpatialGrid3 {
     offsets: Vec<u32>,
     /// Per-cell 26-bit mask of in-bounds non-empty neighbors in `NBR_OFFSETS_26` order.
     nbr_mask: Vec<u32>,
-    /// Linear cell index -> index into `occ_cells` (`u32::MAX` for empty cells).
-    cell_to_occ: Vec<u32>,
+    /// Linear cell index -> index into `occ_cells` (`OCC_NONE` for empty cells; `<= 32_768` total).
+    cell_to_occ: Vec<u16>,
     /// Per-Z-slice prefix-sum offsets into `occ_cells` (length `nz + 1`, sorted by `cz`).
-    z_occ_offsets: Vec<u32>,
+    z_occ_offsets: Vec<u16>,
     /// Precomputed signed linear cell deltas for `NBR_OFFSETS_26`.
     cell_deltas: [isize; 26],
-    /// Compact list of non-empty cells with tight per-cell AABBs (L1-resident for surface scans).
+    /// Compact 32-byte list of non-empty cells with tight per-cell AABBs (L1-resident).
     occ_cells: Vec<OccCell>,
+    /// Grid coordinates `[cx, cy, cz]` (`<= 63`) parallel to `occ_cells`, kept cold from AABB scans.
+    occ_coords: Vec<[u8; 3]>,
     xs: Vec<f32>,
     ys: Vec<f32>,
     zs: Vec<f32>,
@@ -2193,11 +2349,17 @@ impl SpatialGrid3 {
         let total_cells = nx * ny * nz;
 
         let mut counts = vec![0u32; total_cells];
+        let mut pt_cells = Vec::with_capacity(n);
+        let nx_m1 = nx - 1;
+        let ny_m1 = ny - 1;
+        let nz_m1 = nz - 1;
         for &p in pts {
-            let cx = (((p[0] - bmin[0]) * inv_h).max(0.0) as usize).min(nx - 1);
-            let cy = (((p[1] - bmin[1]) * inv_h).max(0.0) as usize).min(ny - 1);
-            let cz = (((p[2] - bmin[2]) * inv_h).max(0.0) as usize).min(nz - 1);
-            counts[(cz * ny + cy) * nx + cx] += 1;
+            let cx = (((p[0] - bmin[0]) * inv_h).max(0.0) as usize).min(nx_m1);
+            let cy = (((p[1] - bmin[1]) * inv_h).max(0.0) as usize).min(ny_m1);
+            let cz = (((p[2] - bmin[2]) * inv_h).max(0.0) as usize).min(nz_m1);
+            let cell = (cz * ny + cy) * nx + cx;
+            counts[cell] += 1;
+            pt_cells.push(cell as u16);
         }
 
         let mut offsets = Vec::with_capacity(total_cells + 1);
@@ -2210,23 +2372,21 @@ impl SpatialGrid3 {
             offsets.push(running);
         }
 
-        // Reuse `counts` as write cursors (zero extra allocation).
+        // Reuse `counts` as write cursors and cached `pt_cells` (zero second quantization pass).
         let cursors = &mut counts;
         let mut xs = vec![0.0f32; n];
         let mut ys = vec![0.0f32; n];
         let mut zs = vec![0.0f32; n];
 
-        for &p in pts {
-            let cx = (((p[0] - bmin[0]) * inv_h).max(0.0) as usize).min(nx - 1);
-            let cy = (((p[1] - bmin[1]) * inv_h).max(0.0) as usize).min(ny - 1);
-            let cz = (((p[2] - bmin[2]) * inv_h).max(0.0) as usize).min(nz - 1);
-            let cell = (cz * ny + cy) * nx + cx;
+        for (&p, &cell_u16) in pts.iter().zip(pt_cells.iter()) {
+            let cell = cell_u16 as usize;
             let dst = cursors[cell] as usize;
             cursors[cell] = (dst + 1) as u32;
             xs[dst] = p[0];
             ys[dst] = p[1];
             zs[dst] = p[2];
         }
+        drop(pt_cells);
 
         let mut cell_deltas = [0isize; 26];
         let stride_y = nx as isize;
@@ -2235,11 +2395,12 @@ impl SpatialGrid3 {
             cell_deltas[b] = (ox as isize) + (oy as isize) * stride_y + (oz as isize) * stride_z;
         }
 
-        // Build compact tight-AABB occupied cell list + per-cell 26-bit non-empty neighbor mask
-        // + Z-slice prefix offsets in O(occ_cells + n).
+        // Build compact 32 B tight-AABB occupied cell list + per-cell 26-bit non-empty
+        // neighbor mask + Z-slice prefix offsets in O(occ_cells + n).
         let mut occ_cells = Vec::new();
+        let mut occ_coords = Vec::new();
         let mut nbr_mask = vec![0u32; total_cells];
-        let mut cell_to_occ = vec![BVH_NONE; total_cells];
+        let mut cell_to_occ = vec![OCC_NONE; total_cells];
         let mut z_occ_offsets = Vec::with_capacity(nz + 1);
         let mut max_cell_len = 0usize;
         z_occ_offsets.push(0);
@@ -2280,18 +2441,15 @@ impl SpatialGrid3 {
                             cmax[2] = z;
                         }
                     }
-                    let occ_idx = occ_cells.len() as u32;
+                    let occ_idx = occ_cells.len() as u16;
                     cell_to_occ[cell] = occ_idx;
                     occ_cells.push(OccCell {
                         bmin: cmin,
                         bmax: cmax,
-                        cx: cx as u16,
-                        cy: cy as u16,
-                        cz: cz as u16,
-                        cell_idx: cell as u32,
                         start: s as u32,
                         end: e as u32,
                     });
+                    occ_coords.push([cx as u8, cy as u8, cz as u8]);
 
                     // Mark this occupied cell in each of its 26 neighboring cells' `nbr_mask`.
                     // Neighbor at `(cx - ox, cy - oy, cz - oz)` sees `cell` at offset `+(ox, oy, oz)`.
@@ -2312,7 +2470,7 @@ impl SpatialGrid3 {
                     }
                 }
             }
-            z_occ_offsets.push(occ_cells.len() as u32);
+            z_occ_offsets.push(occ_cells.len() as u16);
         }
 
         Ok(Self {
@@ -2331,6 +2489,7 @@ impl SpatialGrid3 {
             z_occ_offsets,
             cell_deltas,
             occ_cells,
+            occ_coords,
             xs,
             ys,
             zs,
@@ -2344,7 +2503,7 @@ impl SpatialGrid3 {
         qx: f32,
         qy: f32,
         qz: f32,
-        s: usize,
+        mut s: usize,
         e: usize,
         best_pos: &mut u32,
         best_d2: &mut f32,
@@ -2353,29 +2512,82 @@ impl SpatialGrid3 {
         if s >= e {
             return;
         }
-        let xs = &self.xs[s..e];
-        let ys = &self.ys[s..e];
-        let zs = &self.zs[s..e];
         let mut bd2 = *best_d2;
         let mut sd2 = *second_d2;
         let mut bp = *best_pos;
-        for off in 0..xs.len() {
-            let dx = xs[off] - qx;
-            let dy = ys[off] - qy;
-            let dz = zs[off] - qz;
-            let d2 = dx * dx + dy * dy + dz * dz;
-            if d2 < sd2 {
-                let idx = (s + off) as u32;
-                if d2 < bd2 {
-                    if bp != idx {
-                        sd2 = bd2;
-                        bp = idx;
+
+        if e - s < 4 {
+            let xs = &self.xs[s..e];
+            let ys = &self.ys[s..e];
+            let zs = &self.zs[s..e];
+            for off in 0..xs.len() {
+                let dx = xs[off] - qx;
+                let dy = ys[off] - qy;
+                let dz = zs[off] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < sd2 {
+                    let idx = (s + off) as u32;
+                    if d2 < bd2 {
+                        if bp != idx {
+                            sd2 = bd2;
+                            bp = idx;
+                        }
+                        bd2 = d2;
+                    } else if idx != bp {
+                        sd2 = d2;
                     }
-                    bd2 = d2;
-                } else if idx != bp {
-                    sd2 = d2;
                 }
             }
+            *best_d2 = bd2;
+            *second_d2 = sd2;
+            *best_pos = bp;
+            return;
+        }
+
+        // Two-pass auto-vectorizable distance + chunk-min filter: skips the scalar update
+        // loop completely whenever no point in the chunk improves on `best_d2` (or `second_d2`).
+        let mut d2_buf = [0.0f32; 64];
+        while s < e {
+            let chunk = (e - s).min(64);
+            let ce = s + chunk;
+            let xs = &self.xs[s..ce];
+            let ys = &self.ys[s..ce];
+            let zs = &self.zs[s..ce];
+            let db = &mut d2_buf[..chunk];
+            let mut chunk_min = f32::INFINITY;
+            for off in 0..chunk {
+                let dx = xs[off] - qx;
+                let dy = ys[off] - qy;
+                let dz = zs[off] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                db[off] = d2;
+                if d2 < chunk_min {
+                    chunk_min = d2;
+                }
+            }
+            if chunk_min < sd2 {
+                let s_u32 = s as u32;
+                let ce_u32 = ce as u32;
+                if chunk_min >= bd2 && (bp < s_u32 || bp >= ce_u32) {
+                    sd2 = chunk_min;
+                } else {
+                    for (off, &d2) in db.iter().enumerate() {
+                        if d2 < sd2 {
+                            let idx = s_u32 + (off as u32);
+                            if d2 < bd2 {
+                                if bp != idx {
+                                    sd2 = bd2;
+                                    bp = idx;
+                                }
+                                bd2 = d2;
+                            } else if idx != bp {
+                                sd2 = d2;
+                            }
+                        }
+                    }
+                }
+            }
+            s = ce;
         }
         *best_d2 = bd2;
         *second_d2 = sd2;
@@ -2384,7 +2596,7 @@ impl SpatialGrid3 {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn scan_z_slice_nearest(
+    fn scan_z_slice_nearest_all(
         &self,
         qx: f32,
         qy: f32,
@@ -2393,18 +2605,49 @@ impl SpatialGrid3 {
         best_pos: &mut u32,
         best_d2: &mut f32,
         second_d2: &mut f32,
-        skip_box: Option<(usize, usize, usize)>,
     ) {
         let zs = self.z_occ_offsets[zz] as usize;
         let ze = self.z_occ_offsets[zz + 1] as usize;
         for oc in &self.occ_cells[zs..ze] {
-            if let Some((cx, cy, cz)) = skip_box {
-                if (oc.cz as usize).abs_diff(cz) <= 1
-                    && (oc.cx as usize).abs_diff(cx) <= 1
-                    && (oc.cy as usize).abs_diff(cy) <= 1
-                {
-                    continue;
-                }
+            let cell_d2 = aabb_dist_sq(qx, qy, qz, &oc.bmin, &oc.bmax);
+            if cell_d2 < *best_d2 {
+                self.scan_range_nearest(
+                    qx,
+                    qy,
+                    qz,
+                    oc.start as usize,
+                    oc.end as usize,
+                    best_pos,
+                    best_d2,
+                    second_d2,
+                );
+            } else if cell_d2 < *second_d2 {
+                *second_d2 = cell_d2;
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn scan_z_slice_nearest_skip(
+        &self,
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        zz: usize,
+        cx: usize,
+        cy: usize,
+        best_pos: &mut u32,
+        best_d2: &mut f32,
+        second_d2: &mut f32,
+    ) {
+        let zs = self.z_occ_offsets[zz] as usize;
+        let ze = self.z_occ_offsets[zz + 1] as usize;
+        let cells = &self.occ_cells[zs..ze];
+        let coords = &self.occ_coords[zs..ze];
+        for (oc, coord) in cells.iter().zip(coords.iter()) {
+            if (coord[0] as usize).abs_diff(cx) <= 1 && (coord[1] as usize).abs_diff(cy) <= 1 {
+                continue;
             }
             let cell_d2 = aabb_dist_sq(qx, qy, qz, &oc.bmin, &oc.bmax);
             if cell_d2 < *best_d2 {
@@ -2455,16 +2698,32 @@ impl SpatialGrid3 {
         let cz0 = (((qz - self.bmin[2]) * self.inv_h).max(0.0) as usize).min(nz - 1);
 
         // Scan query's own Z-slice first.
-        self.scan_z_slice_nearest(
-            qx,
-            qy,
-            qz,
-            cz0,
-            &mut best_pos,
-            &mut best_d2,
-            &mut second_d2,
-            skip_box,
-        );
+        match skip_box {
+            Some((cx, cy, cz)) if cz0.abs_diff(cz) <= 1 => {
+                self.scan_z_slice_nearest_skip(
+                    qx,
+                    qy,
+                    qz,
+                    cz0,
+                    cx,
+                    cy,
+                    &mut best_pos,
+                    &mut best_d2,
+                    &mut second_d2,
+                );
+            }
+            _ => {
+                self.scan_z_slice_nearest_all(
+                    qx,
+                    qy,
+                    qz,
+                    cz0,
+                    &mut best_pos,
+                    &mut best_d2,
+                    &mut second_d2,
+                );
+            }
+        }
 
         // Expand outward in alternating -Z / +Z slices; stop each direction once dz^2 >= best_d2.
         let mut lo_active = cz0 > 0;
@@ -2477,16 +2736,32 @@ impl SpatialGrid3 {
                 let dz = ((qz - z_hi_slab) - eps_wall).max(0.0);
                 let dz2 = dz * dz;
                 if dz2 < best_d2 {
-                    self.scan_z_slice_nearest(
-                        qx,
-                        qy,
-                        qz,
-                        zz,
-                        &mut best_pos,
-                        &mut best_d2,
-                        &mut second_d2,
-                        skip_box,
-                    );
+                    match skip_box {
+                        Some((cx, cy, cz)) if zz.abs_diff(cz) <= 1 => {
+                            self.scan_z_slice_nearest_skip(
+                                qx,
+                                qy,
+                                qz,
+                                zz,
+                                cx,
+                                cy,
+                                &mut best_pos,
+                                &mut best_d2,
+                                &mut second_d2,
+                            );
+                        }
+                        _ => {
+                            self.scan_z_slice_nearest_all(
+                                qx,
+                                qy,
+                                qz,
+                                zz,
+                                &mut best_pos,
+                                &mut best_d2,
+                                &mut second_d2,
+                            );
+                        }
+                    }
                     lo_active = zz > 0;
                 } else {
                     if dz2 < second_d2 {
@@ -2501,16 +2776,32 @@ impl SpatialGrid3 {
                 let dz = ((z_lo_slab - qz) - eps_wall).max(0.0);
                 let dz2 = dz * dz;
                 if dz2 < best_d2 {
-                    self.scan_z_slice_nearest(
-                        qx,
-                        qy,
-                        qz,
-                        zz,
-                        &mut best_pos,
-                        &mut best_d2,
-                        &mut second_d2,
-                        skip_box,
-                    );
+                    match skip_box {
+                        Some((cx, cy, cz)) if zz.abs_diff(cz) <= 1 => {
+                            self.scan_z_slice_nearest_skip(
+                                qx,
+                                qy,
+                                qz,
+                                zz,
+                                cx,
+                                cy,
+                                &mut best_pos,
+                                &mut best_d2,
+                                &mut second_d2,
+                            );
+                        }
+                        _ => {
+                            self.scan_z_slice_nearest_all(
+                                qx,
+                                qy,
+                                qz,
+                                zz,
+                                &mut best_pos,
+                                &mut best_d2,
+                                &mut second_d2,
+                            );
+                        }
+                    }
                     hi_active = zz + 1 < nz;
                 } else {
                     if dz2 < second_d2 {
@@ -2595,8 +2886,8 @@ impl SpatialGrid3 {
         let own_cell = (cz * self.ny + cy) * self.nx + cx;
         let own_s = self.offsets[own_cell] as usize;
         let own_e = self.offsets[own_cell + 1] as usize;
-        let mut mask = self.nbr_mask[own_cell];
-        if own_s == own_e && mask == 0 {
+        let mask0 = self.nbr_mask[own_cell];
+        if own_s == own_e && mask0 == 0 {
             // Entire 3x3x3 neighborhood is empty: jump straight to Z-outward fallback.
             return GridNearest::NeedFallback {
                 best_pos,
@@ -2616,9 +2907,10 @@ impl SpatialGrid3 {
             &mut second_d2,
         );
 
-        // Conservative distances to own cell walls (guarding f32 cell-boundary rounding).
+        // Conservative distances to own cell walls and outer 3x3x3 boundary.
         let h = self.h;
         let eps_wall = self.eps_wall;
+        let h_safe = (h - eps_wall).max(0.0);
         let dx_lo = if cx == 0 {
             f32::INFINITY
         } else {
@@ -2650,64 +2942,6 @@ impl SpatialGrid3 {
             (((self.bmin[2] + ((cz + 1) as f32) * h) - qz) - eps_wall).max(0.0)
         };
 
-        let min_own = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi).min(dz_lo).min(dz_hi);
-        let min_own_sq = if min_own.is_finite() {
-            min_own * min_own
-        } else {
-            f32::INFINITY
-        };
-        if best_d2 <= min_own_sq {
-            if min_own_sq < second_d2 {
-                second_d2 = min_own_sq;
-            }
-            return GridNearest::Exact {
-                best: if best_pos == BVH_NONE {
-                    None
-                } else {
-                    Some(best_pos)
-                },
-                second_d2,
-            };
-        }
-
-        // Visit ONLY in-bounds non-empty 3x3x3 neighbors via precomputed 26-bit mask,
-        // pruning first by cell wall and then by exact tight per-cell AABB.
-        if mask != 0 {
-            let lb_x = [dx_lo * dx_lo, 0.0, dx_hi * dx_hi];
-            let lb_y = [dy_lo * dy_lo, 0.0, dy_hi * dy_hi];
-            let lb_z = [dz_lo * dz_lo, 0.0, dz_hi * dz_hi];
-            let own_i = own_cell as isize;
-            while mask != 0 {
-                let b = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let (ix, iy, iz) = NBR_LUT_26[b];
-                let lb = lb_x[ix as usize] + lb_y[iy as usize] + lb_z[iz as usize];
-                if lb < best_d2 {
-                    let ncell = (own_i + self.cell_deltas[b]) as usize;
-                    let occ = &self.occ_cells[self.cell_to_occ[ncell] as usize];
-                    let cd2 = aabb_dist_sq(qx, qy, qz, &occ.bmin, &occ.bmax);
-                    if cd2 < best_d2 {
-                        self.scan_range_nearest(
-                            qx,
-                            qy,
-                            qz,
-                            occ.start as usize,
-                            occ.end as usize,
-                            &mut best_pos,
-                            &mut best_d2,
-                            &mut second_d2,
-                        );
-                    } else if cd2 < second_d2 {
-                        second_d2 = cd2;
-                    }
-                } else if lb < second_d2 {
-                    second_d2 = lb;
-                }
-            }
-        }
-
-        // Certify against the outer 3x3x3 boundary.
-        let h_safe = (h - eps_wall).max(0.0);
         let rx_lo = if cx <= 1 {
             f32::INFINITY
         } else {
@@ -2744,6 +2978,127 @@ impl SpatialGrid3 {
         } else {
             f32::INFINITY
         };
+
+        // Empty-slab-aware own-cell bound: when all 9 neighbors in a face half-space are
+        // empty, any point past that wall must lie at least `d_wall + h_safe` away.
+        let ex_lo = if (mask0 & NBR_MASK_X_NEG) != 0 {
+            dx_lo
+        } else {
+            rx_lo
+        };
+        let ex_hi = if (mask0 & NBR_MASK_X_POS) != 0 {
+            dx_hi
+        } else {
+            rx_hi
+        };
+        let ey_lo = if (mask0 & NBR_MASK_Y_NEG) != 0 {
+            dy_lo
+        } else {
+            ry_lo
+        };
+        let ey_hi = if (mask0 & NBR_MASK_Y_POS) != 0 {
+            dy_hi
+        } else {
+            ry_hi
+        };
+        let ez_lo = if (mask0 & NBR_MASK_Z_NEG) != 0 {
+            dz_lo
+        } else {
+            rz_lo
+        };
+        let ez_hi = if (mask0 & NBR_MASK_Z_POS) != 0 {
+            dz_hi
+        } else {
+            rz_hi
+        };
+        let min_own = ex_lo.min(ex_hi).min(ey_lo).min(ey_hi).min(ez_lo).min(ez_hi);
+        let min_own_sq = if min_own.is_finite() {
+            min_own * min_own
+        } else {
+            f32::INFINITY
+        };
+        if best_d2 <= min_own_sq {
+            if second_d2 > min_own_sq {
+                // Tighten `second_d2` against occupied 3x3x3 neighbor tight AABBs (zero point
+                // scans) + `r_outer_sq` so wall proximity does not clip the Elkan certificate.
+                let mut mask = mask0;
+                if mask != 0 {
+                    let lb_x = [dx_lo * dx_lo, 0.0, dx_hi * dx_hi];
+                    let lb_y = [dy_lo * dy_lo, 0.0, dy_hi * dy_hi];
+                    let lb_z = [dz_lo * dz_lo, 0.0, dz_hi * dz_hi];
+                    let own_i = own_cell as isize;
+                    while mask != 0 {
+                        let b = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let (ix, iy, iz) = NBR_LUT_26[b];
+                        let lb = lb_x[ix as usize] + lb_y[iy as usize] + lb_z[iz as usize];
+                        if lb < second_d2 {
+                            let ncell = (own_i + self.cell_deltas[b]) as usize;
+                            let occ = &self.occ_cells[self.cell_to_occ[ncell] as usize];
+                            let cd2 = aabb_dist_sq(qx, qy, qz, &occ.bmin, &occ.bmax);
+                            if cd2 < second_d2 {
+                                second_d2 = cd2;
+                            }
+                        }
+                    }
+                }
+                if r_outer_sq < second_d2 {
+                    second_d2 = r_outer_sq;
+                }
+            }
+            return GridNearest::Exact {
+                best: if best_pos == BVH_NONE {
+                    None
+                } else {
+                    Some(best_pos)
+                },
+                second_d2,
+            };
+        }
+
+        // Visit ONLY in-bounds non-empty 3x3x3 neighbors via precomputed 26-bit mask,
+        // pruning first by cell wall and then by exact tight per-cell AABB.
+        let mut mask = mask0;
+        if mask != 0 {
+            let lb_x = [dx_lo * dx_lo, 0.0, dx_hi * dx_hi];
+            let lb_y = [dy_lo * dy_lo, 0.0, dy_hi * dy_hi];
+            let lb_z = [dz_lo * dz_lo, 0.0, dz_hi * dz_hi];
+            let own_i = own_cell as isize;
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (ix, iy, iz) = NBR_LUT_26[b];
+                let lb = lb_x[ix as usize] + lb_y[iy as usize] + lb_z[iz as usize];
+                if lb < best_d2 {
+                    let ncell = (own_i + self.cell_deltas[b]) as usize;
+                    let occ = &self.occ_cells[self.cell_to_occ[ncell] as usize];
+                    let cd2 = aabb_dist_sq(qx, qy, qz, &occ.bmin, &occ.bmax);
+                    if cd2 < best_d2 {
+                        self.scan_range_nearest(
+                            qx,
+                            qy,
+                            qz,
+                            occ.start as usize,
+                            occ.end as usize,
+                            &mut best_pos,
+                            &mut best_d2,
+                            &mut second_d2,
+                        );
+                    } else if cd2 < second_d2 {
+                        second_d2 = cd2;
+                    }
+                } else if lb < second_d2 {
+                    let ncell = (own_i + self.cell_deltas[b]) as usize;
+                    let occ = &self.occ_cells[self.cell_to_occ[ncell] as usize];
+                    let cd2 = aabb_dist_sq(qx, qy, qz, &occ.bmin, &occ.bmax);
+                    if cd2 < second_d2 {
+                        second_d2 = cd2;
+                    }
+                }
+            }
+        }
+
+        // Certify against the outer 3x3x3 boundary.
         if best_d2 <= r_outer_sq {
             if r_outer_sq < second_d2 {
                 second_d2 = r_outer_sq;
@@ -2767,9 +3122,9 @@ impl SpatialGrid3 {
     }
 
     /// Compute exact k-NN unit surface normals in grid order using per-cell 3D bitmask
-    /// pruning (center cell first, then Manhattan-ordered non-empty neighbors), tight-AABB
-    /// `occ_cells` fallback for sparse/outlier points, `Bvh3` fallback when any cell
-    /// collapses `> MAX_GRID_CELL_POINTS` points, and fast trig-free `f32` eigen-solve.
+    /// pruning (center cell first, then nearest-first tight-AABB non-empty neighbors),
+    /// Z-outward `occ_cells` fallback for sparse/outlier points, `Bvh3` fallback when any
+    /// cell collapses `> MAX_GRID_CELL_POINTS` points, and fast trig-free `f32` eigen-solve.
     fn compute_unit_normals(&self, k: usize, fallback_tree: &mut Option<Bvh3>) -> Vec<[f32; 3]> {
         let n = self.xs.len();
         let mut normals = vec![[0.0f32; 3]; n];
@@ -2824,6 +3179,7 @@ impl SpatialGrid3 {
         let mut d2_buf = [0.0f32; 64];
         // Pre-unpacked tight-AABB 3x3x3 non-empty neighbor cells for the current occupied cell.
         let mut nbrs1 = [(0u32, 0u32, [0.0f32; 3], [0.0f32; 3]); 26];
+        let mut cands = [(0.0f32, 0u8); 26];
 
         let nx = self.nx;
         let ny = self.ny;
@@ -2833,13 +3189,13 @@ impl SpatialGrid3 {
         let h_safe = (h - eps_wall).max(0.0);
         let bmin = self.bmin;
 
-        for oc in &self.occ_cells {
-            let cx = oc.cx as usize;
-            let cy = oc.cy as usize;
-            let cz = oc.cz as usize;
+        for (oc, coord) in self.occ_cells.iter().zip(self.occ_coords.iter()) {
+            let cx = coord[0] as usize;
+            let cy = coord[1] as usize;
+            let cz = coord[2] as usize;
             let c_start = oc.start as usize;
             let c_end = oc.end as usize;
-            let cell = oc.cell_idx as usize;
+            let cell = (cz * ny + cy) * nx + cx;
 
             let x_cell_lo = bmin[0] + (cx as f32) * h;
             let x_cell_hi = bmin[0] + ((cx + 1) as f32) * h;
@@ -2850,8 +3206,9 @@ impl SpatialGrid3 {
 
             // Unpack precomputed 26-bit non-empty neighbor mask once per occupied cell
             // with each neighbor's exact tight AABB.
+            let mask0 = self.nbr_mask[cell];
             let mut n_nbrs1 = 0usize;
-            let mut mask = self.nbr_mask[cell];
+            let mut mask = mask0;
             let cell_i = cell as isize;
             while mask != 0 {
                 let b = mask.trailing_zeros() as usize;
@@ -2861,6 +3218,13 @@ impl SpatialGrid3 {
                 nbrs1[n_nbrs1] = (nocc.start, nocc.end, nocc.bmin, nocc.bmax);
                 n_nbrs1 += 1;
             }
+
+            let has_xn = (mask0 & NBR_MASK_X_NEG) != 0;
+            let has_xp = (mask0 & NBR_MASK_X_POS) != 0;
+            let has_yn = (mask0 & NBR_MASK_Y_NEG) != 0;
+            let has_yp = (mask0 & NBR_MASK_Y_POS) != 0;
+            let has_zn = (mask0 & NBR_MASK_Z_NEG) != 0;
+            let has_zp = (mask0 & NBR_MASK_Z_POS) != 0;
 
             for i in c_start..c_end {
                 let qx = self.xs[i];
@@ -2884,7 +3248,7 @@ impl SpatialGrid3 {
                     &mut d2_buf,
                 );
 
-                // Conservative distances to own cell walls (infinity on grid outer edges).
+                // Conservative distances to own cell walls and outer 3x3x3 boundary.
                 let dx_neg = if cx == 0 {
                     f32::INFINITY
                 } else {
@@ -2916,19 +3280,72 @@ impl SpatialGrid3 {
                     ((z_cell_hi - qz) - eps_wall).max(0.0)
                 };
 
-                let min_own = dx_neg
-                    .min(dx_pos)
-                    .min(dy_neg)
-                    .min(dy_pos)
-                    .min(dz_neg)
-                    .min(dz_pos);
+                let rx_lo = if cx <= 1 {
+                    f32::INFINITY
+                } else {
+                    dx_neg + h_safe
+                };
+                let rx_hi = if cx + 2 >= nx {
+                    f32::INFINITY
+                } else {
+                    dx_pos + h_safe
+                };
+                let ry_lo = if cy <= 1 {
+                    f32::INFINITY
+                } else {
+                    dy_neg + h_safe
+                };
+                let ry_hi = if cy + 2 >= ny {
+                    f32::INFINITY
+                } else {
+                    dy_pos + h_safe
+                };
+                let rz_lo = if cz <= 1 {
+                    f32::INFINITY
+                } else {
+                    dz_neg + h_safe
+                };
+                let rz_hi = if cz + 2 >= nz {
+                    f32::INFINITY
+                } else {
+                    dz_pos + h_safe
+                };
+
+                let min_own = (if has_xn { dx_neg } else { rx_lo })
+                    .min(if has_xp { dx_pos } else { rx_hi })
+                    .min(if has_yn { dy_neg } else { ry_lo })
+                    .min(if has_yp { dy_pos } else { ry_hi })
+                    .min(if has_zn { dz_neg } else { rz_lo })
+                    .min(if has_zp { dz_pos } else { rz_hi });
 
                 // Own-cell certification fast path: zero neighbor cells touched.
                 if !(filled == k && (!min_own.is_finite() || worst_d2 <= min_own * min_own)) {
-                    for &(s, e, nbmin, nbmax) in &nbrs1[..n_nbrs1] {
-                        if filled == k && aabb_dist_sq(qx, qy, qz, &nbmin, &nbmax) >= worst_d2 {
+                    // Collect candidate 3x3x3 neighbors with tight AABB < worst_d2 and visit
+                    // nearest-first so `worst_d2` shrinks immediately and prunes far neighbors.
+                    let mut n_cands = 0usize;
+                    let is_full = filled == k;
+                    for (ni, &(_, _, nbmin, nbmax)) in nbrs1[..n_nbrs1].iter().enumerate() {
+                        let d2 = aabb_dist_sq(qx, qy, qz, &nbmin, &nbmax);
+                        if is_full && d2 >= worst_d2 {
                             continue;
                         }
+                        cands[n_cands] = (d2, ni as u8);
+                        n_cands += 1;
+                    }
+                    for a in 1..n_cands {
+                        let key = cands[a];
+                        let mut b = a;
+                        while b > 0 && cands[b - 1].0 > key.0 {
+                            cands[b] = cands[b - 1];
+                            b -= 1;
+                        }
+                        cands[b] = key;
+                    }
+                    for &(d2, ni) in &cands[..n_cands] {
+                        if filled == k && d2 >= worst_d2 {
+                            break;
+                        }
+                        let (s, e, _, _) = nbrs1[ni as usize];
                         self.scan_cell_into_heap(
                             qx,
                             qy,
@@ -2945,71 +3362,130 @@ impl SpatialGrid3 {
                     }
 
                     // Certify exactness of 3x3x3 k-NN against outer 3x3x3 boundary.
-                    let rx_lo = if cx <= 1 {
-                        f32::INFINITY
-                    } else {
-                        dx_neg + h_safe
-                    };
-                    let rx_hi = if cx + 2 >= nx {
-                        f32::INFINITY
-                    } else {
-                        dx_pos + h_safe
-                    };
-                    let ry_lo = if cy <= 1 {
-                        f32::INFINITY
-                    } else {
-                        dy_neg + h_safe
-                    };
-                    let ry_hi = if cy + 2 >= ny {
-                        f32::INFINITY
-                    } else {
-                        dy_pos + h_safe
-                    };
-                    let rz_lo = if cz <= 1 {
-                        f32::INFINITY
-                    } else {
-                        dz_neg + h_safe
-                    };
-                    let rz_hi = if cz + 2 >= nz {
-                        f32::INFINITY
-                    } else {
-                        dz_pos + h_safe
-                    };
-                    let r_safe1 = rx_lo.min(rx_hi).min(ry_lo).min(ry_hi).min(rz_lo).min(rz_hi);
+                    let r_xy = rx_lo.min(rx_hi).min(ry_lo).min(ry_hi);
+                    let r_safe1 = r_xy.min(rz_lo).min(rz_hi);
 
                     if !(filled == k && (!r_safe1.is_finite() || worst_d2 <= r_safe1 * r_safe1)) {
-                        // Exact Z-outward tight-AABB occupied-cell expansion (skipping 3x3x3).
+                        let r_xy_sq = if r_xy.is_finite() {
+                            r_xy * r_xy
+                        } else {
+                            f32::INFINITY
+                        };
+
+                        // Check query's own Z-slice outside 3x3x3 only when XY outer bound allows.
+                        if filled < k || worst_d2 > r_xy_sq {
+                            let zs0 = self.z_occ_offsets[cz] as usize;
+                            let ze0 = self.z_occ_offsets[cz + 1] as usize;
+                            let cells = &self.occ_cells[zs0..ze0];
+                            let coords = &self.occ_coords[zs0..ze0];
+                            for (other, ocoord) in cells.iter().zip(coords.iter()) {
+                                if (ocoord[0] as usize).abs_diff(cx) <= 1
+                                    && (ocoord[1] as usize).abs_diff(cy) <= 1
+                                {
+                                    continue;
+                                }
+                                if filled == k
+                                    && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax)
+                                        >= worst_d2
+                                {
+                                    continue;
+                                }
+                                self.scan_cell_into_heap(
+                                    qx,
+                                    qy,
+                                    qz,
+                                    other.start as usize,
+                                    other.end as usize,
+                                    k,
+                                    &mut filled,
+                                    &mut worst_d2,
+                                    idxs_buf,
+                                    dists_buf,
+                                    &mut d2_buf,
+                                );
+                            }
+                        }
+
+                        // Step 1 (`cz - 1` and `cz + 1`): unvisited cells must lie outside 3x3 XY.
                         let mut lo_active = cz > 0;
                         let mut hi_active = cz + 1 < nz;
-                        // Check query's own Z-slice outside 3x3x3 first.
-                        let zs0 = self.z_occ_offsets[cz] as usize;
-                        let ze0 = self.z_occ_offsets[cz + 1] as usize;
-                        for other in &self.occ_cells[zs0..ze0] {
-                            if (other.cx as usize).abs_diff(cx) <= 1
-                                && (other.cy as usize).abs_diff(cy) <= 1
-                            {
-                                continue;
+                        if lo_active {
+                            let zz = cz - 1;
+                            let dz_sq = dz_neg * dz_neg;
+                            if filled < k || dz_sq + r_xy_sq < worst_d2 {
+                                let zs = self.z_occ_offsets[zz] as usize;
+                                let ze = self.z_occ_offsets[zz + 1] as usize;
+                                let cells = &self.occ_cells[zs..ze];
+                                let coords = &self.occ_coords[zs..ze];
+                                for (other, ocoord) in cells.iter().zip(coords.iter()) {
+                                    if (ocoord[0] as usize).abs_diff(cx) <= 1
+                                        && (ocoord[1] as usize).abs_diff(cy) <= 1
+                                    {
+                                        continue;
+                                    }
+                                    if filled == k
+                                        && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax)
+                                            >= worst_d2
+                                    {
+                                        continue;
+                                    }
+                                    self.scan_cell_into_heap(
+                                        qx,
+                                        qy,
+                                        qz,
+                                        other.start as usize,
+                                        other.end as usize,
+                                        k,
+                                        &mut filled,
+                                        &mut worst_d2,
+                                        idxs_buf,
+                                        dists_buf,
+                                        &mut d2_buf,
+                                    );
+                                }
                             }
-                            if filled == k
-                                && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax) >= worst_d2
-                            {
-                                continue;
-                            }
-                            self.scan_cell_into_heap(
-                                qx,
-                                qy,
-                                qz,
-                                other.start as usize,
-                                other.end as usize,
-                                k,
-                                &mut filled,
-                                &mut worst_d2,
-                                idxs_buf,
-                                dists_buf,
-                                &mut d2_buf,
-                            );
+                            lo_active = zz > 0 && !(filled == k && rz_lo * rz_lo >= worst_d2);
                         }
-                        let mut dz_step = 1usize;
+                        if hi_active {
+                            let zz = cz + 1;
+                            let dz_sq = dz_pos * dz_pos;
+                            if filled < k || dz_sq + r_xy_sq < worst_d2 {
+                                let zs = self.z_occ_offsets[zz] as usize;
+                                let ze = self.z_occ_offsets[zz + 1] as usize;
+                                let cells = &self.occ_cells[zs..ze];
+                                let coords = &self.occ_coords[zs..ze];
+                                for (other, ocoord) in cells.iter().zip(coords.iter()) {
+                                    if (ocoord[0] as usize).abs_diff(cx) <= 1
+                                        && (ocoord[1] as usize).abs_diff(cy) <= 1
+                                    {
+                                        continue;
+                                    }
+                                    if filled == k
+                                        && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax)
+                                            >= worst_d2
+                                    {
+                                        continue;
+                                    }
+                                    self.scan_cell_into_heap(
+                                        qx,
+                                        qy,
+                                        qz,
+                                        other.start as usize,
+                                        other.end as usize,
+                                        k,
+                                        &mut filled,
+                                        &mut worst_d2,
+                                        idxs_buf,
+                                        dists_buf,
+                                        &mut d2_buf,
+                                    );
+                                }
+                            }
+                            hi_active = zz + 1 < nz && !(filled == k && rz_hi * rz_hi >= worst_d2);
+                        }
+
+                        // Steps >= 2: zero 3x3x3 overlap and zero `occ_coords` loads.
+                        let mut dz_step = 2usize;
                         while lo_active || hi_active {
                             if lo_active {
                                 let zz = cz - dz_step;
@@ -3020,14 +3496,7 @@ impl SpatialGrid3 {
                                 } else {
                                     let zs = self.z_occ_offsets[zz] as usize;
                                     let ze = self.z_occ_offsets[zz + 1] as usize;
-                                    let z_in1 = dz_step == 1;
                                     for other in &self.occ_cells[zs..ze] {
-                                        if z_in1
-                                            && (other.cx as usize).abs_diff(cx) <= 1
-                                            && (other.cy as usize).abs_diff(cy) <= 1
-                                        {
-                                            continue;
-                                        }
                                         if filled == k
                                             && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax)
                                                 >= worst_d2
@@ -3060,14 +3529,7 @@ impl SpatialGrid3 {
                                 } else {
                                     let zs = self.z_occ_offsets[zz] as usize;
                                     let ze = self.z_occ_offsets[zz + 1] as usize;
-                                    let z_in1 = dz_step == 1;
                                     for other in &self.occ_cells[zs..ze] {
-                                        if z_in1
-                                            && (other.cx as usize).abs_diff(cx) <= 1
-                                            && (other.cy as usize).abs_diff(cy) <= 1
-                                        {
-                                            continue;
-                                        }
                                         if filled == k
                                             && aabb_dist_sq(qx, qy, qz, &other.bmin, &other.bmax)
                                                 >= worst_d2
@@ -3118,7 +3580,7 @@ impl SpatialGrid3 {
         qx: f32,
         qy: f32,
         qz: f32,
-        start: usize,
+        mut start: usize,
         end: usize,
         k: usize,
         filled: &mut usize,
@@ -3127,10 +3589,33 @@ impl SpatialGrid3 {
         dists: &mut [f32],
         d2_buf: &mut [f32; 64],
     ) {
-        // Inline bounds-check-free scalar loop for small/medium cells (< 32 pts) avoids
-        // cross-target-feature AVX2 call + `vzeroupper` + `d2_buf` round-trip overhead.
         let len = end - start;
-        if len < 32 {
+        if *filled + len <= k {
+            // Fast path when the entire cell fits in the remaining heap slots: write
+            // directly into `dists`/`idxs` with zero `d2_buf` round-trip.
+            let xs = &self.xs[start..end];
+            let ys = &self.ys[start..end];
+            let zs = &self.zs[start..end];
+            let f0 = *filled;
+            let ds = &mut dists[f0..f0 + len];
+            let is = &mut idxs[f0..f0 + len];
+            let s_u32 = start as u32;
+            for off in 0..len {
+                let dx = xs[off] - qx;
+                let dy = ys[off] - qy;
+                let dz = zs[off] - qz;
+                ds[off] = dx * dx + dy * dy + dz * dz;
+                is[off] = s_u32 + (off as u32);
+            }
+            let f1 = f0 + len;
+            *filled = f1;
+            if f1 == k {
+                heapify_max_slice(dists, idxs, k);
+                *worst_d2 = dists[0];
+            }
+            return;
+        }
+        if len < 4 {
             let xs = &self.xs[start..end];
             let ys = &self.ys[start..end];
             let zs = &self.zs[start..end];
@@ -3164,7 +3649,7 @@ impl SpatialGrid3 {
                 if d2 < w {
                     dists[0] = d2;
                     idxs[0] = (start + off) as u32;
-                    sift_down_max_slice(dists, idxs, k, 0);
+                    sift_down_max_exact(dists, idxs, 0);
                     w = dists[0];
                 }
                 off += 1;
@@ -3172,9 +3657,69 @@ impl SpatialGrid3 {
             *worst_d2 = w;
             return;
         }
-        self.scan_span_into_heap(
-            qx, qy, qz, start, end, k, filled, worst_d2, idxs, dists, d2_buf,
-        );
+
+        // On non-AVX2 builds, large cells (>= 32 pts) benefit from runtime-dispatched AVX2.
+        if len >= 32 && !cfg!(target_feature = "avx2") {
+            self.scan_span_into_heap(
+                qx, qy, qz, start, end, k, filled, worst_d2, idxs, dists, d2_buf,
+            );
+            return;
+        }
+
+        // Pure branch-free vectorizable distance + chunk-min pass (8-wide AVX2+FMA on
+        // x86-64-v3, 4-wide SSE2/NEON/WASM128 everywhere): skips the entire heap update
+        // loop whenever `filled == k && chunk_min >= worst_d2`.
+        while start < end {
+            let chunk = (end - start).min(64);
+            let ce = start + chunk;
+            let xs = &self.xs[start..ce];
+            let ys = &self.ys[start..ce];
+            let zs = &self.zs[start..ce];
+            let db = &mut d2_buf[..chunk];
+            let mut chunk_min = f32::INFINITY;
+            for o in 0..chunk {
+                let dx = xs[o] - qx;
+                let dy = ys[o] - qy;
+                let dz = zs[o] - qz;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                db[o] = d2;
+                if d2 < chunk_min {
+                    chunk_min = d2;
+                }
+            }
+
+            let mut off = 0usize;
+            if *filled < k {
+                let take = (k - *filled).min(chunk);
+                let mut f = *filled;
+                for (o, &d2) in db.iter().enumerate().take(take) {
+                    dists[f] = d2;
+                    idxs[f] = (start + o) as u32;
+                    f += 1;
+                }
+                *filled = f;
+                off = take;
+                if f == k {
+                    heapify_max_slice(dists, idxs, k);
+                    *worst_d2 = dists[0];
+                }
+            }
+
+            if *filled == k && chunk_min < *worst_d2 {
+                let mut w = *worst_d2;
+                for (o, &d2) in db[off..chunk].iter().enumerate() {
+                    if d2 < w {
+                        dists[0] = d2;
+                        idxs[0] = (start + off + o) as u32;
+                        sift_down_max_exact(dists, idxs, 0);
+                        w = dists[0];
+                    }
+                }
+                *worst_d2 = w;
+            }
+
+            start = ce;
+        }
     }
 
     #[inline(always)]
@@ -3228,7 +3773,7 @@ impl SpatialGrid3 {
                     if d2 < w {
                         dists[0] = d2;
                         idxs[0] = (start + off + o) as u32;
-                        sift_down_max_slice(dists, idxs, k, 0);
+                        sift_down_max_exact(dists, idxs, 0);
                         w = dists[0];
                     }
                 }
@@ -3261,8 +3806,8 @@ fn build_point_normals_from_grid(
 }
 
 #[inline(always)]
-fn sift_down_max_slice(dists: &mut [f32], idxs: &mut [u32], k: usize, mut i: usize) {
-    let n = k.min(dists.len()).min(idxs.len());
+fn sift_down_max_exact(dists: &mut [f32], idxs: &mut [u32], mut i: usize) {
+    let n = dists.len().min(idxs.len());
     let dists = &mut dists[..n];
     let idxs = &mut idxs[..n];
     let val = dists[i];
@@ -3290,11 +3835,20 @@ fn sift_down_max_slice(dists: &mut [f32], idxs: &mut [u32], k: usize, mut i: usi
 }
 
 #[inline(always)]
+fn sift_down_max_slice(dists: &mut [f32], idxs: &mut [u32], k: usize, i: usize) {
+    let n = k.min(dists.len()).min(idxs.len());
+    sift_down_max_exact(&mut dists[..n], &mut idxs[..n], i);
+}
+
+#[inline(always)]
 fn heapify_max_slice(dists: &mut [f32], idxs: &mut [u32], k: usize) {
-    let mut i = k / 2;
+    let n = k.min(dists.len()).min(idxs.len());
+    let dists = &mut dists[..n];
+    let idxs = &mut idxs[..n];
+    let mut i = n / 2;
     while i > 0 {
         i -= 1;
-        sift_down_max_slice(dists, idxs, k, i);
+        sift_down_max_exact(dists, idxs, i);
     }
 }
 
@@ -3332,6 +3886,11 @@ fn unit_normal_from_neighbors_soa(
     if n < 3 {
         return [0.0, 0.0, 0.0];
     }
+
+    let n_pts = xs.len().min(ys.len()).min(zs.len());
+    let xs = &xs[..n_pts];
+    let ys = &ys[..n_pts];
+    let zs = &zs[..n_pts];
 
     // Single-pass shifted covariance around `q` (which lies inside the k-NN ball,
     // eliminating catastrophic cancellation while halving indirect memory loads).
@@ -4659,6 +5218,210 @@ mod tests {
                 (None, None) => {}
                 (g, b) => panic!("large-coord query {qi}: mismatch got={g:?} brute={b:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn nbr_axis_masks_and_occ_cell_layout() {
+        assert_eq!(core::mem::size_of::<OccCell>(), 32);
+        let masks = [
+            (NBR_MASK_X_NEG, 0usize, -1i8),
+            (NBR_MASK_X_POS, 0, 1),
+            (NBR_MASK_Y_NEG, 1, -1),
+            (NBR_MASK_Y_POS, 1, 1),
+            (NBR_MASK_Z_NEG, 2, -1),
+            (NBR_MASK_Z_POS, 2, 1),
+        ];
+        for &(mask, axis, sign) in &masks {
+            assert_eq!(mask.count_ones(), 9);
+            for (b, &(ox, oy, oz)) in NBR_OFFSETS_26.iter().enumerate() {
+                let v = match axis {
+                    0 => ox,
+                    1 => oy,
+                    _ => oz,
+                };
+                assert_eq!((mask & (1u32 << b)) != 0, v == sign);
+            }
+        }
+    }
+
+    #[test]
+    fn smallest_eigenvector_sym3_matches_jacobi_across_regimes() {
+        // Build rotated symmetric 3x3 covariances across planar, cylindrical, random SPD,
+        // repeated-eigenvalue, isotropic, and near-degenerate regimes and verify parity against
+        // the f64 Jacobi eigensolver.
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+        let next_f64 = |s: &mut u64| -> f64 {
+            ((splitmix_next(s) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+
+        let spectra: &[[f64; 3]] = &[
+            // Planar (tiny normal variance, distinct tangent variances)
+            [1e-6, 0.04, 0.09],
+            // Planar isotropic in tangent plane (repeated largest eigenvalues -> r near -1)
+            [1e-5, 0.05, 0.05],
+            // Cylindrical / stem patch (small normal, medium arc, large axial)
+            [2e-5, 0.008, 0.06],
+            // Well-separated general SPD
+            [0.01, 0.07, 0.25],
+            // Nearly isotropic with subtle unique smallest eigenvalue
+            [0.98, 1.00, 1.02],
+            // Very small scale (millimetre local patch)
+            [1e-9, 5e-6, 1.2e-5],
+        ];
+
+        for &evals in spectra {
+            for _ in 0..25 {
+                // Random proper rotation via normalized quaternion -> SO(3).
+                let q0 = next_f64(&mut state) * 2.0 - 1.0;
+                let q1 = next_f64(&mut state) * 2.0 - 1.0;
+                let q2 = next_f64(&mut state) * 2.0 - 1.0;
+                let q3 = next_f64(&mut state) * 2.0 - 1.0;
+                let inv_qn = 1.0 / sqrt_f64(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
+                let (w, x, y, z) = (q0 * inv_qn, q1 * inv_qn, q2 * inv_qn, q3 * inv_qn);
+                let r = [
+                    [
+                        1.0 - 2.0 * (y * y + z * z),
+                        2.0 * (x * y - z * w),
+                        2.0 * (x * z + y * w),
+                    ],
+                    [
+                        2.0 * (x * y + z * w),
+                        1.0 - 2.0 * (x * x + z * z),
+                        2.0 * (y * z - x * w),
+                    ],
+                    [
+                        2.0 * (x * z - y * w),
+                        2.0 * (y * z + x * w),
+                        1.0 - 2.0 * (x * x + y * y),
+                    ],
+                ];
+
+                // A = R * diag(evals) * R^T
+                let mut a = [[0.0f64; 3]; 3];
+                for i in 0..3 {
+                    for j in 0..3 {
+                        a[i][j] = r[i][0] * evals[0] * r[j][0]
+                            + r[i][1] * evals[1] * r[j][1]
+                            + r[i][2] * evals[2] * r[j][2];
+                    }
+                }
+                let got = smallest_eigenvector_sym3_f32(
+                    a[0][0] as f32,
+                    a[0][1] as f32,
+                    a[0][2] as f32,
+                    a[1][1] as f32,
+                    a[1][2] as f32,
+                    a[2][2] as f32,
+                )
+                .expect("non-degenerate SPD must return eigenvector");
+                let jac = jacobi_smallest_eigenvector(
+                    a[0][0], a[0][1], a[0][2], a[1][1], a[1][2], a[2][2],
+                )
+                .expect("Jacobi must succeed");
+
+                let norm = sqrt_f32(got[0] * got[0] + got[1] * got[1] + got[2] * got[2]);
+                assert!(
+                    (norm - 1.0).abs() < 1e-5,
+                    "eigenvector not unit length: {norm}"
+                );
+
+                // Compare unsigned alignment |got . jac| (eigenvector sign is arbitrary).
+                let dot = ((got[0] as f64) * jac[0]
+                    + (got[1] as f64) * jac[1]
+                    + (got[2] as f64) * jac[2])
+                    .abs();
+                assert!(
+                    dot > 0.9999,
+                    "evals={evals:?}: |got.jac|={dot} got={got:?} jac={jac:?}"
+                );
+            }
+        }
+
+        // Degenerate cases: zero matrix returns None; isotropic / repeated smallest returns unit
+        // vector with minimum Rayleigh quotient matching Jacobi.
+        assert!(smallest_eigenvector_sym3_f32(0.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_none());
+        let iso = smallest_eigenvector_sym3_f32(1.0, 0.0, 0.0, 1.0, 0.0, 1.0)
+            .expect("isotropic diagonal returns unit axis");
+        assert!((sqrt_f32(iso[0] * iso[0] + iso[1] * iso[1] + iso[2] * iso[2]) - 1.0).abs() < 1e-5);
+
+        // Rank-1 collinear covariance (repeated smallest eigenvalue 0.0, triggers Jacobi fallback).
+        let u = [0.6f32, -0.8, 0.0];
+        let v = smallest_eigenvector_sym3_f32(
+            u[0] * u[0],
+            u[0] * u[1],
+            u[0] * u[2],
+            u[1] * u[1],
+            u[1] * u[2],
+            u[2] * u[2],
+        )
+        .expect("rank-1 covariance returns valid orthogonal eigenvector");
+        let uv = (v[0] * u[0] + v[1] * u[1] + v[2] * u[2]).abs();
+        assert!(
+            uv < 1e-5,
+            "smallest eigenvector not orthogonal to rank-1 axis: {uv}"
+        );
+    }
+
+    #[test]
+    fn spatial_grid_unit_normals_match_bruteforce_knn() {
+        let mut state = 0x5EED_C0DE_1234_5678_u64;
+        let mut pts = Vec::with_capacity(320);
+        // Cylinder + sparse collar to exercise own-cell, 3x3x3 nearest-first, and Z-outward fallback.
+        for _ in 0..240 {
+            let th = ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * (TAU as f32);
+            let z = 0.05 + ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 0.90;
+            pts.push([0.06 * libm::cosf(th), 0.06 * libm::sinf(th), z]);
+        }
+        for _ in 0..80 {
+            let th = ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * (TAU as f32);
+            let rad = 0.10 + ((splitmix_next(&mut state) & 0xFFFF) as f32 / 65535.0) * 0.30;
+            pts.push([rad * libm::cosf(th), rad * libm::sinf(th), 0.0]);
+        }
+
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for &p in &pts {
+            for a in 0..3 {
+                if p[a] < bmin[a] {
+                    bmin[a] = p[a];
+                }
+                if p[a] > bmax[a] {
+                    bmax[a] = p[a];
+                }
+            }
+        }
+
+        let k = 12usize;
+        let grid = SpatialGrid3::build_from_aos(&pts, bmin, bmax, k).expect("grid build");
+        let mut tree: Option<Bvh3> = None;
+        let got_normals = grid.compute_unit_normals(k, &mut tree);
+
+        let n = grid.xs.len();
+        let mut dist_idx: Vec<(f32, u32)> = Vec::with_capacity(n);
+        let mut nbrs: Vec<u32> = Vec::with_capacity(k);
+        for i in 0..n {
+            let qx = grid.xs[i];
+            let qy = grid.ys[i];
+            let qz = grid.zs[i];
+            dist_idx.clear();
+            for j in 0..n {
+                let dx = grid.xs[j] - qx;
+                let dy = grid.ys[j] - qy;
+                let dz = grid.zs[j] - qz;
+                dist_idx.push((dx * dx + dy * dy + dz * dz, j as u32));
+            }
+            dist_idx.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            nbrs.clear();
+            nbrs.extend(dist_idx.iter().take(k).map(|&(_, idx)| idx));
+            let expected =
+                unit_normal_from_neighbors_soa(&grid.xs, &grid.ys, &grid.zs, qx, qy, qz, &nbrs);
+            let g = got_normals[i];
+            let dot = (g[0] * expected[0] + g[1] * expected[1] + g[2] * expected[2]).abs();
+            assert!(
+                dot > 0.999,
+                "point {i}: grid normal {g:?} disagrees with brute-force k-NN normal {expected:?} (|dot|={dot})"
+            );
         }
     }
 }

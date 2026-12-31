@@ -52,6 +52,20 @@ fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
             storage_bindings <= 6,
             "{name} uses {storage_bindings} storage buffers (must be <= 6 for baseline WebGPU)"
         );
+        let mut layouter = naga::proc::Layouter::default();
+        layouter
+            .update(module.to_ctx())
+            .unwrap_or_else(|err| panic!("layout failed for {name}: {err}"));
+        let workgroup_bytes: u32 = module
+            .global_variables
+            .iter()
+            .filter(|(_, gv)| matches!(gv.space, naga::AddressSpace::WorkGroup))
+            .map(|(_, gv)| layouter[gv.ty].size)
+            .sum();
+        assert!(
+            workgroup_bytes <= 4096,
+            "{name} uses {workgroup_bytes} B workgroup memory (must be <= 4096 B)"
+        );
         for (idx, ep) in module.entry_points.iter().enumerate() {
             assert_eq!(
                 ep.stage,
@@ -322,6 +336,31 @@ fn gpu_svf_matches_cpu() {
     assert!(
         (gpu_hi_svf - cpu_hi_svf).abs() < 1e-3,
         "high-ray-count SVF mismatch (n_rays=6000): gpu={gpu_hi_svf}, cpu={cpu_hi_svf}"
+    );
+    // 6. Non-multiple-of-64 ray counts (including < 64) verify workgroup tree reduction.
+    for n_rays in [1u32, 17, 63, 64, 65] {
+        let gpu_vals = gpu_crown
+            .compute_svf_batch(&ctx, &crown_origins, n_rays)
+            .unwrap();
+        for (&o, &g) in crown_origins.iter().zip(gpu_vals.iter()) {
+            let c = compute_svf(&crown_grid, o, n_rays as usize);
+            assert!(
+                (g - c).abs() < 1e-3,
+                "SVF mismatch (n_rays={n_rays}) at {o:?}: gpu={g}, cpu={c}"
+            );
+        }
+    }
+
+    // 7. Adapter info is populated cleanly for CLI benchmark reporting.
+    let info = ctx.adapter_info();
+    assert!(!info.name.is_empty(), "adapter name must be non-empty");
+    assert!(
+        !info.backend.is_empty(),
+        "adapter backend must be non-empty"
+    );
+    assert!(
+        !info.device_type.is_empty(),
+        "adapter device_type must be non-empty"
     );
 }
 
