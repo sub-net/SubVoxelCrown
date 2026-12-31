@@ -81,16 +81,43 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "Resolved release: tag=${tag} commit=$(git rev-parse HEAD) version=${ver} deb_version=${ver}-1 arch=${arch} multiarch=${multiarch}"
 
-      - name: Build release CLI and C99 FFI libraries
+      - name: Build release CLI (x86-64-v3 + PGO) and C99 FFI libraries
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+
           target_dir="${RUNNER_TEMP}/subvoxelcrown-release-target"
-          mkdir -p "${target_dir}"
-          CARGO_TARGET_DIR="${target_dir}" cargo build --locked --release \
+          pgo_dir="${RUNNER_TEMP}/subvoxelcrown-release-pgo"
+          rm -rf "${target_dir}" "${pgo_dir}"
+          mkdir -p "${target_dir}" "${pgo_dir}"
+
+          CARGO_TARGET_DIR="${pgo_dir}/gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${pgo_dir}/prof" \
+            cargo build --locked --profile release-pgo \
             -p sub-voxelcrown-cli --bin sub-voxelcrown
-          CARGO_TARGET_DIR="${target_dir}" cargo build --locked --release \
+          "${pgo_dir}/gen/release-pgo/sub-voxelcrown" bench >/dev/null
+          "${llvm_profdata}" merge -o "${pgo_dir}/merged.profdata" "${pgo_dir}/prof"
+
+          CARGO_TARGET_DIR="${pgo_dir}/use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${pgo_dir}/merged.profdata" \
+            cargo build --locked --profile release-pgo \
+            -p sub-voxelcrown-cli --bin sub-voxelcrown
+
+          # FFI libraries keep `--release` (panic=unwind) so `catch_unwind` boundaries work
+          CARGO_TARGET_DIR="${target_dir}" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3" \
+            cargo build --locked --release \
             -p sub-voxelcrown-ffi
+          cp "${pgo_dir}/use/release-pgo/sub-voxelcrown" "${target_dir}/release/sub-voxelcrown"
+          rm -rf "${pgo_dir}"
           echo "RELEASE_BIN_DIR=${target_dir}/release" >> "${GITHUB_ENV}"
 
       - name: Run C99 FFI smoke test against built shared library
