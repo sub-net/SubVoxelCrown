@@ -529,34 +529,25 @@ fn traverse_brick_hit_core(
     FineHitRaw::Miss
 }
 
-struct DenseRaySpec {
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn raycast_dda_dense(
+    bricks: &[Brick64],
+    lut: &DenseLutRef<'_>,
+    voxel_size_m: f32,
+    min_b: [i32; 3],
+    max_b: [i32; 3],
+    origin: [f32; 3],
+    max_dist_m: f32,
     ro: [f32; 3],
     rd: [f32; 3],
     inv_d: [f32; 3],
     step: [i32; 3],
-    min_b: [i32; 3],
-    max_b: [i32; 3],
     t_enter: f32,
     t_exit: f32,
     enter_axis: i8,
-}
-
-#[inline(never)]
-fn raycast_dda_dense_raw(
-    bricks: &[Brick64],
-    lut: &DenseLutRef<'_>,
-    ray: &DenseRaySpec,
-) -> Option<(f32, [i32; 3], i8)> {
-    let ro = ray.ro;
-    let rd = ray.rd;
-    let inv_d = ray.inv_d;
-    let step = ray.step;
+) -> Option<RayHit> {
     let [sx, sy, sz] = step;
-    let min_b = ray.min_b;
-    let max_b = ray.max_b;
-    let t_enter = ray.t_enter;
-    let t_exit = ray.t_exit;
-    let enter_axis = ray.enter_axis;
 
     let bx0 = initial_voxel(
         ro[0],
@@ -626,6 +617,7 @@ fn raycast_dda_dense_raw(
     }
 
     let slots = lut.slots;
+    let occ_bits = lut.occ_bits;
     let usx = sx as u32;
     let usy = sy as u32;
     let usz = sz as u32;
@@ -637,33 +629,45 @@ fn raycast_dda_dense_raw(
     let mut t_brick_enter = t_enter;
     let mut last_axis = enter_axis;
 
-    while let Some(&slot) = slots.get(lut_idx) {
-        if slot != DenseLutRef::EMPTY {
-            if let Some(brick) = bricks.get(slot as usize) {
-                let bx = min_bx + rx as i32;
-                let by = min_by + ry as i32;
-                let bz = min_bz + rz as i32;
-                if let FineHitRaw::Hit {
-                    t_cur,
-                    lx,
-                    ly,
-                    lz,
-                    axis,
-                } = traverse_brick_hit_core(
-                    brick,
-                    ro,
-                    rd,
-                    inv_d,
-                    step,
-                    bx,
-                    by,
-                    bz,
-                    t_brick_enter,
-                    t_exit,
-                    last_axis,
-                    t_delta_v,
-                ) {
-                    return Some((t_cur, [bx * 8 + lx, by * 8 + ly, bz * 8 + lz], axis));
+    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
+        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
+            if let Some(&slot) = slots.get(lut_idx) {
+                if let Some(brick) = bricks.get(slot as usize) {
+                    let bx = min_bx + rx as i32;
+                    let by = min_by + ry as i32;
+                    let bz = min_bz + rz as i32;
+                    if let FineHitRaw::Hit {
+                        t_cur,
+                        lx,
+                        ly,
+                        lz,
+                        axis,
+                    } = traverse_brick_hit_core(
+                        brick,
+                        ro,
+                        rd,
+                        inv_d,
+                        step,
+                        bx,
+                        by,
+                        bz,
+                        t_brick_enter,
+                        t_exit,
+                        last_axis,
+                        t_delta_v,
+                    ) {
+                        return finish_ray_hit(
+                            t_cur,
+                            t_exit,
+                            origin,
+                            rd,
+                            step,
+                            voxel_size_m,
+                            max_dist_m,
+                            [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
+                            axis,
+                        );
+                    }
                 }
             }
         }
@@ -757,21 +761,9 @@ fn raycast_dda_hash(
         max_b[2],
     ) >> 3;
 
-    let t_delta_vx = if sx != 0 {
-        inv_d[0].abs()
-    } else {
-        f32::INFINITY
-    };
-    let t_delta_vy = if sy != 0 {
-        inv_d[1].abs()
-    } else {
-        f32::INFINITY
-    };
-    let t_delta_vz = if sz != 0 {
-        inv_d[2].abs()
-    } else {
-        f32::INFINITY
-    };
+    let t_delta_vx = inv_d[0].abs();
+    let t_delta_vy = inv_d[1].abs();
+    let t_delta_vz = inv_d[2].abs();
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
     let t_delta_bz = 8.0 * t_delta_vz;
@@ -964,28 +956,21 @@ pub fn raycast_dda(
         };
 
     if let Some(lut) = grid.dense_lut() {
-        let ray = DenseRaySpec {
+        raycast_dda_dense(
+            grid.bricks(),
+            &lut,
+            grid.voxel_size_m(),
+            min_b,
+            max_b,
+            origin,
+            max_dist_m,
             ro,
             rd,
             inv_d,
             step,
-            min_b,
-            max_b,
             t_enter,
             t_exit,
             enter_axis,
-        };
-        let (t_cur, voxel, axis) = raycast_dda_dense_raw(grid.bricks(), &lut, &ray)?;
-        finish_ray_hit(
-            t_cur,
-            t_exit,
-            origin,
-            rd,
-            step,
-            grid.voxel_size_m(),
-            max_dist_m,
-            voxel,
-            axis,
         )
     } else {
         raycast_dda_hash(
@@ -1257,32 +1242,22 @@ pub fn raycast_dda_packet4(
         while active_mask != 0 {
             let j = active_mask.trailing_zeros() as usize;
             active_mask &= active_mask - 1;
-            let rd_j = [rdx[j], rdy[j], rdz[j]];
-            let step_j = [sx[j], sy[j], sz[j]];
-            let ray = DenseRaySpec {
-                ro: [rox[j], roy[j], roz[j]],
-                rd: rd_j,
-                inv_d: [inv_dx[j], inv_dy[j], inv_dz[j]],
-                step: step_j,
+            results[j] = raycast_dda_dense(
+                bricks,
+                &lut,
+                voxel_size_m,
                 min_b,
                 max_b,
-                t_enter: t_enter[j],
-                t_exit: t_exit[j],
-                enter_axis: enter_axis[j],
-            };
-            if let Some((t_cur, voxel, axis)) = raycast_dda_dense_raw(bricks, &lut, &ray) {
-                results[j] = finish_ray_hit(
-                    t_cur,
-                    t_exit[j],
-                    origins[j],
-                    rd_j,
-                    step_j,
-                    voxel_size_m,
-                    max_dist_m,
-                    voxel,
-                    axis,
-                );
-            }
+                origins[j],
+                max_dist_m,
+                [rox[j], roy[j], roz[j]],
+                [rdx[j], rdy[j], rdz[j]],
+                [inv_dx[j], inv_dy[j], inv_dz[j]],
+                [sx[j], sy[j], sz[j]],
+                t_enter[j],
+                t_exit[j],
+                enter_axis[j],
+            );
         }
     } else {
         while active_mask != 0 {
@@ -1553,29 +1528,32 @@ fn raycast_any_hit_dense_upward(
     let stride_z = nx * ny;
     let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
     let slots = lut.slots;
+    let occ_bits = lut.occ_bits;
 
     let mut t_brick_enter = t_enter;
     let mut last_axis = enter_axis;
 
-    while let Some(&slot) = slots.get(lut_idx) {
-        if slot != DenseLutRef::EMPTY {
-            if let Some(brick) = bricks.get(slot as usize) {
-                if traverse_brick_any_hit_upward(
-                    brick,
-                    ro,
-                    rd,
-                    inv_d,
-                    sx,
-                    sy,
-                    min_bx + rx as i32,
-                    min_by + ry as i32,
-                    min_bz + rz as i32,
-                    t_brick_enter,
-                    t_exit,
-                    last_axis,
-                    t_delta_v,
-                ) {
-                    return true;
+    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
+        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
+            if let Some(&slot) = slots.get(lut_idx) {
+                if let Some(brick) = bricks.get(slot as usize) {
+                    if traverse_brick_any_hit_upward(
+                        brick,
+                        ro,
+                        rd,
+                        inv_d,
+                        sx,
+                        sy,
+                        min_bx + rx as i32,
+                        min_by + ry as i32,
+                        min_bz + rz as i32,
+                        t_brick_enter,
+                        t_exit,
+                        last_axis,
+                        t_delta_v,
+                    ) {
+                        return true;
+                    }
                 }
             }
         }
@@ -2112,6 +2090,7 @@ fn trace_optical_depth_clipped(
 
     if let Some(lut) = dense_lut {
         let slots = lut.slots;
+        let occ_bits = lut.occ_bits;
         let min_bx = i32::from(lut.min_b[0]);
         let min_by = i32::from(lut.min_b[1]);
         let min_bz = i32::from(lut.min_b[2]);
@@ -2132,25 +2111,27 @@ fn trace_optical_depth_clipped(
             let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
             let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
 
-            while let Some(&slot) = slots.get(lut_idx) {
-                if slot != DenseLutRef::EMPTY {
-                    if let Some(brick) = bricks.get(slot as usize) {
-                        traverse_brick_optical(
-                            brick,
-                            ro,
-                            rd,
-                            inv_d,
-                            step,
-                            t_exit,
-                            min_bx + rx as i32,
-                            min_by + ry as i32,
-                            min_bz + rz as i32,
-                            t_brick_enter,
-                            last_axis,
-                            t_delta_v,
-                            &mut first_hit_vox,
-                            &mut occupied_vox_len,
-                        );
+            while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
+                if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
+                    if let Some(&slot) = slots.get(lut_idx) {
+                        if let Some(brick) = bricks.get(slot as usize) {
+                            traverse_brick_optical(
+                                brick,
+                                ro,
+                                rd,
+                                inv_d,
+                                step,
+                                t_exit,
+                                min_bx + rx as i32,
+                                min_by + ry as i32,
+                                min_bz + rz as i32,
+                                t_brick_enter,
+                                last_axis,
+                                t_delta_v,
+                                &mut first_hit_vox,
+                                &mut occupied_vox_len,
+                            );
+                        }
                     }
                 }
 

@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
 use crate::math::{cbrt_f32, ceil_f32, sin_cos_f32, sqrt_f32};
-use crate::simd::minmax_bounds_f32;
+use crate::simd::{minmax_bounds_f32, quantize_chunk8_f32};
 
 /// Minimum clamped adaptive voxel edge length in metres.
 pub const MIN_ADAPTIVE_VOXEL_M: f32 = 0.02;
@@ -313,7 +313,7 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     } else {
         0.22
     };
-    let mut cell = (approx_spacing * 1.55).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
+    let mut cell = (approx_spacing * 1.35).clamp(MIN_ADAPTIVE_VOXEL_M, 0.22);
 
     const LARGE_CLOUD_THRESHOLD: usize = 1_024;
     const LARGE_CLOUD_QUERIES: usize = 256;
@@ -331,8 +331,8 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
     let mut dense_dims =
         checked_dense_dims(span_x, span_y, span_z, f64::from(inv_cell), HEAP_GRID_MAX);
 
-    // Gently widen `cell` up to 0.22 m when doing so fits the compact L1/L2-friendly
-    // dense CSR grid (`<= 16,384` cells).
+    // Gently widen `cell` up to 0.22 m when doing so fits the compact L1-friendly
+    // dense grid (`<= 16,384` cells).
     if dense_dims.is_none() && cell < 0.22 {
         let max_span = span_x.max(span_y).max(span_z);
         if max_span.is_finite() && max_span / 24.0 <= 0.22 {
@@ -350,10 +350,272 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         }
     }
 
-    // Fast Path: compact heap-backed dense 3D CSR (`<= 16,384` cells) with single in-place
-    // `offsets: Vec<u32>`, 4-point unrolled branchless cell binning, backward-fill scatter into
-    // `sorted_idx: Vec<u32>` (avoiding 300 KB+ AoS scatter), immediate 6-face cell-wall early
-    // exit, and axis-bounded ring-1 / ring-2 neighbor scans.
+    // Fast Path A (large clouds `> 1,024` pts): Query-inverted L1-resident single-pass streaming!
+    // Indexes ONLY the `<= 256` stratified query points into their 3x3x3 cell neighborhoods
+    // (`cell_offsets: Vec<u16>` ~21 KB + `query_list: Vec<u8>` <= 6.9 KB, zero point scatter,
+    // zero `cell_of`/`sorted_idx` buffers), streams `points` ONCE sequentially via SIMD
+    // `quantize_chunk8_f32`, then runs exact ring-1 cell-wall certification with a single-pass
+    // exact fallback for any uncertified outlier query.
+    if let (Some((ncx, ncy, ncz, dense_len)), true) =
+        (dense_dims, points.len() > LARGE_CLOUD_THRESHOLD)
+    {
+        let stride_z = ncx * ncy;
+        let max_cx = ncx - 1;
+        let max_cy = ncy - 1;
+        let max_cz = ncz - 1;
+        let max_cx_i = max_cx as i32;
+        let max_cy_i = max_cy as i32;
+        let max_cz_i = max_cz as i32;
+
+        let n_pts = points.len();
+        let mut q_pts = [[0.0f32; 3]; LARGE_CLOUD_QUERIES];
+        let mut q_origin_idx = [0usize; LARGE_CLOUD_QUERIES];
+        let mut q_coords = [[0u16; 3]; LARGE_CLOUD_QUERIES];
+        let mut n_queries = 0usize;
+
+        for k in 0..LARGE_CLOUD_QUERIES {
+            let idx = stratified_query_index(k, n_pts, LARGE_CLOUD_QUERIES);
+            let p = points[idx];
+            if !all_finite && !pt_finite(p) {
+                continue;
+            }
+            let cx = fast_floor_i32((p[0] - min_x) * inv_cell).clamp(0, max_cx_i) as usize;
+            let cy = fast_floor_i32((p[1] - min_y) * inv_cell).clamp(0, max_cy_i) as usize;
+            let cz = fast_floor_i32((p[2] - min_z) * inv_cell).clamp(0, max_cz_i) as usize;
+            q_pts[n_queries] = p;
+            q_origin_idx[n_queries] = idx;
+            q_coords[n_queries] = [cx as u16, cy as u16, cz as u16];
+            n_queries += 1;
+        }
+
+        if n_queries == 0 {
+            return DEFAULT_VOXEL_SIZE_M;
+        }
+
+        // Count how many queries cover each cell via their 3x3x3 neighborhood (max 256 * 27 = 6,912).
+        let mut cell_offsets = vec![0u16; dense_len + 1];
+        for &[qcx, qcy, qcz] in &q_coords[..n_queries] {
+            let cx = usize::from(qcx);
+            let cy = usize::from(qcy);
+            let cz = usize::from(qcz);
+            let z_lo = cz.saturating_sub(1);
+            let z_hi = (cz + 1).min(max_cz);
+            let y_lo = cy.saturating_sub(1);
+            let y_hi = (cy + 1).min(max_cy);
+            let x_lo = cx.saturating_sub(1);
+            let x_hi = (cx + 1).min(max_cx);
+            for z in z_lo..=z_hi {
+                let z_off = z * stride_z;
+                for y in y_lo..=y_hi {
+                    let row_off = z_off + y * ncx;
+                    for x in x_lo..=x_hi {
+                        cell_offsets[row_off + x] += 1;
+                    }
+                }
+            }
+        }
+
+        let mut total_entries = 0u16;
+        for o in &mut cell_offsets[..dense_len] {
+            total_entries += *o;
+            *o = total_entries;
+        }
+        cell_offsets[dense_len] = total_entries;
+
+        let mut query_list = vec![0u8; usize::from(total_entries)];
+        for (k, &[qcx, qcy, qcz]) in q_coords[..n_queries].iter().enumerate() {
+            let cx = usize::from(qcx);
+            let cy = usize::from(qcy);
+            let cz = usize::from(qcz);
+            let z_lo = cz.saturating_sub(1);
+            let z_hi = (cz + 1).min(max_cz);
+            let y_lo = cy.saturating_sub(1);
+            let y_hi = (cy + 1).min(max_cy);
+            let x_lo = cx.saturating_sub(1);
+            let x_hi = (cx + 1).min(max_cx);
+            let qk = k as u8;
+            for z in z_lo..=z_hi {
+                let z_off = z * stride_z;
+                for y in y_lo..=y_hi {
+                    let row_off = z_off + y * ncx;
+                    for x in x_lo..=x_hi {
+                        let slot = row_off + x;
+                        let dst = cell_offsets[slot] - 1;
+                        cell_offsets[slot] = dst;
+                        query_list[usize::from(dst)] = qk;
+                    }
+                }
+            }
+        }
+
+        let mut best_d2 = [f32::INFINITY; LARGE_CLOUD_QUERIES];
+        let mut saw_dup = [0u8; LARGE_CLOUD_QUERIES];
+
+        if all_finite {
+            let origin = [min_x, min_y, min_z];
+            let mut chunks = points.chunks_exact(8);
+            let mut base = 0usize;
+            for chunk in chunks.by_ref() {
+                let arr: &[[f32; 3]; 8] = chunk.try_into().unwrap();
+                let (cxs, cys, czs) = quantize_chunk8_f32(arr, origin, inv_cell);
+                for lane in 0..8usize {
+                    let cx = cxs[lane].clamp(0, max_cx_i) as usize;
+                    let cy = cys[lane].clamp(0, max_cy_i) as usize;
+                    let cz = czs[lane].clamp(0, max_cz_i) as usize;
+                    let slot = cz * stride_z + cy * ncx + cx;
+                    let start = usize::from(cell_offsets[slot]);
+                    let end = usize::from(cell_offsets[slot + 1]);
+                    if start == end {
+                        continue;
+                    }
+                    let [px, py, pz] = arr[lane];
+                    let pt_idx = base + lane;
+                    for &qk_u8 in &query_list[start..end] {
+                        let k = usize::from(qk_u8);
+                        let [qx, qy, qz] = q_pts[k];
+                        let dx = px - qx;
+                        let dy = py - qy;
+                        let dz = pz - qz;
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if d2 > 1e-12 {
+                            best_d2[k] = best_d2[k].min(d2);
+                        } else if pt_idx != q_origin_idx[k] {
+                            saw_dup[k] = 1;
+                        }
+                    }
+                }
+                base += 8;
+            }
+            for (rem_i, &[px, py, pz]) in chunks.remainder().iter().enumerate() {
+                let cx = fast_floor_i32((px - min_x) * inv_cell).clamp(0, max_cx_i) as usize;
+                let cy = fast_floor_i32((py - min_y) * inv_cell).clamp(0, max_cy_i) as usize;
+                let cz = fast_floor_i32((pz - min_z) * inv_cell).clamp(0, max_cz_i) as usize;
+                let slot = cz * stride_z + cy * ncx + cx;
+                let start = usize::from(cell_offsets[slot]);
+                let end = usize::from(cell_offsets[slot + 1]);
+                if start == end {
+                    continue;
+                }
+                let pt_idx = base + rem_i;
+                for &qk_u8 in &query_list[start..end] {
+                    let k = usize::from(qk_u8);
+                    let [qx, qy, qz] = q_pts[k];
+                    let dx = px - qx;
+                    let dy = py - qy;
+                    let dz = pz - qz;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > 1e-12 {
+                        best_d2[k] = best_d2[k].min(d2);
+                    } else if pt_idx != q_origin_idx[k] {
+                        saw_dup[k] = 1;
+                    }
+                }
+            }
+        } else {
+            for (pt_idx, &[px, py, pz]) in points.iter().enumerate() {
+                if !pt_finite([px, py, pz]) {
+                    continue;
+                }
+                let cx = fast_floor_i32((px - min_x) * inv_cell).clamp(0, max_cx_i) as usize;
+                let cy = fast_floor_i32((py - min_y) * inv_cell).clamp(0, max_cy_i) as usize;
+                let cz = fast_floor_i32((pz - min_z) * inv_cell).clamp(0, max_cz_i) as usize;
+                let slot = cz * stride_z + cy * ncx + cx;
+                let start = usize::from(cell_offsets[slot]);
+                let end = usize::from(cell_offsets[slot + 1]);
+                if start == end {
+                    continue;
+                }
+                for &qk_u8 in &query_list[start..end] {
+                    let k = usize::from(qk_u8);
+                    let [qx, qy, qz] = q_pts[k];
+                    let dx = px - qx;
+                    let dy = py - qy;
+                    let dz = pz - qz;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > 1e-12 {
+                        best_d2[k] = best_d2[k].min(d2);
+                    } else if pt_idx != q_origin_idx[k] {
+                        saw_dup[k] = 1;
+                    }
+                }
+            }
+        }
+
+        // Exact ring-1 certification: every query whose nearest neighbor is not certified
+        // within its 3x3x3 cell box gets resolved in a single exact linear pass.
+        let face_eps = (1e-4 * cell).max(4.0 * f32::EPSILON * max_abs_coord);
+        let mut uncertified = [0usize; LARGE_CLOUD_QUERIES];
+        let mut n_uncert = 0usize;
+        for k in 0..n_queries {
+            let cx = usize::from(q_coords[k][0]);
+            let cy = usize::from(q_coords[k][1]);
+            let cz = usize::from(q_coords[k][2]);
+            let has_ring2 = cx >= 2
+                || cx + 2 <= max_cx
+                || cy >= 2
+                || cy + 2 <= max_cy
+                || cz >= 2
+                || cz + 2 <= max_cz;
+            if !has_ring2 {
+                continue;
+            }
+            let [qx, qy, qz] = q_pts[k];
+            let cell_x0 = min_x + (cx as f32) * cell;
+            let cell_y0 = min_y + (cy as f32) * cell;
+            let cell_z0 = min_z + (cz as f32) * cell;
+            let dx_lo = (qx - cell_x0 - face_eps).max(0.0);
+            let dx_hi = ((cell_x0 + cell) - qx - face_eps).max(0.0);
+            let dy_lo = (qy - cell_y0 - face_eps).max(0.0);
+            let dy_hi = ((cell_y0 + cell) - qy - face_eps).max(0.0);
+            let dz_lo = (qz - cell_z0 - face_eps).max(0.0);
+            let dz_hi = ((cell_z0 + cell) - qz - face_eps).max(0.0);
+            let min_face_d = dx_lo.min(dx_hi).min(dy_lo).min(dy_hi).min(dz_lo).min(dz_hi);
+            let ring1_lb = (min_face_d + cell - 2.0 * face_eps).max(0.0);
+            if !best_d2[k].is_finite() || best_d2[k] > ring1_lb * ring1_lb {
+                uncertified[n_uncert] = k;
+                n_uncert += 1;
+            }
+        }
+
+        if n_uncert > 0 {
+            for (pt_idx, &[px, py, pz]) in points.iter().enumerate() {
+                if !all_finite && !pt_finite([px, py, pz]) {
+                    continue;
+                }
+                for &k in &uncertified[..n_uncert] {
+                    let [qx, qy, qz] = q_pts[k];
+                    let dx = px - qx;
+                    let dy = py - qy;
+                    let dz = pz - qz;
+                    let d2 = dx * dx + dy * dy + dz * dz;
+                    if d2 > 1e-12 {
+                        best_d2[k] = best_d2[k].min(d2);
+                    } else if pt_idx != q_origin_idx[k] {
+                        saw_dup[k] = 1;
+                    }
+                }
+            }
+        }
+
+        let mut sum_dist = 0.0f64;
+        for k in 0..n_queries {
+            let d2 = best_d2[k];
+            if d2.is_finite() {
+                sum_dist += f64::from(sqrt_f32(d2));
+            } else if saw_dup[k] != 0 {
+                sum_dist += f64::from(MIN_ADAPTIVE_VOXEL_M);
+            } else {
+                sum_dist += f64::from(MAX_ADAPTIVE_VOXEL_M);
+            }
+        }
+
+        return ((sum_dist / (n_queries as f64)) as f32)
+            .clamp(MIN_ADAPTIVE_VOXEL_M, MAX_ADAPTIVE_VOXEL_M);
+    }
+
+    // Fast Path B (small clouds `<= 1,024` pts): compact heap-backed dense 3D CSR (`<= 16,384` cells)
+    // with single in-place `offsets: Vec<u32>`, backward-fill scatter into `sorted_idx: Vec<u32>`,
+    // immediate 6-face cell-wall early exit, and axis-bounded ring-1 / ring-2 neighbor scans.
     if let (Some((ncx, ncy, ncz, dense_len)), true) =
         (dense_dims, points.len() <= u32::MAX as usize)
     {

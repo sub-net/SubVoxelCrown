@@ -392,11 +392,8 @@ impl BinaryRansEncoder {
         words_rev: &mut Vec<u16>,
     ) -> Result<(), Error> {
         const RECIP_4088: u64 = (1u64 << 44).div_ceil(4088);
-        // Max `x` before 8 consecutive `(bit=0, freq=4088)` steps that guarantees `x < (4088 << 20)`
-        // at every step: `(4088 << 20) / (4096/4088)^8 ≈ 4_220_077_619`.
-        const SAFE_8_4088: u32 = 4_220_000_000;
-        // Max `x` before 4 consecutive `(bit=0, freq=4088)` steps:
-        // `(4088 << 20) / (4096/4088)^4 ≈ 4_253_186_207`.
+        // Max `x` before 4 consecutive `(bit=0, freq=4088)` steps that guarantees `x < (4088 << 20)`
+        // at every step: `(4088 << 20) / (4096/4088)^4 ≈ 4_253_186_207`.
         const SAFE_4_4088: u32 = 4_250_000_000;
 
         let mut state = *x;
@@ -405,9 +402,9 @@ impl BinaryRansEncoder {
         let mut chunks = self.ops.rchunks_exact(64);
         for chunk in chunks.by_ref() {
             let mut wlen = 0usize;
-            for sub8 in chunk.rchunks_exact(8) {
-                let arr8: &[u16; 8] = sub8.try_into().unwrap();
-                if *arr8 == [4088u16; 8] && state < SAFE_8_4088 {
+            for sub in chunk.rchunks_exact(4) {
+                let arr4: &[u16; 4] = sub.try_into().unwrap();
+                if *arr4 == [4088u16; 4] && state < SAFE_4_4088 {
                     let q0 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
                     state += q0 << 3;
                     let q1 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
@@ -416,42 +413,20 @@ impl BinaryRansEncoder {
                     state += q2 << 3;
                     let q3 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
                     state += q3 << 3;
-                    let q4 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                    state += q4 << 3;
-                    let q5 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                    state += q5 << 3;
-                    let q6 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                    state += q6 << 3;
-                    let q7 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                    state += q7 << 3;
                     continue;
                 }
-                for sub in arr8.rchunks_exact(4) {
-                    let arr4: &[u16; 4] = sub.try_into().unwrap();
-                    if *arr4 == [4088u16; 4] && state < SAFE_4_4088 {
-                        let q0 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                        state += q0 << 3;
-                        let q1 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                        state += q1 << 3;
-                        let q2 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                        state += q2 << 3;
-                        let q3 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
-                        state += q3 << 3;
-                        continue;
+                for &op in arr4.iter().rev() {
+                    let freq = u32::from(op & 0x0FFF);
+                    let recip = RECIP_U64[freq as usize];
+                    let comp = PROB_SCALE - freq;
+                    let start = if (op & 0x1000) != 0 { comp } else { 0 };
+                    if state >= (freq << (32 - PROB_BITS)) {
+                        wbuf[wlen & 63] = state as u16;
+                        wlen += 1;
+                        state >>= 16;
                     }
-                    for &op in sub.iter().rev() {
-                        let freq = u32::from(op & 0x0FFF);
-                        let recip = RECIP_U64[freq as usize];
-                        let comp = PROB_SCALE - freq;
-                        let start = if (op & 0x1000) != 0 { comp } else { 0 };
-                        if state >= (freq << (32 - PROB_BITS)) {
-                            wbuf[wlen & 63] = state as u16;
-                            wlen += 1;
-                            state >>= 16;
-                        }
-                        let q = ((u64::from(state) * recip) >> 44) as u32;
-                        state = (state + start) + q * comp;
-                    }
+                    let q = ((u64::from(state) * recip) >> 44) as u32;
+                    state = (state + start) + q * comp;
                 }
             }
             if wlen != 0 {
@@ -465,7 +440,6 @@ impl BinaryRansEncoder {
             let mut wlen = 0usize;
             for &op in chunks.remainder().iter().rev() {
                 let freq = u32::from(op & 0x0FFF);
-                let recip = RECIP_U64[freq as usize];
                 let comp = PROB_SCALE - freq;
                 let start = if (op & 0x1000) != 0 { comp } else { 0 };
                 if state >= (freq << (32 - PROB_BITS)) {
@@ -473,7 +447,7 @@ impl BinaryRansEncoder {
                     wlen += 1;
                     state >>= 16;
                 }
-                let q = ((u64::from(state) * recip) >> 44) as u32;
+                let q = rans_div(state, freq);
                 state = (state + start) + q * comp;
             }
             if wlen != 0 {
