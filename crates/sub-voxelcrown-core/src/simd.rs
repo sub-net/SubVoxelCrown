@@ -634,7 +634,7 @@ pub(crate) fn scan_range_nearest_pair(
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        if n >= 4 {
+        if n >= 8 {
             wasm::scan_range_nearest_pair_wasm(
                 qx,
                 qy,
@@ -815,7 +815,7 @@ pub(crate) fn scan_cell_top12_full(
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        if n >= 4 {
+        if n >= 8 {
             wasm::scan_cell_top12_full_wasm(
                 qx,
                 qy,

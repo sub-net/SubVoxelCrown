@@ -19,40 +19,44 @@ use crate::math::{exp_f64, sin_cos_f32, sqrt_f32};
 
 /// Load the brick slot at `lut_idx` when the occupancy bit is set.
 ///
-/// With `simd`, the caller must guarantee `lut_idx < lut.slots.len()` and
-/// `lut.occ_bits.len() == lut.slots.len().div_ceil(64)`. Without `simd`, the
-/// crate forbids `unsafe`, so this path uses checked indexing.
+/// # Safety
+///
+/// `lut_idx` must be `< lut.slots.len()`, and `lut.occ_bits.len()` must equal
+/// `lut.slots.len().div_ceil(64)`.
+#[cfg(feature = "simd")]
+#[inline(always)]
+unsafe fn dense_occupied_slot(lut: &DenseLutRef<'_>, lut_idx: usize) -> Option<u32> {
+    debug_assert!(lut_idx < lut.slots.len());
+    debug_assert!(lut_idx >> 6 < lut.occ_bits.len());
+    // SAFETY: caller guarantees `lut_idx` is in range for `slots` and `occ_bits`.
+    let occ_word = unsafe { *lut.occ_bits.get_unchecked(lut_idx >> 6) };
+    if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
+        return None;
+    }
+    // SAFETY: caller guarantees `lut_idx < lut.slots.len()`.
+    let slot = unsafe { *lut.slots.get_unchecked(lut_idx) };
+    if slot == DenseLutRef::EMPTY {
+        None
+    } else {
+        Some(slot)
+    }
+}
+
+/// Load the brick slot at `lut_idx` when the occupancy bit is set.
+///
+/// Without `simd`, the crate forbids `unsafe`, so this path uses checked indexing.
+#[cfg(not(feature = "simd"))]
 #[inline(always)]
 fn dense_occupied_slot(lut: &DenseLutRef<'_>, lut_idx: usize) -> Option<u32> {
-    #[cfg(feature = "simd")]
-    {
-        debug_assert!(lut_idx < lut.slots.len());
-        debug_assert!(lut_idx >> 6 < lut.occ_bits.len());
-        // SAFETY: caller guarantees `lut_idx` is in range for `slots` and `occ_bits`.
-        let occ_word = unsafe { *lut.occ_bits.get_unchecked(lut_idx >> 6) };
-        if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
-            return None;
-        }
-        // SAFETY: caller guarantees `lut_idx < lut.slots.len()`.
-        let slot = unsafe { *lut.slots.get_unchecked(lut_idx) };
-        if slot == DenseLutRef::EMPTY {
-            None
-        } else {
-            Some(slot)
-        }
+    let occ_word = *lut.occ_bits.get(lut_idx >> 6)?;
+    if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
+        return None;
     }
-    #[cfg(not(feature = "simd"))]
-    {
-        let occ_word = *lut.occ_bits.get(lut_idx >> 6)?;
-        if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
-            return None;
-        }
-        let slot = *lut.slots.get(lut_idx)?;
-        if slot == DenseLutRef::EMPTY {
-            None
-        } else {
-            Some(slot)
-        }
+    let slot = *lut.slots.get(lut_idx)?;
+    if slot == DenseLutRef::EMPTY {
+        None
+    } else {
+        Some(slot)
     }
 }
 
@@ -673,7 +677,11 @@ fn raycast_dda_dense(
         // SAFETY: `rx < nx`, `ry < ny`, `rz < nz`, so
         // `lut_idx = ((rz * ny) + ry) * nx + rx` is `< nx * ny * nz == slots.len()`.
         // `occ_bits` holds `slots.len().div_ceil(64)` words.
-        if let Some(slot) = dense_occupied_slot(lut, lut_idx) {
+        #[cfg(feature = "simd")]
+        let occupied = unsafe { dense_occupied_slot(lut, lut_idx) };
+        #[cfg(not(feature = "simd"))]
+        let occupied = dense_occupied_slot(lut, lut_idx);
+        if let Some(slot) = occupied {
             if let Some(brick) = bricks.get(slot as usize) {
                 let bx = min_bx + rx as i32;
                 let by = min_by + ry as i32;
@@ -1674,7 +1682,11 @@ fn raycast_any_hit_dense_upward(
 
     loop {
         // SAFETY: `rx < nx`, `ry < ny`, `rz < nz`, so `lut_idx` is in range for the dense LUT.
-        if let Some(slot) = dense_occupied_slot(lut, lut_idx) {
+        #[cfg(feature = "simd")]
+        let occupied = unsafe { dense_occupied_slot(lut, lut_idx) };
+        #[cfg(not(feature = "simd"))]
+        let occupied = dense_occupied_slot(lut, lut_idx);
+        if let Some(slot) = occupied {
             if let Some(brick) = bricks.get(slot as usize) {
                 if traverse_brick_any_hit_upward(
                     brick,

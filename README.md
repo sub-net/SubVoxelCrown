@@ -24,7 +24,7 @@
 |---|---|---|---|---|
 | *(none / default)* | Yes | Yes (`alloc`) | `forbid` | Pure safe scalar engine across all algorithms and sequential batch helpers. |
 | `std` | No | No | `forbid` | Standard library support, `std::error::Error`, and runtime CPU feature detection when combined with `simd`. |
-| `simd` | No | Yes | Scoped to `simd.rs` (`deny(unsafe_op_in_unsafe_fn)`) | Bit-exact SIMD acceleration for bounds, 8-point voxel quantization, and SoA nearest-neighbor scans: runtime AVX2 (`x86_64` with `std`) / compile-time AVX2 / SSE4.1 / SSE2 (`x86_64`), NEON (`aarch64`), `simd128` (`wasm32`), with scalar fallback. Inspect active backend via `simd_backend_name()`. |
+| `simd` | No | Yes | Scoped to `simd.rs`, `crc.rs`, and `dda.rs` (`deny(unsafe_op_in_unsafe_fn)`) | Bit-exact SIMD acceleration for bounds, 8-point voxel quantization, and SoA nearest-neighbor scans: runtime AVX2 (`x86_64` with `std`) / compile-time AVX2 / SSE4.1 / SSE2 (`x86_64`), NEON (`aarch64`), `simd128` (`wasm32`), with scalar fallback. Inspect active backend via `simd_backend_name()`. |
 | `parallel` | No | No (`std`) | `forbid` (unless `simd`) | Deterministic `rayon` multi-core execution for `voxelize_batch`, `compute_metrics_batch`, `raycast_batch`, `compute_svf_batch`, and `align_gicp_batch`. |
 
 ## Coordinate System & Sparse `8×8×8` Brick Layout

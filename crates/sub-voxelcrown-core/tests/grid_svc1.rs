@@ -23,6 +23,9 @@ fn crc32c_known_check_vector() {
     }
     let crc_a = crc32c(&long);
     let crc_b = crc32c(&long[..44]);
+    // Castagnoli CRC32C of the 1024-byte pattern `b[i] = i * 37 + 11`.
+    assert_eq!(crc_a, 0x43A5_56B3);
+    assert_eq!(crc_b, 0x55D4_1D8C);
     assert_ne!(crc_a, crc_b);
     assert_eq!(crc32c(&long), crc_a);
 }

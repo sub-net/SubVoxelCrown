@@ -1,7 +1,7 @@
 //! CRC32C (Castagnoli, reflected polynomial `0x82F63B78`).
 //!
 //! Portable slice-by-8 is the baseline. When `simd` is enabled:
-//! - `x86_64`: SSE4.2 `crc32` with optional PCLMULQDQ folding (never VPCLMULQDQ)
+//! - `x86_64`: SSE4.2 `crc32` (`crc32c_sse42`)
 //! - `aarch64`: CRC32C instructions (`crc` target feature)
 //!
 //! Soft-float `x86_64-unknown-none` stays on the safe slice-by-8 path.
@@ -124,31 +124,10 @@ fn has_sse42() -> bool {
 
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
-fn has_pclmulqdq() -> bool {
-    #[cfg(target_feature = "pclmulqdq")]
-    {
-        true
-    }
-    #[cfg(all(not(target_feature = "pclmulqdq"), feature = "std"))]
-    {
-        std::is_x86_feature_detected!("pclmulqdq")
-    }
-    #[cfg(all(not(target_feature = "pclmulqdq"), not(feature = "std")))]
-    {
-        false
-    }
-}
-
-#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
-#[inline]
 fn x86_crc32c(data: &[u8]) -> Option<u32> {
-    // Soft-float `x86_64-unknown-none` has neither SSE4.2 nor PCLMUL.
+    // Soft-float `x86_64-unknown-none` has no SSE4.2.
     if !has_sse42() {
         return None;
-    }
-    if data.len() >= 256 && has_pclmulqdq() {
-        // SAFETY: `has_sse42()` and `has_pclmulqdq()` verified the required CPU features.
-        return Some(unsafe { x86::crc32c_pclmul(data) });
     }
     // SAFETY: `has_sse42()` verified SSE4.2 CRC32C support.
     Some(unsafe { x86::crc32c_sse42(data) })
@@ -188,85 +167,13 @@ mod x86 {
     #[target_feature(enable = "sse4.2")]
     pub(super) unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
-        let mut i = 0usize;
-        let n = data.len();
-        while i + 8 <= n {
-            let word = u64::from_le_bytes([
-                data[i],
-                data[i + 1],
-                data[i + 2],
-                data[i + 3],
-                data[i + 4],
-                data[i + 5],
-                data[i + 6],
-                data[i + 7],
-            ]);
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
             crc = _mm_crc32_u64(u64::from(crc), word) as u32;
-            i += 8;
         }
-        while i < n {
-            crc = _mm_crc32_u8(crc, data[i]);
-            i += 1;
-        }
-        !crc
-    }
-
-    /// Fold one 16-byte block into a 128-bit CRC32C state with PCLMULQDQ.
-    #[inline]
-    #[target_feature(enable = "pclmulqdq,sse4.2")]
-    unsafe fn fold16(state: __m128i, block: __m128i, k1: __m128i, k2: __m128i) -> __m128i {
-        let lo = _mm_clmulepi64_si128::<0x00>(state, k1);
-        let hi = _mm_clmulepi64_si128::<0x11>(state, k2);
-        _mm_xor_si128(_mm_xor_si128(lo, hi), block)
-    }
-
-    /// PCLMULQDQ CRC32C for buffers `>= 256` bytes. Uses SSE PCLMUL only (no VPCLMULQDQ).
-    ///
-    /// 16-byte fold: low half × `x^128`, high half × `x^64` (reflected Castagnoli).
-    /// The 128-bit state then reduces with SSE4.2 CRC32 starting from `0`.
-    #[target_feature(enable = "pclmulqdq,sse4.2")]
-    pub(super) unsafe fn crc32c_pclmul(data: &[u8]) -> u32 {
-        let n = data.len();
-        debug_assert!(n >= 16);
-
-        // `_mm_set_epi64x(hi, lo)`: lo = x^128, hi = x^64.
-        let k = _mm_set_epi64x(0x493c_7d27, 0xf20c_0dfeu32 as i64);
-
-        // SAFETY: `n >= 16`, so the first 16 bytes are readable.
-        let mut state = unsafe { _mm_loadu_si128(data.as_ptr().cast()) };
-        state = _mm_xor_si128(state, _mm_cvtsi32_si128(0xFFFF_FFFFu32 as i32));
-        let mut i = 16usize;
-
-        while i + 16 <= n {
-            // SAFETY: `i + 16 <= n`.
-            let block = unsafe { _mm_loadu_si128(data.as_ptr().add(i).cast()) };
-            state = unsafe { fold16(state, block, k, k) };
-            i += 16;
-        }
-
-        let mut folded = [0u8; 16];
-        // SAFETY: `folded` holds 16 bytes.
-        unsafe { _mm_storeu_si128(folded.as_mut_ptr().cast(), state) };
-
-        // Initial `0xFFFFFFFF` already entered the first block, so reduce from crc = 0.
-        let mut crc = 0u32;
-        crc = _mm_crc32_u64(
-            u64::from(crc),
-            u64::from_le_bytes([
-                folded[0], folded[1], folded[2], folded[3], folded[4], folded[5], folded[6],
-                folded[7],
-            ]),
-        ) as u32;
-        crc = _mm_crc32_u64(
-            u64::from(crc),
-            u64::from_le_bytes([
-                folded[8], folded[9], folded[10], folded[11], folded[12], folded[13], folded[14],
-                folded[15],
-            ]),
-        ) as u32;
-        while i < n {
-            crc = _mm_crc32_u8(crc, data[i]);
-            i += 1;
+        for &b in chunks.remainder() {
+            crc = _mm_crc32_u8(crc, b);
         }
         !crc
     }
@@ -279,30 +186,19 @@ mod aarch64 {
     #[target_feature(enable = "crc")]
     pub(super) unsafe fn crc32c_hw(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
-        let mut i = 0usize;
-        let n = data.len();
-        while i + 8 <= n {
-            let word = u64::from_le_bytes([
-                data[i],
-                data[i + 1],
-                data[i + 2],
-                data[i + 3],
-                data[i + 4],
-                data[i + 5],
-                data[i + 6],
-                data[i + 7],
-            ]);
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
             crc = __crc32cd(crc, word);
-            i += 8;
         }
-        while i + 4 <= n {
-            let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        let rem = chunks.remainder();
+        let mut tail = rem.chunks_exact(4);
+        for chunk in &mut tail {
+            let word = u32::from_le_bytes(chunk.try_into().unwrap());
             crc = __crc32cw(crc, word);
-            i += 4;
         }
-        while i < n {
-            crc = __crc32cb(crc, data[i]);
-            i += 1;
+        for &b in tail.remainder() {
+            crc = __crc32cb(crc, b);
         }
         !crc
     }
