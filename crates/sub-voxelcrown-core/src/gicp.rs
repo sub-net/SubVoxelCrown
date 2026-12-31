@@ -9,7 +9,7 @@ use core::f64::consts::TAU;
 
 use crate::error::Error;
 use crate::math::{atan2_f64, cbrt_f32, floor_f64, sin_cos_f64, sqrt_f32, sqrt_f64};
-use crate::simd::{dist_sq_soa, min_dist_sq_soa};
+use crate::simd::{dist_sq_soa, min_dist_sq_soa, scan_cell_top12_full, scan_range_nearest_pair};
 
 /// Default lower offset above ground plane for stem band isolation (metres).
 pub const DEFAULT_TRUNK_Z_MIN_OFFSET_M: f32 = 0.15;
@@ -2610,6 +2610,11 @@ impl SpatialGrid3 {
             return;
         }
 
+        if xs.len() >= 4 {
+            scan_range_nearest_pair(qx, qy, qz, xs, ys, zs, s, best_pos, best_d2, second_d2);
+            return;
+        }
+
         let mut sd2 = *second_d2;
         let s_u32 = s as u32;
         let e_u32 = e as u32;
@@ -3607,6 +3612,24 @@ impl SpatialGrid3 {
             }
         }
 
+        let rem = len - off;
+        if rem >= 4 {
+            scan_cell_top12_full(
+                qx,
+                qy,
+                qz,
+                &xs[off..len],
+                &ys[off..len],
+                &zs[off..len],
+                start + off,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
+            return;
+        }
+
         let mut w = *worst_d2;
         let mut ws = *worst_slot;
         while off < len {
@@ -4311,7 +4334,7 @@ fn fast_cardano_cos_min_f32(r: f32) -> f32 {
 /// Branchless 4-way parallel argmax over 12 squared distances (critical-path depth = 4,
 /// zero branch mispredicts, zero heap swaps).
 #[inline(always)]
-fn find_max_slot_12(d: &[f32; 12]) -> (f32, usize) {
+pub(crate) fn find_max_slot_12(d: &[f32; 12]) -> (f32, usize) {
     let (v0, i0) = if d[1] > d[0] { (d[1], 1) } else { (d[0], 0) };
     let (v0, i0) = if d[2] > v0 { (d[2], 2) } else { (v0, i0) };
 

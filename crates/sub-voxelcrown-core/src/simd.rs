@@ -550,6 +550,262 @@ pub(crate) fn dist_sq_soa(
     }
 }
 
+/// Mask-pruned bit-exact SoA 1-NN + 2nd-NN squared-distance cell scan.
+///
+/// Updates `(best_pos, best_d2, second_d2)` in exact ascending index order for points
+/// `(xs[off], ys[off], zs[off])` with global index `(start + off) as u32`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_range_nearest_pair(
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    start: usize,
+    best_pos: &mut u32,
+    best_d2: &mut f32,
+    second_d2: &mut f32,
+) {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        if n >= 8 && has_avx2() {
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe {
+                x86::scan_range_nearest_pair_avx2(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    best_pos,
+                    best_d2,
+                    second_d2,
+                );
+            }
+            return;
+        }
+        if n >= 4 {
+            // SAFETY: `target_feature = "sse2"` is enabled at compile time.
+            unsafe {
+                x86::scan_range_nearest_pair_sse2(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    best_pos,
+                    best_d2,
+                    second_d2,
+                );
+            }
+            return;
+        }
+    }
+    scan_range_nearest_pair_scalar(
+        qx,
+        qy,
+        qz,
+        &xs[..n],
+        &ys[..n],
+        &zs[..n],
+        start,
+        best_pos,
+        best_d2,
+        second_d2,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_range_nearest_pair_scalar(
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    start: usize,
+    best_pos: &mut u32,
+    best_d2: &mut f32,
+    second_d2: &mut f32,
+) {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    let xs = &xs[..n];
+    let ys = &ys[..n];
+    let zs = &zs[..n];
+    let mut bd2 = *best_d2;
+    let mut sd2 = *second_d2;
+    let mut bp = *best_pos;
+    let s_u32 = start as u32;
+    let e_u32 = (start + n) as u32;
+    if bp < s_u32 || bp >= e_u32 {
+        for off in 0..n {
+            let dx = xs[off] - qx;
+            let dy = ys[off] - qy;
+            let dz = zs[off] - qz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < sd2 {
+                if d2 < bd2 {
+                    sd2 = bd2;
+                    bd2 = d2;
+                    bp = s_u32 + (off as u32);
+                } else {
+                    sd2 = d2;
+                }
+            }
+        }
+    } else {
+        for off in 0..n {
+            let dx = xs[off] - qx;
+            let dy = ys[off] - qy;
+            let dz = zs[off] - qz;
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < sd2 {
+                let idx = s_u32 + (off as u32);
+                if d2 < bd2 {
+                    if bp != idx {
+                        sd2 = bd2;
+                        bp = idx;
+                    }
+                    bd2 = d2;
+                } else if idx != bp {
+                    sd2 = d2;
+                }
+            }
+        }
+    }
+    *best_d2 = bd2;
+    *second_d2 = sd2;
+    *best_pos = bp;
+}
+
+/// Mask-pruned bit-exact SoA top-12 cell scan once all 12 slots are populated.
+///
+/// Updates `(worst_d2, worst_slot, idxs, dists)` in exact ascending index order.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_cell_top12_full(
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    start: usize,
+    worst_d2: &mut f32,
+    worst_slot: &mut usize,
+    idxs: &mut [u32; 12],
+    dists: &mut [f32; 12],
+) {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    if n == 0 {
+        return;
+    }
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        if n >= 8 && has_avx2() {
+            // SAFETY: `has_avx2()` verified AVX2 support.
+            unsafe {
+                x86::scan_cell_top12_full_avx2(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    worst_d2,
+                    worst_slot,
+                    idxs,
+                    dists,
+                );
+            }
+            return;
+        }
+        if n >= 4 {
+            // SAFETY: `target_feature = "sse2"` is enabled at compile time.
+            unsafe {
+                x86::scan_cell_top12_full_sse2(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    worst_d2,
+                    worst_slot,
+                    idxs,
+                    dists,
+                );
+            }
+            return;
+        }
+    }
+    scan_cell_top12_full_scalar(
+        qx,
+        qy,
+        qz,
+        &xs[..n],
+        &ys[..n],
+        &zs[..n],
+        start,
+        worst_d2,
+        worst_slot,
+        idxs,
+        dists,
+    );
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_cell_top12_full_scalar(
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    xs: &[f32],
+    ys: &[f32],
+    zs: &[f32],
+    start: usize,
+    worst_d2: &mut f32,
+    worst_slot: &mut usize,
+    idxs: &mut [u32; 12],
+    dists: &mut [f32; 12],
+) {
+    let n = xs.len().min(ys.len()).min(zs.len());
+    let xs = &xs[..n];
+    let ys = &ys[..n];
+    let zs = &zs[..n];
+    let s_u32 = start as u32;
+    let mut w = *worst_d2;
+    let mut ws = *worst_slot;
+    for off in 0..n {
+        let dx = xs[off] - qx;
+        let dy = ys[off] - qy;
+        let dz = zs[off] - qz;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2 < w {
+            dists[ws] = d2;
+            idxs[ws] = s_u32 + (off as u32);
+            let (nw, nws) = crate::gicp::find_max_slot_12(dists);
+            w = nw;
+            ws = nws;
+        }
+    }
+    *worst_d2 = w;
+    *worst_slot = ws;
+}
+
 /// Whole-slice bit-exact `f64` non-negative voxel scatter into a power-of-two
 /// small dense brick array (`dense.len()` must be a non-zero power of two).
 #[inline]
@@ -1507,6 +1763,364 @@ mod x86 {
             let dy = ys[tail] - qy;
             let dz = zs[tail] - qz;
             out_d2[tail] = dx * dx + dy * dy + dz * dz;
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_range_nearest_pair_avx2(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        best_pos: &mut u32,
+        best_d2: &mut f32,
+        second_d2: &mut f32,
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let vqx = _mm256_set1_ps(qx);
+        let vqy = _mm256_set1_ps(qy);
+        let vqz = _mm256_set1_ps(qz);
+
+        let mut bd2 = *best_d2;
+        let mut sd2 = *second_d2;
+        let mut bp = *best_pos;
+        let mut vsd2 = _mm256_set1_ps(sd2);
+        let mut lanes = [0.0f32; 8];
+        let s_u32 = start as u32;
+
+        let mut off = 0usize;
+        while off + 8 <= n {
+            // SAFETY: `off + 8 <= n <= xs/ys/zs.len()`.
+            let (vx, vy, vz) = unsafe {
+                (
+                    _mm256_loadu_ps(xp.add(off)),
+                    _mm256_loadu_ps(yp.add(off)),
+                    _mm256_loadu_ps(zp.add(off)),
+                )
+            };
+            let dx = _mm256_sub_ps(vx, vqx);
+            let dy = _mm256_sub_ps(vy, vqy);
+            let dz = _mm256_sub_ps(vz, vqz);
+            let d2 = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                _mm256_mul_ps(dz, dz),
+            );
+            let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, vsd2)) as u32;
+            if mask != 0 {
+                // SAFETY: `lanes` holds 8 `f32`s.
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), d2) };
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let d = lanes[lane];
+                    if d < sd2 {
+                        let idx = s_u32 + ((off + lane) as u32);
+                        if d < bd2 {
+                            if bp != idx {
+                                sd2 = bd2;
+                                bp = idx;
+                            }
+                            bd2 = d;
+                        } else if idx != bp {
+                            sd2 = d;
+                        }
+                    }
+                }
+                vsd2 = _mm256_set1_ps(sd2);
+            }
+            off += 8;
+        }
+
+        *best_d2 = bd2;
+        *second_d2 = sd2;
+        *best_pos = bp;
+        if off < n {
+            super::scan_range_nearest_pair_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                best_pos,
+                best_d2,
+                second_d2,
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_range_nearest_pair_sse2(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        best_pos: &mut u32,
+        best_d2: &mut f32,
+        second_d2: &mut f32,
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let vqx = _mm_set1_ps(qx);
+        let vqy = _mm_set1_ps(qy);
+        let vqz = _mm_set1_ps(qz);
+
+        let mut bd2 = *best_d2;
+        let mut sd2 = *second_d2;
+        let mut bp = *best_pos;
+        let mut vsd2 = _mm_set1_ps(sd2);
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let (vx, vy, vz) = unsafe {
+                (
+                    _mm_loadu_ps(xp.add(off)),
+                    _mm_loadu_ps(yp.add(off)),
+                    _mm_loadu_ps(zp.add(off)),
+                )
+            };
+            let dx = _mm_sub_ps(vx, vqx);
+            let dy = _mm_sub_ps(vy, vqy);
+            let dz = _mm_sub_ps(vz, vqz);
+            let d2 = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                _mm_mul_ps(dz, dz),
+            );
+            let mut mask = _mm_movemask_ps(_mm_cmplt_ps(d2, vsd2)) as u32;
+            if mask != 0 {
+                // SAFETY: `lanes` holds 4 `f32`s.
+                unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), d2) };
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let d = lanes[lane];
+                    if d < sd2 {
+                        let idx = s_u32 + ((off + lane) as u32);
+                        if d < bd2 {
+                            if bp != idx {
+                                sd2 = bd2;
+                                bp = idx;
+                            }
+                            bd2 = d;
+                        } else if idx != bp {
+                            sd2 = d;
+                        }
+                    }
+                }
+                vsd2 = _mm_set1_ps(sd2);
+            }
+            off += 4;
+        }
+
+        *best_d2 = bd2;
+        *second_d2 = sd2;
+        *best_pos = bp;
+        if off < n {
+            super::scan_range_nearest_pair_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                best_pos,
+                best_d2,
+                second_d2,
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_cell_top12_full_avx2(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        worst_d2: &mut f32,
+        worst_slot: &mut usize,
+        idxs: &mut [u32; 12],
+        dists: &mut [f32; 12],
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let vqx = _mm256_set1_ps(qx);
+        let vqy = _mm256_set1_ps(qy);
+        let vqz = _mm256_set1_ps(qz);
+
+        let mut w = *worst_d2;
+        let mut ws = *worst_slot;
+        let mut vw = _mm256_set1_ps(w);
+        let mut lanes = [0.0f32; 8];
+        let s_u32 = start as u32;
+
+        let mut off = 0usize;
+        while off + 8 <= n {
+            // SAFETY: `off + 8 <= n <= xs/ys/zs.len()`.
+            let (vx, vy, vz) = unsafe {
+                (
+                    _mm256_loadu_ps(xp.add(off)),
+                    _mm256_loadu_ps(yp.add(off)),
+                    _mm256_loadu_ps(zp.add(off)),
+                )
+            };
+            let dx = _mm256_sub_ps(vx, vqx);
+            let dy = _mm256_sub_ps(vy, vqy);
+            let dz = _mm256_sub_ps(vz, vqz);
+            let d2 = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
+                _mm256_mul_ps(dz, dz),
+            );
+            let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, vw)) as u32;
+            if mask != 0 {
+                // SAFETY: `lanes` holds 8 `f32`s.
+                unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), d2) };
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let d = lanes[lane];
+                    if d < w {
+                        dists[ws] = d;
+                        idxs[ws] = s_u32 + ((off + lane) as u32);
+                        let (nw, nws) = crate::gicp::find_max_slot_12(dists);
+                        w = nw;
+                        ws = nws;
+                    }
+                }
+                vw = _mm256_set1_ps(w);
+            }
+            off += 8;
+        }
+
+        *worst_d2 = w;
+        *worst_slot = ws;
+        if off < n {
+            super::scan_cell_top12_full_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_cell_top12_full_sse2(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        worst_d2: &mut f32,
+        worst_slot: &mut usize,
+        idxs: &mut [u32; 12],
+        dists: &mut [f32; 12],
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let vqx = _mm_set1_ps(qx);
+        let vqy = _mm_set1_ps(qy);
+        let vqz = _mm_set1_ps(qz);
+
+        let mut w = *worst_d2;
+        let mut ws = *worst_slot;
+        let mut vw = _mm_set1_ps(w);
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let (vx, vy, vz) = unsafe {
+                (
+                    _mm_loadu_ps(xp.add(off)),
+                    _mm_loadu_ps(yp.add(off)),
+                    _mm_loadu_ps(zp.add(off)),
+                )
+            };
+            let dx = _mm_sub_ps(vx, vqx);
+            let dy = _mm_sub_ps(vy, vqy);
+            let dz = _mm_sub_ps(vz, vqz);
+            let d2 = _mm_add_ps(
+                _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
+                _mm_mul_ps(dz, dz),
+            );
+            let mut mask = _mm_movemask_ps(_mm_cmplt_ps(d2, vw)) as u32;
+            if mask != 0 {
+                // SAFETY: `lanes` holds 4 `f32`s.
+                unsafe { _mm_storeu_ps(lanes.as_mut_ptr(), d2) };
+                while mask != 0 {
+                    let lane = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let d = lanes[lane];
+                    if d < w {
+                        dists[ws] = d;
+                        idxs[ws] = s_u32 + ((off + lane) as u32);
+                        let (nw, nws) = crate::gicp::find_max_slot_12(dists);
+                        w = nw;
+                        ws = nws;
+                    }
+                }
+                vw = _mm_set1_ps(w);
+            }
+            off += 4;
+        }
+
+        *worst_d2 = w;
+        *worst_slot = ws;
+        if off < n {
+            super::scan_cell_top12_full_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
         }
     }
 
@@ -2874,5 +3488,86 @@ mod tests {
         scatter_medium_dense_f64(&pts, origin, vs, 8, 64, &mut simd_med);
         scatter_medium_dense_f64_scalar(&pts, origin, vs, 8, 64, &mut scalar_med);
         assert_eq!(simd_med, scalar_med);
+    }
+
+    #[test]
+    fn scan_range_nearest_and_top12_bit_exact_parity() {
+        for n in [1, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17, 23, 31, 32, 37] {
+            let pts = gen_points(0x4000 + n as u64, n);
+            let xs: Vec<f32> = pts.iter().map(|p| p[0]).collect();
+            let ys: Vec<f32> = pts.iter().map(|p| p[1]).collect();
+            let zs: Vec<f32> = pts.iter().map(|p| p[2]).collect();
+            let (qx, qy, qz) = (0.35_f32, -1.1_f32, 2.25_f32);
+            let start = 100usize;
+
+            for (init_bp, init_bd2, init_sd2) in [
+                (u32::MAX, f32::INFINITY, f32::INFINITY),
+                ((start + n / 2) as u32, 1e-6_f32, 50.0_f32),
+            ] {
+                let (mut bp_s, mut bd_s, mut sd_s) = (init_bp, init_bd2, init_sd2);
+                let (mut bp_r, mut bd_r, mut sd_r) = (init_bp, init_bd2, init_sd2);
+                scan_range_nearest_pair(
+                    qx, qy, qz, &xs, &ys, &zs, start, &mut bp_s, &mut bd_s, &mut sd_s,
+                );
+                scan_range_nearest_pair_scalar(
+                    qx, qy, qz, &xs, &ys, &zs, start, &mut bp_r, &mut bd_r, &mut sd_r,
+                );
+                assert_eq!(bp_s, bp_r, "nearest bp mismatch n={n}");
+                assert_eq!(bd_s.to_bits(), bd_r.to_bits(), "nearest bd2 mismatch n={n}");
+                assert_eq!(sd_s.to_bits(), sd_r.to_bits(), "nearest sd2 mismatch n={n}");
+
+                #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+                {
+                    let (mut bp_e, mut bd_e, mut sd_e) = (init_bp, init_bd2, init_sd2);
+                    unsafe {
+                        x86::scan_range_nearest_pair_sse2(
+                            qx, qy, qz, &xs, &ys, &zs, start, &mut bp_e, &mut bd_e, &mut sd_e,
+                        );
+                    }
+                    assert_eq!(bp_e, bp_r);
+                    assert_eq!(bd_e.to_bits(), bd_r.to_bits());
+                    assert_eq!(sd_e.to_bits(), sd_r.to_bits());
+                }
+            }
+
+            // Seed 12-slot top-12 state with varied distances and test mask-pruned scan parity.
+            let seed_dists: [f32; 12] = [
+                18.0, 2.5, 42.0, 9.0, 14.0, 31.0, 6.0, 25.0, 11.5, 3.2, 29.0, 7.8,
+            ];
+            let seed_idxs: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            let (init_w, init_ws) = crate::gicp::find_max_slot_12(&seed_dists);
+
+            let (mut d_s, mut i_s, mut w_s, mut ws_s) = (seed_dists, seed_idxs, init_w, init_ws);
+            let (mut d_r, mut i_r, mut w_r, mut ws_r) = (seed_dists, seed_idxs, init_w, init_ws);
+            scan_cell_top12_full(
+                qx, qy, qz, &xs, &ys, &zs, start, &mut w_s, &mut ws_s, &mut i_s, &mut d_s,
+            );
+            scan_cell_top12_full_scalar(
+                qx, qy, qz, &xs, &ys, &zs, start, &mut w_r, &mut ws_r, &mut i_r, &mut d_r,
+            );
+            assert_eq!(ws_s, ws_r, "top12 ws mismatch n={n}");
+            assert_eq!(w_s.to_bits(), w_r.to_bits(), "top12 w mismatch n={n}");
+            assert_eq!(i_s, i_r, "top12 idxs mismatch n={n}");
+            for k in 0..12 {
+                assert_eq!(d_s[k].to_bits(), d_r[k].to_bits(), "top12 d[{k}] n={n}");
+            }
+
+            #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+            {
+                let (mut d_e, mut i_e, mut w_e, mut ws_e) =
+                    (seed_dists, seed_idxs, init_w, init_ws);
+                unsafe {
+                    x86::scan_cell_top12_full_sse2(
+                        qx, qy, qz, &xs, &ys, &zs, start, &mut w_e, &mut ws_e, &mut i_e, &mut d_e,
+                    );
+                }
+                assert_eq!(ws_e, ws_r);
+                assert_eq!(w_e.to_bits(), w_r.to_bits());
+                assert_eq!(i_e, i_r);
+                for k in 0..12 {
+                    assert_eq!(d_e[k].to_bits(), d_r[k].to_bits());
+                }
+            }
+        }
     }
 }

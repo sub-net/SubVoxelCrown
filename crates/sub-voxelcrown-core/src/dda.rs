@@ -980,6 +980,106 @@ pub fn raycast_dda(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn slab_aabb_packet4_fallback(
+    valid: [bool; 4],
+    rox: [f32; 4],
+    roy: [f32; 4],
+    roz: [f32; 4],
+    rdx: [f32; 4],
+    rdy: [f32; 4],
+    rdz: [f32; 4],
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+    max_t_vox: f32,
+    inv_dx: &mut [f32; 4],
+    inv_dy: &mut [f32; 4],
+    inv_dz: &mut [f32; 4],
+    sx: &mut [i32; 4],
+    sy: &mut [i32; 4],
+    sz: &mut [i32; 4],
+    t_enter: &mut [f32; 4],
+    t_exit: &mut [f32; 4],
+    enter_axis: &mut [i8; 4],
+) -> u8 {
+    let mut active_mask = 0u8;
+    for j in 0..4 {
+        if !valid[j] {
+            continue;
+        }
+        let (te, tx, axis, inv_d, st) = slab_aabb_3d(
+            [rox[j], roy[j], roz[j]],
+            [rdx[j], rdy[j], rdz[j]],
+            bmin,
+            bmax,
+            max_t_vox,
+        );
+        inv_dx[j] = inv_d[0];
+        inv_dy[j] = inv_d[1];
+        inv_dz[j] = inv_d[2];
+        sx[j] = st[0];
+        sy[j] = st[1];
+        sz[j] = st[2];
+        t_enter[j] = te;
+        t_exit[j] = tx;
+        enter_axis[j] = axis;
+        if te <= tx {
+            active_mask |= 1u8 << j;
+        }
+    }
+    active_mask
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn raycast_dda_packet4_hash(
+    grid: &SparseBrickGrid,
+    origins: [[f32; 3]; 4],
+    max_dist_m: f32,
+    rox: [f32; 4],
+    roy: [f32; 4],
+    roz: [f32; 4],
+    rdx: [f32; 4],
+    rdy: [f32; 4],
+    rdz: [f32; 4],
+    inv_dx: [f32; 4],
+    inv_dy: [f32; 4],
+    inv_dz: [f32; 4],
+    sx: [i32; 4],
+    sy: [i32; 4],
+    sz: [i32; 4],
+    t_enter: [f32; 4],
+    t_exit: [f32; 4],
+    enter_axis: [i8; 4],
+    min_b: [i32; 3],
+    max_b: [i32; 3],
+    mut active_mask: u8,
+) -> [Option<RayHit>; 4] {
+    let mut results = [None; 4];
+    while active_mask != 0 {
+        let j = active_mask.trailing_zeros() as usize;
+        active_mask &= active_mask - 1;
+        results[j] = raycast_dda_hash(
+            grid,
+            origins[j],
+            max_dist_m,
+            [rox[j], roy[j], roz[j]],
+            [rdx[j], rdy[j], rdz[j]],
+            [inv_dx[j], inv_dy[j], inv_dz[j]],
+            [sx[j], sy[j], sz[j]],
+            t_enter[j],
+            t_exit[j],
+            enter_axis[j],
+            min_b,
+            max_b,
+        );
+    }
+    results
+}
+
 /// 4-ray packet 3D bitmask DDA raycast returning results bit-exact with four calls
 /// to [`raycast_dda`].
 ///
@@ -1203,41 +1303,35 @@ pub fn raycast_dda_packet4(
             }
         }
     } else {
-        let bmin = [bmin_x, bmin_y, bmin_z];
-        let bmax = [bmax_x, bmax_y, bmax_z];
-        for j in 0..4 {
-            if !valid[j] {
-                continue;
-            }
-            let (te, tx, axis, inv_d, st) = slab_aabb_3d(
-                [rox[j], roy[j], roz[j]],
-                [rdx[j], rdy[j], rdz[j]],
-                bmin,
-                bmax,
-                max_t_vox,
-            );
-            inv_dx[j] = inv_d[0];
-            inv_dy[j] = inv_d[1];
-            inv_dz[j] = inv_d[2];
-            sx[j] = st[0];
-            sy[j] = st[1];
-            sz[j] = st[2];
-            t_enter[j] = te;
-            t_exit[j] = tx;
-            enter_axis[j] = axis;
-            if te <= tx {
-                active_mask |= 1u8 << j;
-            }
-        }
+        active_mask = slab_aabb_packet4_fallback(
+            valid,
+            rox,
+            roy,
+            roz,
+            rdx,
+            rdy,
+            rdz,
+            [bmin_x, bmin_y, bmin_z],
+            [bmax_x, bmax_y, bmax_z],
+            max_t_vox,
+            &mut inv_dx,
+            &mut inv_dy,
+            &mut inv_dz,
+            &mut sx,
+            &mut sy,
+            &mut sz,
+            &mut t_enter,
+            &mut t_exit,
+            &mut enter_axis,
+        );
     }
 
     if active_mask == 0 {
         return [None; 4];
     }
 
-    let mut results = [None; 4];
-
     if let Some(lut) = grid.dense_lut() {
+        let mut results = [None; 4];
         let bricks = grid.bricks();
         while active_mask != 0 {
             let j = active_mask.trailing_zeros() as usize;
@@ -1259,28 +1353,32 @@ pub fn raycast_dda_packet4(
                 enter_axis[j],
             );
         }
+        results
     } else {
-        while active_mask != 0 {
-            let j = active_mask.trailing_zeros() as usize;
-            active_mask &= active_mask - 1;
-            results[j] = raycast_dda_hash(
-                grid,
-                origins[j],
-                max_dist_m,
-                [rox[j], roy[j], roz[j]],
-                [rdx[j], rdy[j], rdz[j]],
-                [inv_dx[j], inv_dy[j], inv_dz[j]],
-                [sx[j], sy[j], sz[j]],
-                t_enter[j],
-                t_exit[j],
-                enter_axis[j],
-                min_b,
-                max_b,
-            );
-        }
+        raycast_dda_packet4_hash(
+            grid,
+            origins,
+            max_dist_m,
+            rox,
+            roy,
+            roz,
+            rdx,
+            rdy,
+            rdz,
+            inv_dx,
+            inv_dy,
+            inv_dz,
+            sx,
+            sy,
+            sz,
+            t_enter,
+            t_exit,
+            enter_axis,
+            min_b,
+            max_b,
+            active_mask,
+        )
     }
-
-    results
 }
 
 /// Fine brick any-hit test for SVF upward hemisphere rays (`rd[2] > 0`, `sz == 1`, `max_t_vox`
