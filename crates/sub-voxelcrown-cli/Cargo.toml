@@ -23,4 +23,4 @@ gpu = ["dep:sub-voxelcrown-wgpu"]
 
 [dependencies]
 sub-voxelcrown-core = { path = "../sub-voxelcrown-core", features = ["std"] }
-sub-voxelcrown-wgpu = { version = "0.3.0", path = "../sub-voxelcrown-wgpu", optional = true }
+sub-voxelcrown-wgpu = { version = "0.4.0", path = "../sub-voxelcrown-wgpu", optional = true }

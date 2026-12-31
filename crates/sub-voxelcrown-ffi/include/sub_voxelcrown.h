@@ -22,9 +22,9 @@ extern "C" {
 #endif
 
 #define SUB_VOXELCROWN_VERSION_MAJOR 0
-#define SUB_VOXELCROWN_VERSION_MINOR 3
+#define SUB_VOXELCROWN_VERSION_MINOR 4
 #define SUB_VOXELCROWN_VERSION_PATCH 0
-#define SUB_VOXELCROWN_VERSION_STRING "0.3.0"
+#define SUB_VOXELCROWN_VERSION_STRING "0.4.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_VOXELCROWN_OK 0
@@ -131,7 +131,7 @@ typedef struct SubSprayCell {
     bool shutoff;            /* True if empty canopy gap triggered shutoff */
 } SubSprayCell;
 
-/* Return the static NUL-terminated crate version string (e.g. "0.3.0"). */
+/* Return the static NUL-terminated crate version string (e.g. "0.4.0"). */
 const char *sub_voxelcrown_version(void);
 
 /*

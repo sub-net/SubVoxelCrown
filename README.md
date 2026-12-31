@@ -275,23 +275,35 @@ Validated by `cargo test --locked --workspace` and `sub-voxelcrown bench` in CI:
 | Brick memory / wire footprint | `64 B/brick` raw; `<= 25 B/brick` compressed `SVC1` on porous foliage | `SVC1` bit-packed/rANS codec |
 | WGSL GPU shader portability | 5/5 compute shaders pass `naga::valid::Capabilities::empty()` | `cargo test -p sub-voxelcrown-wgpu` |
 
-### Verified `v0.2.0` Release Benchmarks (`linux-amd64`, release build, AVX2 + `rayon`)
+### Verified `v0.4.0` Release Benchmarks (`linux-amd64`, `x86-64-v3` + PGO, AVX2 + `rayon`)
 
-Measured via `sub-voxelcrown bench --json` in CI on `linux-amd64`:
+Measured via `sub-voxelcrown bench` in CI on `linux-amd64` (`v0.4.0` built with `target-cpu=x86-64-v3` and profile-guided optimization):
 
-| Benchmark | `v0.1.0` | `v0.2.0` | Notes |
+| Benchmark | `v0.1.0` | `v0.2.0` | `v0.3.0` | `v0.4.0` (PGO+v3) | Notes |
+|---|---|---|---|---|---|
+| Voxelization + `EV` median (25k pts, 0.05 m) | `1.726 ms` | `0.438 ms` | `0.384 ms` | `0.368 ms` | `2,717 trees/s`; `0.261 ms` vox, `0.100 ms` metrics, `0.650–0.741 ms` adaptive voxel |
+| 3D DDA scalar (190 bricks) | `3.803 M rays/s` | `5.039 M rays/s` | `4.926 M rays/s` | `6.328 M rays/s` | Zero-allocation two-level bitmask DDA (up to `7.92 M rays/s` unloaded) |
+| 3D DDA 4-ray packet (`raycast_dda_packet4`) | — | `5.577 M rays/s` | `6.636 M rays/s` | `7.020 M rays/s` | Bit-exact hit parity (`75,270 / 75,270`) with scalar DDA |
+| Hemispherical SVF (`256` rays) | `0.0711 ms` | `0.0341 ms` | `0.0230 ms` | `0.0232 ms` | Fibonacci hemisphere |
+| Side-row spray penetration (`64` rays) | — | `0.0449 ms` | `0.0349 ms` | `0.0307 ms` | Beer-Lambert attenuation + exit transmission |
+| `SVC1` compressed footprint (190 bricks) | `3,730 B` (`19.63 B/brick`) | `3,730 B` (`19.63 B/brick`) | `3,730 B` (`19.63 B/brick`) | `3,730 B` (`19.63 B/brick`) | `0.575 ms` encode / `0.461 ms` decode (100% bit-exact) |
+| Fast GICP registration | `37.753 ms` (13 iters) | `7.547 ms` (10 iters) | `5.385 ms` (10 iters) | `4.285 ms` (8 iters) | `0.272 mm` translation error (`< 3 mm` gate) |
+| Cylindrical trunk caliper fit | `4.319 ms` | `0.242 ms` | `0.177 ms` | `0.182 ms` | `1.457 mm` RMSE (`<= 5.5 mm` gate) |
+| Large plot (200k pts, 1,332 bricks) | — | `1.354 / 1.547 ms` | `1.983 / 1.409 ms` | `1.954 / 1.326 ms` | `20.14 B/brick` (`3.866 / 3.085 ms` enc/dec), `3.396 M rays/s` DDA |
+| Parallel batch (`rayon`, 16-tree metrics) | — | `1.079 ms` | `1.359 ms` | `1.143 ms` | `13,994 trees/s`, deterministic output order |
+| Parallel batch (`rayon`, `64×256` SVF) | — | `0.389 ms` (`42.1 M rays/s`) | `0.354 ms` (`46.3 M rays/s`) | `0.292 ms` (`56.1 M rays/s`) | Deterministic output order |
+
+### Verified `v0.4.0` Portable GPU Compute Benchmarks (`sub-voxelcrown bench --gpu`)
+
+Measured in headless `linux-amd64` CI on a Vulkan software rasterizer (`Mesa llvmpipe`, CPU device) via `--features gpu` with a single reused `GpuWorkspace` (discrete GPUs achieve substantially higher throughput):
+
+| GPU Kernel | Workload | Median Latency | Throughput / Verification |
 |---|---|---|---|
-| Voxelization + `EV` median (25k pts, 0.05 m) | `1.726 ms` | `0.438 ms` | `0.247 ms` voxelize, `0.169 ms` metrics, `1.153 ms` adaptive voxel |
-| 3D DDA scalar (190 bricks) | `3.803 M rays/s` | `5.039 M rays/s` | Zero-allocation two-level bitmask DDA |
-| 3D DDA 4-ray packet (`raycast_dda_packet4`) | — | `5.577 M rays/s` | Bit-exact hit parity with scalar DDA |
-| Hemispherical SVF (`256` rays) | `0.0711 ms` | `0.0341 ms` | Fibonacci hemisphere |
-| Side-row spray penetration (`64` rays) | — | `0.0449 ms` | Beer-Lambert attenuation + exit transmission |
-| `SVC1` compressed footprint (190 bricks) | `3,730 B` (`19.63 B/brick`) | `3,730 B` (`19.63 B/brick`) | `0.789 ms` encode / `0.625 ms` decode (bit-exact) |
-| Fast GICP registration | `37.753 ms` (13 iters) | `7.547 ms` (10 iters) | `0.272 mm` translation error (`< 3 mm` gate) |
-| Cylindrical trunk caliper fit | `4.319 ms` | `0.242 ms` | `1.458 mm` RMSE (`<= 5.5 mm` gate) |
-| Large plot (200k pts, 1,332 bricks) | — | `1.354 ms` vox / `1.547 ms` metrics | `20.14 B/brick` (`5.327 / 4.222 ms` enc/dec), `2.244 M rays/s` DDA |
-| Parallel batch (`rayon`, 16-tree metrics) | — | `1.079 ms` | Deterministic output order |
-| Parallel batch (`rayon`, `64×256` SVF) | — | `0.389 ms` (`42.1 M rays/s`) | Deterministic output order |
+| `voxelize.wgsl` | 25k / 200k pts | `0.939 ms` / `4.470 ms` | `26.6 M pts/s` / `44.7 M pts/s` |
+| `dda_raycast.wgsl` | 200k rays, 190 bricks | `15.907 ms` | `12.57 M rays/s` (`75,270 / 75,270` exact CPU hit parity) |
+| `svf_hemisphere.wgsl` (64-lane WG) | `1×256` / `64×256` rays | `0.299 ms` / `1.030 ms` | `0.85 M rays/s` / `15.91 M rays/s` (`svf = 0.3811`) |
+| `spray_penetration.wgsl` | `64` / `1,024` rays | `0.298 ms` / `0.360 ms` | Interception `0.717` / `0.718` |
+| `canopy_neighbors.wgsl` | 190 / 1,332 bricks | `0.299 ms` / `0.344 ms` | `25,262` / `154,659` occupied voxels |
 
 ## License
 
