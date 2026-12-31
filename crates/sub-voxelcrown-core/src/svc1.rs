@@ -659,15 +659,14 @@ const fn initial_ctx_v() -> [u16; 32] {
 
 #[inline(always)]
 fn encode_voxel_bit(ctx_v: &mut [u16; 32], v_ctx: usize, bit: bool) -> u16 {
-    let idx = v_ctx & 31;
-    let p = ctx_v[idx];
-    let pair = UPDATE_PAIR[(p & 0x0FFF) as usize];
+    let p = ctx_v[v_ctx];
+    let pair = UPDATE_PAIR[p as usize];
     let (freq, next_p) = if bit {
         (p, (pair >> 16) as u16)
     } else {
         (4096 - p, pair as u16)
     };
-    ctx_v[idx] = next_p;
+    ctx_v[v_ctx] = next_p;
     (u16::from(bit) << 12) | freq
 }
 
@@ -679,9 +678,8 @@ fn decode_voxel_bit_fast(
     ctx_v: &mut [u16; 32],
     v_ctx: usize,
 ) -> usize {
-    let idx = v_ctx & 31;
-    let p = u32::from(ctx_v[idx]);
-    let pair = UPDATE_PAIR[(p & 0x0FFF) as usize];
+    let p = u32::from(ctx_v[v_ctx]);
+    let pair = UPDATE_PAIR[p as usize];
     let q = *state >> 12;
     let r = *state & 0x0FFF;
     let rp = r + p;
@@ -690,14 +688,14 @@ fn decode_voxel_bit_fast(
     let state0 = state.wrapping_sub(pq);
     let state1 = pq.wrapping_add(rp & 0x0FFF);
     *state = if bit { state1 } else { state0 };
-    ctx_v[idx] = if bit {
+    ctx_v[v_ctx] = if bit {
         (pair >> 16) as u16
     } else {
         pair as u16
     };
     if *state < RANS_L {
-        let off = *pos & 126;
-        let w = u16::from_le_bytes([fast[off], fast[off + 1]]);
+        let idx = *pos & 126;
+        let w = u16::from_le_bytes([fast[idx], fast[idx + 1]]);
         *state = (*state << 16) | u32::from(w);
         *pos += 2;
     }
@@ -750,60 +748,19 @@ fn process_brick_range<const EMIT: bool>(
 ) {
     let coords = grid.coords();
     let bricks = grid.bricks();
-    let dense_lut = grid.dense_lut();
     let mut ops_buf = [0u16; 64];
 
     for (bi, brick) in bricks[start..end].iter().enumerate() {
         let c = coords[start + bi];
-        let (left_brick, back_brick, below_brick) = if let Some(lut) = dense_lut {
-            let slots = lut.slots;
-            let ox = (i32::from(c.x) - i32::from(lut.min_b[0])) as usize;
-            let oy = (i32::from(c.y) - i32::from(lut.min_b[1])) as usize;
-            let oz = (i32::from(c.z) - i32::from(lut.min_b[2])) as usize;
-            let stride_y = lut.dims[0];
-            let stride_z = stride_y * lut.dims[1];
-            let base = oz * stride_z + oy * stride_y + ox;
-            let lb = if ox > 0 {
-                let s = slots[base - 1];
-                if s != u32::MAX {
-                    bricks.get(s as usize)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let bb = if oy > 0 {
-                let s = slots[base - stride_y];
-                if s != u32::MAX {
-                    bricks.get(s as usize)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let db = if oz > 0 {
-                let s = slots[base - stride_z];
-                if s != u32::MAX {
-                    bricks.get(s as usize)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            (lb, bb, db)
-        } else {
-            (
-                c.x.checked_sub(1)
-                    .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z)),
-                c.y.checked_sub(1)
-                    .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z)),
-                c.z.checked_sub(1)
-                    .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz)),
-            )
-        };
+        let left_brick =
+            c.x.checked_sub(1)
+                .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z));
+        let back_brick =
+            c.y.checked_sub(1)
+                .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z));
+        let below_brick =
+            c.z.checked_sub(1)
+                .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz));
 
         let mut prev_slice = below_brick.map_or(0u64, |b| b.slices[7]);
         let mut prev_z_ne = usize::from(prev_slice != 0);
@@ -815,7 +772,7 @@ fn process_brick_range<const EMIT: bool>(
                     e.push(z_ne, p_z);
                 }
             }
-            let pair_z = UPDATE_PAIR[(p_z & 0x0FFF) as usize];
+            let pair_z = UPDATE_PAIR[p_z as usize];
             ctx_z[prev_z_ne] = if z_ne {
                 (pair_z >> 16) as u16
             } else {
@@ -835,11 +792,7 @@ fn process_brick_range<const EMIT: bool>(
             let m1 = (slice << 8) | (back_slice >> 56);
             let m2 = prev_slice;
             let m3 = ((m1 << 1) & !COL0) | (left_col0 << 8);
-            let m4 = if prev_slice == 0 {
-                0u64
-            } else {
-                compute_below_adj_mask(prev_slice)
-            };
+            let m4 = compute_below_adj_mask(prev_slice);
             let any_mask = slice | m0 | m1 | m2 | m3 | m4;
 
             for y in 0..8usize {
@@ -1214,31 +1167,31 @@ fn decode_compressed_payload(
     let mut occupied_voxels = 0u64;
 
     for (bi, &c) in coords.iter().enumerate() {
-        let (left_slices, back_slices, below_top) = {
-            let lookup_prior = |bx: i16, by: i16, bz: i16| -> Option<&Brick64> {
-                let idx = if let Some(ref d) = dense_lut {
-                    d.get(bx, by, bz)?
-                } else {
-                    lookup.get(bx, by, bz)?
-                } as usize;
-                if idx < bi {
-                    Some(&bricks[idx])
-                } else {
-                    None
-                }
-            };
-            (
-                c.x.checked_sub(1)
-                    .and_then(|nx| lookup_prior(nx, c.y, c.z))
-                    .map(|b| &b.slices),
-                c.y.checked_sub(1)
-                    .and_then(|ny| lookup_prior(c.x, ny, c.z))
-                    .map(|b| &b.slices),
-                c.z.checked_sub(1)
-                    .and_then(|nz| lookup_prior(c.x, c.y, nz))
-                    .map_or(0u64, |b| b.slices[7]),
-            )
+        let lookup_prior = |bx: i16, by: i16, bz: i16| -> Option<&Brick64> {
+            let idx = if let Some(ref d) = dense_lut {
+                d.get(bx, by, bz)?
+            } else {
+                lookup.get(bx, by, bz)?
+            } as usize;
+            if idx < bi {
+                Some(&bricks[idx])
+            } else {
+                None
+            }
         };
+
+        let left_slices =
+            c.x.checked_sub(1)
+                .and_then(|nx| lookup_prior(nx, c.y, c.z))
+                .map(|b| b.slices);
+        let back_slices =
+            c.y.checked_sub(1)
+                .and_then(|ny| lookup_prior(c.x, ny, c.z))
+                .map(|b| b.slices);
+        let below_top =
+            c.z.checked_sub(1)
+                .and_then(|nz| lookup_prior(c.x, c.y, nz))
+                .map_or(0u64, |b| b.slices[7]);
 
         let mut brick = Brick64::EMPTY;
         let mut prev_slice = below_top;
@@ -1246,7 +1199,7 @@ fn decode_compressed_payload(
         for (z, slice_slot) in brick.slices.iter_mut().enumerate() {
             let p_z = ctx_z[prev_z_ne];
             let z_ne = decode_bit_checked(&mut state, &mut rem, p_z)?;
-            let pair_z = UPDATE_PAIR[(p_z & 0x0FFF) as usize];
+            let pair_z = UPDATE_PAIR[p_z as usize];
             ctx_z[prev_z_ne] = if z_ne {
                 (pair_z >> 16) as u16
             } else {
@@ -1259,11 +1212,7 @@ fn decode_compressed_payload(
             }
             let left_slice = left_slices.map_or(0u64, |s| s[z]);
             let back_slice = back_slices.map_or(0u64, |s| s[z]);
-            let below_adj_mask = if prev_slice == 0 {
-                0u64
-            } else {
-                compute_below_adj_mask(prev_slice)
-            };
+            let below_adj_mask = compute_below_adj_mask(prev_slice);
 
             let mut slice = 0u64;
             let mut prev_row = (back_slice >> 56) as u8;
@@ -1284,8 +1233,8 @@ fn decode_compressed_payload(
                     {
                         let mut cur_row = 0u8;
                         let mut hit_x = 8u32;
-                        if state >= 66_600 {
-                            // `state >= 66_600` guarantees 8 consecutive `(bit=0, p=8)` steps
+                        if state >= 67_000 {
+                            // `state >= 67_000` guarantees 8 consecutive `(bit=0, p=8)` steps
                             // remain `>= RANS_L` (65_536) without any refill checks.
                             let mut s = state;
                             for x in 0..8u32 {
@@ -1301,7 +1250,7 @@ fn decode_compressed_payload(
                                         s = (s << 16) | u32::from(w);
                                         pos += 2;
                                     }
-                                    ctx_v[0] = 135;
+                                    ctx_v[0] = (UPDATE_PAIR[8] >> 16) as u16;
                                     cur_row = 1u8 << x;
                                     hit_x = x;
                                     break;
@@ -1328,7 +1277,7 @@ fn decode_compressed_payload(
                                         state = (state << 16) | u32::from(w);
                                         pos += 2;
                                     }
-                                    ctx_v[0] = 135;
+                                    ctx_v[0] = (UPDATE_PAIR[8] >> 16) as u16;
                                     cur_row = 1u8 << x;
                                     hit_x = x;
                                     break;

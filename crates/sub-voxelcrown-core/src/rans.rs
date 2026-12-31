@@ -403,8 +403,7 @@ impl BinaryRansEncoder {
         for chunk in chunks.by_ref() {
             let mut wlen = 0usize;
             for sub in chunk.rchunks_exact(4) {
-                let arr4: &[u16; 4] = sub.try_into().unwrap();
-                if *arr4 == [4088u16; 4] && state < SAFE_4_4088 {
+                if sub == [4088u16; 4] && state < SAFE_4_4088 {
                     let q0 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
                     state += q0 << 3;
                     let q1 = ((u64::from(state) * RECIP_4088) >> 44) as u32;
@@ -415,9 +414,8 @@ impl BinaryRansEncoder {
                     state += q3 << 3;
                     continue;
                 }
-                for &op in arr4.iter().rev() {
+                for &op in sub.iter().rev() {
                     let freq = u32::from(op & 0x0FFF);
-                    let recip = RECIP_U64[freq as usize];
                     let comp = PROB_SCALE - freq;
                     let start = if (op & 0x1000) != 0 { comp } else { 0 };
                     if state >= (freq << (32 - PROB_BITS)) {
@@ -425,7 +423,7 @@ impl BinaryRansEncoder {
                         wlen += 1;
                         state >>= 16;
                     }
-                    let q = ((u64::from(state) * recip) >> 44) as u32;
+                    let q = rans_div(state, freq);
                     state = (state + start) + q * comp;
                 }
             }
