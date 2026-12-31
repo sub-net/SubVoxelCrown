@@ -165,8 +165,6 @@ fn ray_any_hit_upward(
         if (occ_bit != 0u) {
             let slot = dense_lut[lut_idx];
             if (slot != EMPTY_BRICK_SLOT) {
-            let t_brick_exit = min(min(t_max_bx, t_max_by), min(t_max_bz, t_exit));
-
             var lx: i32;
             if (last_axis == 0 && t_brick_enter > 0.0) {
                 lx = select(7, 0, sx > 0);
@@ -202,7 +200,7 @@ fn ray_any_hit_upward(
                         return true;
                     }
                 } else {
-                    if (t_max_vz > t_brick_exit) {
+                    if (t_max_vz > t_exit) {
                         break;
                     }
                     if (sx != 0) {
@@ -326,7 +324,7 @@ fn svf_hemisphere(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ro = (origin - grid_origin) * grid.inv_voxel_size;
     let max_t_vox = min(max_dist_m * grid.inv_voxel_size, BIG_T);
     if (!is_finite_f32(ro.x) || !is_finite_f32(ro.y) || !is_finite_f32(ro.z) || !is_finite_f32(max_t_vox)) {
-        out_svf[idx] = 0.0;
+        out_svf[idx] = 1.0;
         return;
     }
     let bmin_v = vec3<f32>(min_b * 8);

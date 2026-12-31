@@ -148,7 +148,7 @@ Source: https://git.exil.es/algo/SubVoxelCrown
 
 Files: *
 Copyright: 2026 Sub-Net e.U. and SubVoxelCrown contributors
-License: MIT-NC
+License: MITNC-1.1
 EOF
         awk '{ if ($0 == "") print " ."; else print " " $0 }' "${LICENSE_SRC}"
     } > "${dst}"

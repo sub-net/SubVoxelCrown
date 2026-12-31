@@ -180,12 +180,7 @@ fn set_occ_bit(occ_bits: &mut [u64], slot: usize) {
 }
 
 impl DenseBrickLut {
-    fn from_parts(
-        slots: Vec<u32>,
-        occ_bits: Vec<u64>,
-        min_b: [i16; 3],
-        dims: [usize; 3],
-    ) -> Self {
+    fn from_parts(slots: Vec<u32>, occ_bits: Vec<u64>, min_b: [i16; 3], dims: [usize; 3]) -> Self {
         let stride_y = dims[0];
         let stride_z = dims[0] * dims[1];
         debug_assert_eq!(slots.len(), stride_z * dims[2]);
@@ -418,14 +413,14 @@ impl SparseBrickGrid {
             canonicalize_zero(min_y),
             canonicalize_zero(min_z),
         ];
-        let inv = 1.0_f64 / f64::from(voxel_size_m);
+        let vs = f64::from(voxel_size_m);
         let ox = f64::from(origin_xyz_m[0]);
         let oy = f64::from(origin_xyz_m[1]);
         let oz = f64::from(origin_xyz_m[2]);
 
-        let max_vx = floor_to_i32((f64::from(max_x) - ox) * inv)?;
-        let max_vy = floor_to_i32((f64::from(max_y) - oy) * inv)?;
-        let max_vz = floor_to_i32((f64::from(max_z) - oz) * inv)?;
+        let max_vx = floor_to_i32((f64::from(max_x) - ox) / vs)?;
+        let max_vy = floor_to_i32((f64::from(max_y) - oy) / vs)?;
+        let max_vz = floor_to_i32((f64::from(max_z) - oz) / vs)?;
 
         let nbx = ((max_vx >> 3) + 1) as usize;
         let nby = ((max_vy >> 3) + 1) as usize;
@@ -442,7 +437,7 @@ impl SparseBrickGrid {
                 ox,
                 oy,
                 oz,
-                inv,
+                vs,
                 nbx,
                 nby,
                 nbz,
@@ -464,7 +459,7 @@ impl SparseBrickGrid {
                     ox,
                     oy,
                     oz,
-                    inv,
+                    vs,
                     nbx,
                     nby,
                     nbz,
@@ -486,7 +481,7 @@ impl SparseBrickGrid {
                 crate::simd::quantize_batch_f64_nonneg(
                     chunk,
                     [ox, oy, oz],
-                    inv,
+                    vs,
                     &mut vxs[..len],
                     &mut vys[..len],
                     &mut vzs[..len],
@@ -541,7 +536,7 @@ impl SparseBrickGrid {
         ox: f64,
         oy: f64,
         oz: f64,
-        inv: f64,
+        vs: f64,
         nbx: usize,
         nby: usize,
         nbz: usize,
@@ -557,7 +552,7 @@ impl SparseBrickGrid {
         crate::simd::scatter_small_dense_f64(
             points,
             [ox, oy, oz],
-            inv,
+            vs,
             shift_y,
             shift_z,
             &mut dense[..cap],
@@ -651,7 +646,7 @@ impl SparseBrickGrid {
         ox: f64,
         oy: f64,
         oz: f64,
-        inv: f64,
+        vs: f64,
         nbx: usize,
         nby: usize,
         nbz: usize,
@@ -662,7 +657,7 @@ impl SparseBrickGrid {
         crate::simd::scatter_medium_dense_f64(
             points,
             [ox, oy, oz],
-            inv,
+            vs,
             nbx,
             stride_z,
             &mut dense[..lut_len],
@@ -674,8 +669,7 @@ impl SparseBrickGrid {
             for by in 0..nby {
                 for bx in 0..nbx {
                     if !dense[slot].is_empty() {
-                        let key =
-                            BrickCoord::new(bx as i16, by as i16, bz as i16).morton_key();
+                        let key = BrickCoord::new(bx as i16, by as i16, bz as i16).morton_key();
                         order.push((key, slot as u32));
                     }
                     slot += 1;
@@ -755,7 +749,7 @@ impl SparseBrickGrid {
             return Self::empty(origin_xyz_m, voxel_size_m);
         }
 
-        let inv = 1.0_f64 / f64::from(voxel_size_m);
+        let vs = f64::from(voxel_size_m);
         let ox = f64::from(origin_xyz_m[0]);
         let oy = f64::from(origin_xyz_m[1]);
         let oz = f64::from(origin_xyz_m[2]);
@@ -770,9 +764,9 @@ impl SparseBrickGrid {
             if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
                 return Err(Error::NonFinitePoint);
             }
-            let vx = floor_to_i32((f64::from(p[0]) - ox) * inv)?;
-            let vy = floor_to_i32((f64::from(p[1]) - oy) * inv)?;
-            let vz = floor_to_i32((f64::from(p[2]) - oz) * inv)?;
+            let vx = floor_to_i32((f64::from(p[0]) - ox) / vs)?;
+            let vy = floor_to_i32((f64::from(p[1]) - oy) / vs)?;
+            let vz = floor_to_i32((f64::from(p[2]) - oz) / vs)?;
             let (coord, lx, ly, lz) =
                 split_voxel_coord(vx, vy, vz).ok_or(Error::CoordinateOutOfRange)?;
 
@@ -1217,10 +1211,10 @@ impl SparseBrickGrid {
         if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             return Err(Error::NonFinitePoint);
         }
-        let inv = 1.0_f64 / f64::from(self.voxel_size_m);
-        let vx = floor_to_i32((f64::from(p[0]) - f64::from(self.origin_xyz_m[0])) * inv)?;
-        let vy = floor_to_i32((f64::from(p[1]) - f64::from(self.origin_xyz_m[1])) * inv)?;
-        let vz = floor_to_i32((f64::from(p[2]) - f64::from(self.origin_xyz_m[2])) * inv)?;
+        let vs = f64::from(self.voxel_size_m);
+        let vx = floor_to_i32((f64::from(p[0]) - f64::from(self.origin_xyz_m[0])) / vs)?;
+        let vy = floor_to_i32((f64::from(p[1]) - f64::from(self.origin_xyz_m[1])) / vs)?;
+        let vz = floor_to_i32((f64::from(p[2]) - f64::from(self.origin_xyz_m[2])) / vs)?;
         Ok([vx, vy, vz])
     }
 
@@ -1376,9 +1370,7 @@ fn validate_header_params(origin_xyz_m: [f32; 3], voxel_size_m: f32) -> Result<(
     if !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
         return Err(Error::InvalidVoxelSize);
     }
-    if !origin_xyz_m[0].is_finite()
-        || !origin_xyz_m[1].is_finite()
-        || !origin_xyz_m[2].is_finite()
+    if !origin_xyz_m[0].is_finite() || !origin_xyz_m[1].is_finite() || !origin_xyz_m[2].is_finite()
     {
         return Err(Error::InvalidOrigin);
     }
@@ -1436,7 +1428,10 @@ mod tests {
         assert!(g_small.lookup.keys.is_empty());
         for (idx, &c) in g_small.coords().iter().enumerate() {
             assert_eq!(g_small.get_brick_index(c), Some(idx as u32));
-            assert_eq!(g_small.get_brick_xyz(c.x, c.y, c.z), Some(&g_small.bricks()[idx]));
+            assert_eq!(
+                g_small.get_brick_xyz(c.x, c.y, c.z),
+                Some(&g_small.bricks()[idx])
+            );
         }
         assert_eq!(g_small.get_brick_xyz(-1, 0, 0), None);
         assert_eq!(g_small.get_brick_xyz(100, 0, 0), None);
@@ -1451,8 +1446,7 @@ mod tests {
         }
         let g_med = SparseBrickGrid::from_points(&pts_med, 0.05).unwrap();
         let g_med_ref =
-            SparseBrickGrid::from_points_with_origin(&pts_med, g_med.origin_xyz_m(), 0.05)
-                .unwrap();
+            SparseBrickGrid::from_points_with_origin(&pts_med, g_med.origin_xyz_m(), 0.05).unwrap();
         assert_eq!(g_med, g_med_ref);
         assert!(g_med.dense_lut().is_some());
         for (idx, &c) in g_med.coords().iter().enumerate() {

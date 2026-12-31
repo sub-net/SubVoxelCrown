@@ -453,11 +453,11 @@ fn plan_spray_dispatch(grid_empty: bool, cfg: &NozzleConfig) -> Result<SprayPlan
     let n_rays_u32 = u32::try_from(n_rays)
         .map_err(|_| WgpuError::InvalidInput("spray ray count exceeds u32::MAX"))?;
 
-    if !cfg.origin_m[0].is_finite()
-        || !cfg.origin_m[1].is_finite()
-        || !cfg.origin_m[2].is_finite()
-        || grid_empty
+    if !cfg.origin_m[0].is_finite() || !cfg.origin_m[1].is_finite() || !cfg.origin_m[2].is_finite()
     {
+        return Ok(SprayPlan::EmptyDefault);
+    }
+    if grid_empty {
         return Ok(SprayPlan::Unobstructed {
             rays_cast: n_rays_u32,
         });
@@ -488,7 +488,10 @@ fn plan_spray_dispatch(grid_empty: bool, cfg: &NozzleConfig) -> Result<SprayPlan
     let inv_u = 1.0 / (ux * ux + uy * uy + uz * uz).max(1e-24).sqrt();
     let up_fan = [ux * inv_u, uy * inv_u, uz * inv_u];
 
-    let half_angle_rad = cfg.fan_half_angle_rad.abs().min(std::f32::consts::FRAC_PI_2);
+    let half_angle_rad = cfg
+        .fan_half_angle_rad
+        .abs()
+        .min(std::f32::consts::FRAC_PI_2);
     let k_ext = cfg.extinction_coeff.max(0.0);
     let (wg_x, wg_y, row_stride) = compute_dispatch_grid(n_rays_u32, WG_SIZE_64);
 
@@ -1087,7 +1090,8 @@ impl GpuWorkspace {
             self.allocation_count += 1;
             self.dda_bg = None;
         }
-        let new_cap = next_grow_capacity(self.ray_cap, needed, size_of::<GpuRayHit>(), max_binding)?;
+        let new_cap =
+            next_grow_capacity(self.ray_cap, needed, size_of::<GpuRayHit>(), max_binding)?;
         if new_cap > self.ray_cap || self.rays_buf.is_none() || self.hits_buf.is_none() {
             let rays_bytes = (new_cap as u64) * (size_of::<GpuRay>() as u64);
             let hits_bytes = (new_cap as u64) * (size_of::<GpuRayHit>() as u64);
@@ -1848,8 +1852,11 @@ impl GpuBrickGrid {
 
         ctx.queue
             .write_buffer(dispatch_buf, 0, bytemuck::bytes_of(&dispatch));
-        ctx.queue
-            .write_buffer(queries_buf, 0, bytemuck::cast_slice(&ws.svf_queries_scratch));
+        ctx.queue.write_buffer(
+            queries_buf,
+            0,
+            bytemuck::cast_slice(&ws.svf_queries_scratch),
+        );
 
         let rebuild_bg = !matches!(ws.svf_bg, Some((gid, _)) if gid == self.id);
         if rebuild_bg {
@@ -2362,13 +2369,12 @@ impl GpuBrickGrid {
                     .checked_mul(size_of::<GpuSprayRayResult>() as u64)
                     .ok_or(WgpuError::InvalidInput("spray output buffer size overflow"))?;
 
-                let mut encoder = ctx
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("subvc-spray-enc"),
-                    });
-                let dispatched =
-                    self.encode_spray_penetration_into(ctx, &mut encoder, cfg, ws)?;
+                let mut encoder =
+                    ctx.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("subvc-spray-enc"),
+                        });
+                let dispatched = self.encode_spray_penetration_into(ctx, &mut encoder, cfg, ws)?;
                 debug_assert_eq!(dispatched, n_rays);
                 ws.ensure_spray_readback(ctx);
                 let out_buf = ws.spray_out_buf.as_ref().expect("allocated above");
@@ -2769,8 +2775,8 @@ mod tests {
             ..
         } = build_grid_buffers_data(&grid).unwrap();
 
-        let lut_len = (params.lut_dims_xyz[0] * params.lut_dims_xyz[1] * params.lut_dims_xyz[2])
-            as usize;
+        let lut_len =
+            (params.lut_dims_xyz[0] * params.lut_dims_xyz[1] * params.lut_dims_xyz[2]) as usize;
         assert_eq!(dense_lut.len(), lut_len);
         assert_eq!(occ_words.len(), lut_len.div_ceil(32));
 

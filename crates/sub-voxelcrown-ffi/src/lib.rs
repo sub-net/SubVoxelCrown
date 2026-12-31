@@ -416,7 +416,10 @@ pub unsafe extern "C" fn sub_voxelcrown_grid_from_points(
             out_grid.write(ptr::null_mut());
         }
         if !voxel_size_m.is_finite() || voxel_size_m <= 0.0 {
-            return set_error(SUB_VOXELCROWN_ERR_ARG, "voxel_size_m must be finite and > 0");
+            return set_error(
+                SUB_VOXELCROWN_ERR_ARG,
+                "voxel_size_m must be finite and > 0",
+            );
         }
         let pts = match unsafe { borrow_points_xyz(points_xyz, point_count) } {
             Ok(v) => v,
@@ -867,19 +870,17 @@ pub unsafe extern "C" fn sub_voxelcrown_raycast(
         }
         let g = unsafe { &*grid };
         match raycast_dda(&g.inner, origin, dir, max_dist_m) {
-            Some(hit) => {
-                unsafe {
-                    out_hit.write(true);
-                    if !out_ray_hit.is_null() {
-                        out_ray_hit.write(SubRayHit {
-                            distance_m: hit.distance_m,
-                            position_m: hit.position_m,
-                            voxel: hit.voxel,
-                            normal: hit.normal,
-                        });
-                    }
+            Some(hit) => unsafe {
+                out_hit.write(true);
+                if !out_ray_hit.is_null() {
+                    out_ray_hit.write(SubRayHit {
+                        distance_m: hit.distance_m,
+                        position_m: hit.position_m,
+                        voxel: hit.voxel,
+                        normal: hit.normal,
+                    });
                 }
-            }
+            },
             None => unsafe {
                 out_hit.write(false);
             },
@@ -902,7 +903,10 @@ pub unsafe extern "C" fn sub_voxelcrown_compute_svf(
     ffi_guard(|| {
         clear_error();
         if grid.is_null() || origin_xyz.is_null() || out_svf.is_null() {
-            return set_error(SUB_VOXELCROWN_ERR_NULL, "null pointer passed to compute_svf");
+            return set_error(
+                SUB_VOXELCROWN_ERR_NULL,
+                "null pointer passed to compute_svf",
+            );
         }
         if n_rays == 0 {
             return set_error(SUB_VOXELCROWN_ERR_ARG, "n_rays must be > 0");
@@ -953,7 +957,8 @@ pub unsafe extern "C" fn sub_voxelcrown_compute_spray_map(
                 "unaligned pointer passed to compute_spray_map",
             );
         }
-        let max_items = (isize::MAX as usize) / size_of::<SubSprayCell>().max(size_of::<SubSprayInput>());
+        let max_items =
+            (isize::MAX as usize) / size_of::<SubSprayCell>().max(size_of::<SubSprayInput>());
         if count > max_items {
             return set_error(SUB_VOXELCROWN_ERR_ARG, "spray input count overflow");
         }
@@ -1076,7 +1081,8 @@ mod tests {
         let flat = flatten_points(&pts);
 
         let mut grid: *mut SubVoxelGrid = ptr::null_mut();
-        let rc = unsafe { sub_voxelcrown_grid_from_points(flat.as_ptr(), pts.len(), 0.05, &mut grid) };
+        let rc =
+            unsafe { sub_voxelcrown_grid_from_points(flat.as_ptr(), pts.len(), 0.05, &mut grid) };
         assert_eq!(rc, SUB_VOXELCROWN_OK);
         assert!(!grid.is_null());
 
@@ -1194,7 +1200,12 @@ mod tests {
         let mut cells = [SubSprayCell::default(); 2];
         assert_eq!(
             unsafe {
-                sub_voxelcrown_compute_spray_map(inputs.as_ptr(), 2, ptr::null(), cells.as_mut_ptr())
+                sub_voxelcrown_compute_spray_map(
+                    inputs.as_ptr(),
+                    2,
+                    ptr::null(),
+                    cells.as_mut_ptr(),
+                )
             },
             SUB_VOXELCROWN_OK
         );
@@ -1334,9 +1345,8 @@ mod tests {
         let flat = flatten_points(&trunk);
         let mut cal = SubCaliperEstimate::default();
 
-        let rc = unsafe {
-            sub_voxelcrown_fit_caliper(flat.as_ptr(), trunk.len(), 0.0, 1e8, &mut cal)
-        };
+        let rc =
+            unsafe { sub_voxelcrown_fit_caliper(flat.as_ptr(), trunk.len(), 0.0, 1e8, &mut cal) };
         assert_eq!(rc, SUB_VOXELCROWN_ERR_ARG);
         assert_eq!(sub_voxelcrown_error_code(), SUB_VOXELCROWN_ERR_ARG);
         let err = unsafe { CStr::from_ptr(sub_voxelcrown_error()) }
@@ -1473,7 +1483,9 @@ mod tests {
             SUB_VOXELCROWN_ERR_NULL
         );
         assert_eq!(
-            unsafe { borrow_points_xyz(flat.as_ptr(), 0) }.unwrap_err().0,
+            unsafe { borrow_points_xyz(flat.as_ptr(), 0) }
+                .unwrap_err()
+                .0,
             SUB_VOXELCROWN_ERR_ARG
         );
         let bad = [0.0f32, f32::NAN, 1.0];

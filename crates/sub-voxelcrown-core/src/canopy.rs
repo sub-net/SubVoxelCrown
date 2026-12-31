@@ -40,12 +40,40 @@ const ZERO_SLICES: [u64; 8] = [0u64; 8];
 /// Exact local centroid `(dx, dy)` in `[0.5, 1.5]` for each non-empty `2x2` bitmask nibble:
 /// bit0=(0,0), bit1=(1,0), bit2=(0,1), bit3=(1,1).
 const NIBBLE_CENTROID_X: [f64; 16] = [
-    0.0, 0.5, 1.5, 1.0, 0.5, 0.5, 1.0, 0.833_333_333_333_333_4, 1.5, 1.0, 1.5,
-    1.166_666_666_666_666_7, 1.0, 0.833_333_333_333_333_4, 1.166_666_666_666_666_7, 1.0,
+    0.0,
+    0.5,
+    1.5,
+    1.0,
+    0.5,
+    0.5,
+    1.0,
+    0.833_333_333_333_333_4,
+    1.5,
+    1.0,
+    1.5,
+    1.166_666_666_666_666_7,
+    1.0,
+    0.833_333_333_333_333_4,
+    1.166_666_666_666_666_7,
+    1.0,
 ];
 const NIBBLE_CENTROID_Y: [f64; 16] = [
-    0.0, 0.5, 0.5, 0.5, 1.5, 1.0, 1.0, 0.833_333_333_333_333_4, 1.5, 1.0, 1.0,
-    0.833_333_333_333_333_4, 1.5, 1.166_666_666_666_666_7, 1.166_666_666_666_666_7, 1.0,
+    0.0,
+    0.5,
+    0.5,
+    0.5,
+    1.5,
+    1.0,
+    1.0,
+    0.833_333_333_333_333_4,
+    1.5,
+    1.0,
+    1.0,
+    0.833_333_333_333_333_4,
+    1.5,
+    1.166_666_666_666_666_7,
+    1.166_666_666_666_666_7,
+    1.0,
 ];
 
 /// Configuration for canopy effective volume and leaf wall area estimation.
@@ -319,9 +347,10 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         .max(max_z.abs());
 
     let mut inv_cell = 1.0 / cell;
-    let mut dense_dims = checked_dense_dims(span_x, span_y, span_z, f64::from(inv_cell), HEAP_GRID_MAX);
-    let mut pow2_dims = dense_dims
-        .and_then(|(nx, ny, nz, _)| checked_pow2_dims(nx, ny, nz, POW2_GRID_MAX));
+    let mut dense_dims =
+        checked_dense_dims(span_x, span_y, span_z, f64::from(inv_cell), HEAP_GRID_MAX);
+    let mut pow2_dims =
+        dense_dims.and_then(|(nx, ny, nz, _)| checked_pow2_dims(nx, ny, nz, POW2_GRID_MAX));
 
     // Gently widen `cell` up to 0.22 m when doing so fits the power-of-two L1-friendly CSR grid
     // (`<= 4,096` slots, e.g. 16x16x16 for single crowns up to ~3.2 m diameter).
@@ -390,13 +419,12 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         let mut write_pos = counts[..grid_len].to_vec();
 
         let mut sorted_pts = vec![[0.0f32; 3]; finite_count];
-        let mut queries: Vec<(u32, u16)> = Vec::with_capacity(
-            if points.len() <= LARGE_CLOUD_THRESHOLD {
+        let mut queries: Vec<(u32, u16)> =
+            Vec::with_capacity(if points.len() <= LARGE_CLOUD_THRESHOLD {
                 finite_count
             } else {
                 LARGE_CLOUD_QUERIES
-            },
-        );
+            });
 
         if points.len() <= LARGE_CLOUD_THRESHOLD {
             for (&p, &slot_u16) in points.iter().zip(cell_of.iter()) {
@@ -583,9 +611,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                 for z in z2_lo..=z2_hi {
                     let dz_c = z.abs_diff(cz);
                     let lb_z = if z < cz {
-                        if dz_c == 2 { dz_lo2 } else { dz_lo }
+                        if dz_c == 2 {
+                            dz_lo2
+                        } else {
+                            dz_lo
+                        }
                     } else if z > cz {
-                        if dz_c == 2 { dz_hi2 } else { dz_hi }
+                        if dz_c == 2 {
+                            dz_hi2
+                        } else {
+                            dz_hi
+                        }
                     } else {
                         0.0
                     };
@@ -597,9 +633,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                     for y in y2_lo..=y2_hi {
                         let dy_c = y.abs_diff(cy);
                         let lb_y = if y < cy {
-                            if dy_c == 2 { dy_lo2 } else { dy_lo }
+                            if dy_c == 2 {
+                                dy_lo2
+                            } else {
+                                dy_lo
+                            }
                         } else if y > cy {
-                            if dy_c == 2 { dy_hi2 } else { dy_hi }
+                            if dy_c == 2 {
+                                dy_hi2
+                            } else {
+                                dy_hi
+                            }
                         } else {
                             0.0
                         };
@@ -615,9 +659,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                                 continue;
                             }
                             let lb_x = if x < cx {
-                                if dx_c == 2 { dx_lo2 } else { dx_lo }
+                                if dx_c == 2 {
+                                    dx_lo2
+                                } else {
+                                    dx_lo
+                                }
                             } else if x > cx {
-                                if dx_c == 2 { dx_hi2 } else { dx_hi }
+                                if dx_c == 2 {
+                                    dx_hi2
+                                } else {
+                                    dx_hi
+                                }
                             } else {
                                 0.0
                             };
@@ -712,13 +764,12 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
         }
         let mut write_pos = counts[..dense_len].to_vec();
         let mut sorted_pts = vec![[0.0f32; 3]; finite_count];
-        let mut queries: Vec<(u32, u16)> = Vec::with_capacity(
-            if points.len() <= LARGE_CLOUD_THRESHOLD {
+        let mut queries: Vec<(u32, u16)> =
+            Vec::with_capacity(if points.len() <= LARGE_CLOUD_THRESHOLD {
                 finite_count
             } else {
                 LARGE_CLOUD_QUERIES
-            },
-        );
+            });
         let n_pts = points.len();
         let mut next_k = 0usize;
         let mut next_q_idx = 0usize;
@@ -877,9 +928,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                 for z in z2_lo..=z2_hi {
                     let dz_c = z.abs_diff(cz);
                     let lb_z = if z < cz {
-                        if dz_c == 2 { dz_lo2 } else { dz_lo }
+                        if dz_c == 2 {
+                            dz_lo2
+                        } else {
+                            dz_lo
+                        }
                     } else if z > cz {
-                        if dz_c == 2 { dz_hi2 } else { dz_hi }
+                        if dz_c == 2 {
+                            dz_hi2
+                        } else {
+                            dz_hi
+                        }
                     } else {
                         0.0
                     };
@@ -891,9 +950,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                     for y in y2_lo..=y2_hi {
                         let dy_c = y.abs_diff(cy);
                         let lb_y = if y < cy {
-                            if dy_c == 2 { dy_lo2 } else { dy_lo }
+                            if dy_c == 2 {
+                                dy_lo2
+                            } else {
+                                dy_lo
+                            }
                         } else if y > cy {
-                            if dy_c == 2 { dy_hi2 } else { dy_hi }
+                            if dy_c == 2 {
+                                dy_hi2
+                            } else {
+                                dy_hi
+                            }
                         } else {
                             0.0
                         };
@@ -909,9 +976,17 @@ pub fn adaptive_voxel_size(points: &[[f32; 3]]) -> f32 {
                                 continue;
                             }
                             let lb_x = if x < cx {
-                                if dx_c == 2 { dx_lo2 } else { dx_lo }
+                                if dx_c == 2 {
+                                    dx_lo2
+                                } else {
+                                    dx_lo
+                                }
                             } else if x > cx {
-                                if dx_c == 2 { dx_hi2 } else { dx_hi }
+                                if dx_c == 2 {
+                                    dx_hi2
+                                } else {
+                                    dx_hi
+                                }
                             } else {
                                 0.0
                             };
@@ -1126,11 +1201,9 @@ fn search_neighbor_shell_hash(
                 if radius > 1 && ox.abs().max(oy.abs()).max(oz.abs()) != radius {
                     continue;
                 }
-                let (Some(nx), Some(ny), Some(nz)) = (
-                    cx.checked_add(ox),
-                    cy.checked_add(oy),
-                    cz.checked_add(oz),
-                ) else {
+                let (Some(nx), Some(ny), Some(nz)) =
+                    (cx.checked_add(ox), cy.checked_add(oy), cz.checked_add(oz))
+                else {
                     continue;
                 };
                 let key = pack_cell_key(nx, ny, nz);
@@ -1305,7 +1378,9 @@ pub fn slice_convex_hull_volume(points: &[[f32; 3]], slice_thickness_m: f32) -> 
 #[inline(always)]
 fn slices_from_lut(bricks: &[Brick64], slot: u32) -> &[u64; 8] {
     if slot != DenseLutRef::EMPTY {
-        bricks.get(slot as usize).map_or(&ZERO_SLICES, |b| &b.slices)
+        bricks
+            .get(slot as usize)
+            .map_or(&ZERO_SLICES, |b| &b.slices)
     } else {
         &ZERO_SLICES
     }
@@ -1809,10 +1884,22 @@ fn coarse_4x4_neighbors(
     const COL3_4: u16 = 0x8888;
     let idx = by * nx_b + bx;
     let occ = grid[idx];
-    let nx_ext = if bx > 0 { (grid[idx - 1] >> 3) & COL0_4 } else { 0 };
-    let px_ext = if bx + 1 < nx_b { (grid[idx + 1] << 3) & COL3_4 } else { 0 };
+    let nx_ext = if bx > 0 {
+        (grid[idx - 1] >> 3) & COL0_4
+    } else {
+        0
+    };
+    let px_ext = if bx + 1 < nx_b {
+        (grid[idx + 1] << 3) & COL3_4
+    } else {
+        0
+    };
     let ny_ext = if by > 0 { grid[idx - nx_b] >> 12 } else { 0 };
-    let py_ext = if by + 1 < ny_b { grid[idx + nx_b] << 12 } else { 0 };
+    let py_ext = if by + 1 < ny_b {
+        grid[idx + nx_b] << 12
+    } else {
+        0
+    };
     (
         ((occ << 1) & !COL0_4) | nx_ext,
         ((occ >> 1) & !COL3_4) | px_ext,
@@ -1857,10 +1944,26 @@ fn quad_2x2_neighbors(
     // col0 = bits 0,2 (0b0101 = 0x5); col1 = bits 1,3 (0b1010 = 0xA)
     let idx = by * nx_b + bx;
     let q = grid[idx];
-    let nx_ext = if bx > 0 { (grid[idx - 1] >> 1) & 0x5 } else { 0 };
-    let px_ext = if bx + 1 < nx_b { (grid[idx + 1] << 1) & 0xA } else { 0 };
-    let ny_ext = if by > 0 { (grid[idx - nx_b] >> 2) & 0x3 } else { 0 };
-    let py_ext = if by + 1 < ny_b { (grid[idx + nx_b] << 2) & 0xC } else { 0 };
+    let nx_ext = if bx > 0 {
+        (grid[idx - 1] >> 1) & 0x5
+    } else {
+        0
+    };
+    let px_ext = if bx + 1 < nx_b {
+        (grid[idx + 1] << 1) & 0xA
+    } else {
+        0
+    };
+    let ny_ext = if by > 0 {
+        (grid[idx - nx_b] >> 2) & 0x3
+    } else {
+        0
+    };
+    let py_ext = if by + 1 < ny_b {
+        (grid[idx + nx_b] << 2) & 0xC
+    } else {
+        0
+    };
     (
         ((q << 1) & 0xA) | nx_ext,
         ((q >> 1) & 0x5) | px_ext,
@@ -1925,10 +2028,30 @@ fn extract_slice_points_dense(
         // triangulates only the exact outer contour + sparse interior anchors.
         let mut tmp_a = [0u16; 64];
         let mut tmp_b = [0u16; 64];
-        dilate_4x4(&coarse[..plane_bricks], &mut tmp_a[..plane_bricks], nx_b, ny_b);
-        dilate_4x4(&tmp_a[..plane_bricks], &mut tmp_b[..plane_bricks], nx_b, ny_b);
-        erode_4x4(&tmp_b[..plane_bricks], &mut tmp_a[..plane_bricks], nx_b, ny_b);
-        erode_4x4(&tmp_a[..plane_bricks], &mut tmp_b[..plane_bricks], nx_b, ny_b);
+        dilate_4x4(
+            &coarse[..plane_bricks],
+            &mut tmp_a[..plane_bricks],
+            nx_b,
+            ny_b,
+        );
+        dilate_4x4(
+            &tmp_a[..plane_bricks],
+            &mut tmp_b[..plane_bricks],
+            nx_b,
+            ny_b,
+        );
+        erode_4x4(
+            &tmp_b[..plane_bricks],
+            &mut tmp_a[..plane_bricks],
+            nx_b,
+            ny_b,
+        );
+        erode_4x4(
+            &tmp_a[..plane_bricks],
+            &mut tmp_b[..plane_bricks],
+            nx_b,
+            ny_b,
+        );
         for i in 0..plane_bricks {
             tmp_b[i] |= coarse[i];
         }
@@ -2356,10 +2479,8 @@ fn alpha_shape_area_2d(
 
     // Apply tiny deterministic perturbation to unique points to break grid cocircularities.
     for (i, p) in scratch.pts.iter_mut().enumerate() {
-        let h1 =
-            ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0 - 0.5;
-        let h2 =
-            ((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f64 / 16_777_216.0 - 0.5;
+        let h1 = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64 / 16_777_216.0 - 0.5;
+        let h2 = ((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40) as f64 / 16_777_216.0 - 0.5;
         let px = p.0 + h1 * jitter_eps;
         let py = p.1 + h2 * jitter_eps;
         *p = (px, py);
@@ -2473,9 +2594,21 @@ fn alpha_shape_area_2d(
     scratch.hull_tri[i1] = 1;
     scratch.hull_tri[i2] = 2;
 
-    let k0 = hash_angle_key(scratch.pts[i0].0 - cc.0, scratch.pts[i0].1 - cc.1, hash_size);
-    let k1 = hash_angle_key(scratch.pts[i1].0 - cc.0, scratch.pts[i1].1 - cc.1, hash_size);
-    let k2 = hash_angle_key(scratch.pts[i2].0 - cc.0, scratch.pts[i2].1 - cc.1, hash_size);
+    let k0 = hash_angle_key(
+        scratch.pts[i0].0 - cc.0,
+        scratch.pts[i0].1 - cc.1,
+        hash_size,
+    );
+    let k1 = hash_angle_key(
+        scratch.pts[i1].0 - cc.0,
+        scratch.pts[i1].1 - cc.1,
+        hash_size,
+    );
+    let k2 = hash_angle_key(
+        scratch.pts[i2].0 - cc.0,
+        scratch.pts[i2].1 - cc.1,
+        hash_size,
+    );
     scratch.hull_hash[k0] = i0;
     scratch.hull_hash[k1] = i1;
     scratch.hull_hash[k2] = i2;
@@ -2547,14 +2680,7 @@ fn alpha_shape_area_2d(
 
         // Add first triangle (e, i, q) and legalize its interior edge.
         let mut q = scratch.hull_next[e];
-        let t0 = scratch.add_triangle(
-            e,
-            i,
-            q,
-            DELAUNAY_EMPTY,
-            DELAUNAY_EMPTY,
-            scratch.hull_tri[e],
-        );
+        let t0 = scratch.add_triangle(e, i, q, DELAUNAY_EMPTY, DELAUNAY_EMPTY, scratch.hull_tri[e]);
         scratch.hull_tri[e] = t0;
         scratch.hull_tri[i] = t0 + 1;
         scratch.legalize(t0 + 2);

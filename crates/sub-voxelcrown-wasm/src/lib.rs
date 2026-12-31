@@ -210,10 +210,7 @@ pub fn encode_svc1_from_xyz(
 /// `Float32Array` XYZ point cloud (`[x0, y0, z0, ...]`).
 /// Pass `voxel_size_m == 0.0` to select the adaptive voxel size automatically.
 #[wasm_bindgen]
-pub fn compute_metrics_from_xyz(
-    points_xyz: &[f32],
-    voxel_size_m: f32,
-) -> Result<JsValue, JsValue> {
+pub fn compute_metrics_from_xyz(points_xyz: &[f32], voxel_size_m: f32) -> Result<JsValue, JsValue> {
     let m = compute_metrics_inner(points_xyz, voxel_size_m).map_err(|e| JsValue::from_str(&e))?;
     let obj = Object::new();
 

@@ -43,9 +43,8 @@ fn grid_from_points_matches_scalar_origin_path_across_all_tiers() {
         pts_t2.push([x, y, z]);
     }
     let g_t2 = SparseBrickGrid::from_points(&pts_t2, 0.05).expect("tier 2 grid");
-    let g_t2_ref =
-        SparseBrickGrid::from_points_with_origin(&pts_t2, g_t2.origin_xyz_m(), 0.05)
-            .expect("tier 2 ref");
+    let g_t2_ref = SparseBrickGrid::from_points_with_origin(&pts_t2, g_t2.origin_xyz_m(), 0.05)
+        .expect("tier 2 ref");
     assert_eq!(g_t2, g_t2_ref);
 
     // Tier 3: sparse dense-LUT (4,097..=32,768 slots: e.g. 20 x 20 x 12 = 4,800 brick slots).
@@ -57,9 +56,8 @@ fn grid_from_points_matches_scalar_origin_path_across_all_tiers() {
         pts_t3.push([x, y, z]);
     }
     let g_t3 = SparseBrickGrid::from_points(&pts_t3, 0.05).expect("tier 3 grid");
-    let g_t3_ref =
-        SparseBrickGrid::from_points_with_origin(&pts_t3, g_t3.origin_xyz_m(), 0.05)
-            .expect("tier 3 ref");
+    let g_t3_ref = SparseBrickGrid::from_points_with_origin(&pts_t3, g_t3.origin_xyz_m(), 0.05)
+        .expect("tier 3 ref");
     assert_eq!(g_t3, g_t3_ref);
 }
 
@@ -190,7 +188,10 @@ fn parallel_batch_apis_match_sequential_bit_exact() {
 
     // 6. Empty inputs and deterministic error selection.
     assert!(voxelize_batch(&[], 0.05).unwrap().is_empty());
-    assert_eq!(voxelize_batch(&[], 0.0).unwrap_err(), Error::InvalidVoxelSize);
+    assert_eq!(
+        voxelize_batch(&[], 0.0).unwrap_err(),
+        Error::InvalidVoxelSize
+    );
     assert!(compute_metrics_batch(&[], 0.05).unwrap().is_empty());
     assert_eq!(
         compute_metrics_batch(&[], -0.1).unwrap_err(),

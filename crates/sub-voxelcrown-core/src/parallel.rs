@@ -113,11 +113,7 @@ pub fn raycast_batch(
 }
 
 /// Compute hemispherical Sky-View Factor (SVF) at a batch of query origins.
-pub fn compute_svf_batch(
-    grid: &SparseBrickGrid,
-    origins: &[[f32; 3]],
-    n_rays: usize,
-) -> Vec<f32> {
+pub fn compute_svf_batch(grid: &SparseBrickGrid, origins: &[[f32; 3]], n_rays: usize) -> Vec<f32> {
     if origins.is_empty() {
         return Vec::new();
     }

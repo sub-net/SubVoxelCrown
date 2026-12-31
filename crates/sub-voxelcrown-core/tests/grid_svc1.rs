@@ -384,19 +384,70 @@ fn svc1_adversarial_rejection_suite() {
         Error::CorruptCompressedStream("mask stream too short for brick count")
     );
 
-    // 14c. 6 KiB padded mask claiming 2M empty bricks rejected by amplification budget.
-    let mut padded_mask = vec![0u8; 6_004];
-    padded_mask[0..4].copy_from_slice(&(1u32 << 16).to_le_bytes());
-    let bomb_padded_mask = build_compressed_bomb(2_000_000, 0, &padded_mask);
+    // 14c. Brick count exceeding SVC1_MAX_BRICKS is rejected in header validation before allocation.
+    let bomb_over_max = build_compressed_bomb(
+        sub_voxelcrown_core::SVC1_MAX_BRICKS + 1,
+        sub_voxelcrown_core::SVC1_MAX_BRICKS + 1,
+        &(1u32 << 16).to_le_bytes(),
+    );
     assert_eq!(
-        decode_svc1(&bomb_padded_mask).unwrap_err(),
+        decode_svc1(&bomb_over_max).unwrap_err(),
         Error::AllocationLimitExceeded
     );
 }
 
 #[test]
+fn svc1_high_compression_32769_alternating_z_bricks_roundtrip() {
+    // Regression test: 32,769 consecutive Morton bricks with alternating full/empty Z slices
+    // compress to ~3.1 KB while decoding to ~4.26 MB (> 1,024x ratio) — must round-trip cleanly.
+    let n = 32_769usize;
+    let brick = Brick64 {
+        slices: [u64::MAX, 0, u64::MAX, 0, u64::MAX, 0, u64::MAX, 0],
+    };
+    let mut coords = Vec::with_capacity(n);
+    let mut bricks = Vec::with_capacity(n);
+    for m in 0..n as u64 {
+        coords.push(BrickCoord::from_morton_key(m));
+        bricks.push(brick);
+    }
+    let grid = SparseBrickGrid::from_sorted_bricks([0.0, 0.0, 0.0], 0.05, coords, bricks)
+        .expect("build 32,769-brick grid");
+    let wire = encode_svc1(&grid, true).expect("compress 32,769-brick grid");
+    let decoded = decode_svc1(&wire).expect("decode highly compressible valid SVC1 grid");
+    assert_eq!(decoded.brick_count(), n);
+    assert_eq!(decoded.occupied_voxels(), grid.occupied_voxels());
+    assert_eq!(decoded.bricks(), grid.bricks());
+}
+
+#[test]
+fn voxelization_exact_boundary_division_0169_across_all_paths() {
+    // Regression test: `0.169_f32 / 0.169_f32 == 1.0_f64` must map to voxel 1, whereas
+    // `0.169_f32 * (1.0_f64 / 0.169_f32)` rounds to `0.9999999999999999` (voxel 0).
+    let vs = 0.169_f32;
+    let pts = [
+        [0.0_f32, 0.0, 0.0],
+        [vs, vs, vs],
+        [2.0 * vs, 4.0 * vs, 8.0 * vs],
+        [3.0 * vs, 3.0 * vs, 3.0 * vs],
+    ];
+    let g_auto = SparseBrickGrid::from_points(&pts, vs).expect("from_points");
+    let g_orig =
+        SparseBrickGrid::from_points_with_origin(&pts, [0.0, 0.0, 0.0], vs).expect("with_origin");
+    assert_eq!(g_auto, g_orig);
+    assert_eq!(g_auto.world_to_voxel([vs, vs, vs]).unwrap(), [1, 1, 1]);
+    assert!(g_auto.is_occupied(0, 0, 0));
+    assert!(g_auto.is_occupied(1, 1, 1));
+    assert!(g_auto.is_occupied(2, 4, 8));
+    // `3.0_f32 * 0.169_f32` rounds down below exact `3 * 0.169_f32` in f32 -> exact voxel 2.
+    assert!(g_auto.is_occupied(2, 2, 2));
+}
+
+#[test]
 fn rans4_codec_edge_cases() {
-    assert_eq!(decode_rans4(&encode_rans4(&[]), 0).unwrap(), Vec::<u8>::new());
+    assert_eq!(
+        decode_rans4(&encode_rans4(&[]), 0).unwrap(),
+        Vec::<u8>::new()
+    );
     let single = vec![0x5Au8; 1024];
     let enc_s = encode_rans4(&single);
     assert_eq!(enc_s.len(), 34);

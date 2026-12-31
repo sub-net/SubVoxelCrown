@@ -121,7 +121,10 @@ fn parse_points_text(text: &str) -> Result<Vec<[f32; 3]>, String> {
             line.split_whitespace().collect()
         };
         if tokens.len() < 3 {
-            return Err(format!("line {}: expected at least 3 columns (x y z)", line_no + 1));
+            return Err(format!(
+                "line {}: expected at least 3 columns (x y z)",
+                line_no + 1
+            ));
         }
         let parsed = (
             tokens[0].parse::<f32>(),
@@ -137,7 +140,10 @@ fn parse_points_text(text: &str) -> Result<Vec<[f32; 3]>, String> {
                 if pts.is_empty() && line_no == 0 {
                     continue;
                 }
-                return Err(format!("line {}: invalid XYZ coordinates '{line}'", line_no + 1));
+                return Err(format!(
+                    "line {}: invalid XYZ coordinates '{line}'",
+                    line_no + 1
+                ));
             }
         }
     }
@@ -220,7 +226,10 @@ fn cmd_voxelize(args: &[String]) -> Result<(), String> {
     } else {
         println!("points          : {}", pts.len());
         println!("voxel_size_m    : {:.4}", grid.voxel_size_m());
-        println!("origin_xyz_m    : [{:.3}, {:.3}, {:.3}]", origin[0], origin[1], origin[2]);
+        println!(
+            "origin_xyz_m    : [{:.3}, {:.3}, {:.3}]",
+            origin[0], origin[1], origin[2]
+        );
         println!("brick_count     : {bricks}");
         println!("occupied_voxels : {}", grid.occupied_voxels());
         println!("compressed      : {compressed}");
@@ -411,8 +420,16 @@ fn cmd_caliper(args: &[String]) -> Result<(), String> {
         let src_all = load_points_file(l_path)?;
         let dst_band = extract_trunk_band(&dst_all, z_min, z_max, None, None);
         let src_band = extract_trunk_band(&src_all, z_min, z_max, None, None);
-        let dst_ref = if dst_band.len() >= 20 { &dst_band } else { &dst_all };
-        let src_ref = if src_band.len() >= 20 { &src_band } else { &src_all };
+        let dst_ref = if dst_band.len() >= 20 {
+            &dst_band
+        } else {
+            &dst_all
+        };
+        let src_ref = if src_band.len() >= 20 {
+            &src_band
+        } else {
+            &src_all
+        };
         let tf = align_gicp(src_ref, dst_ref, &GicpConfig::default()).map_err(|e| e.to_string())?;
         let mut merged = dst_ref.to_vec();
         merged.extend(src_ref.iter().map(|&p| tf.transform_point(p)));
@@ -503,7 +520,9 @@ fn cmd_raycast(args: &[String]) -> Result<(), String> {
                     return Err("--voxel-size must be > 0".into());
                 }
             }
-            "--origin" => origin = Some(parse_vec3(next_arg(args, &mut i, "--origin")?, "--origin")?),
+            "--origin" => {
+                origin = Some(parse_vec3(next_arg(args, &mut i, "--origin")?, "--origin")?)
+            }
             "--dir" => dir = Some(parse_vec3(next_arg(args, &mut i, "--dir")?, "--dir")?),
             "--max-dist" => {
                 max_dist = parse_f32(next_arg(args, &mut i, "--max-dist")?, "--max-dist")?;
@@ -552,7 +571,10 @@ fn cmd_raycast(args: &[String]) -> Result<(), String> {
             );
         } else {
             println!("mode     : svf");
-            println!("origin_m : [{:.3}, {:.3}, {:.3}]", query[0], query[1], query[2]);
+            println!(
+                "origin_m : [{:.3}, {:.3}, {:.3}]",
+                query[0], query[1], query[2]
+            );
             println!("rays     : {n_rays}");
             println!("svf      : {svf:.4}");
         }
@@ -590,8 +612,14 @@ fn cmd_raycast(args: &[String]) -> Result<(), String> {
                         "position_m : [{:.3}, {:.3}, {:.3}]",
                         h.position_m[0], h.position_m[1], h.position_m[2]
                     );
-                    println!("voxel      : [{}, {}, {}]", h.voxel[0], h.voxel[1], h.voxel[2]);
-                    println!("normal     : [{}, {}, {}]", h.normal[0], h.normal[1], h.normal[2]);
+                    println!(
+                        "voxel      : [{}, {}, {}]",
+                        h.voxel[0], h.voxel[1], h.voxel[2]
+                    );
+                    println!(
+                        "normal     : [{}, {}, {}]",
+                        h.normal[0], h.normal[1], h.normal[2]
+                    );
                 }
                 None => {
                     println!("hit        : false");
@@ -718,19 +746,30 @@ fn cmd_spray_map(args: &[String]) -> Result<(), String> {
                     return Err("--trees must be > 0".into());
                 }
             }
-            "--base-l-ha" => cfg.base_l_ha = parse_f32(next_arg(args, &mut i, "--base-l-ha")?, "--base-l-ha")?,
-            "--min-l-ha" => cfg.min_l_ha = parse_f32(next_arg(args, &mut i, "--min-l-ha")?, "--min-l-ha")?,
-            "--max-l-ha" => cfg.max_l_ha = parse_f32(next_arg(args, &mut i, "--max-l-ha")?, "--max-l-ha")?,
+            "--base-l-ha" => {
+                cfg.base_l_ha = parse_f32(next_arg(args, &mut i, "--base-l-ha")?, "--base-l-ha")?
+            }
+            "--min-l-ha" => {
+                cfg.min_l_ha = parse_f32(next_arg(args, &mut i, "--min-l-ha")?, "--min-l-ha")?
+            }
+            "--max-l-ha" => {
+                cfg.max_l_ha = parse_f32(next_arg(args, &mut i, "--max-l-ha")?, "--max-l-ha")?
+            }
             "--ref-volume" => {
-                cfg.ref_volume_m3 = parse_f32(next_arg(args, &mut i, "--ref-volume")?, "--ref-volume")?;
+                cfg.ref_volume_m3 =
+                    parse_f32(next_arg(args, &mut i, "--ref-volume")?, "--ref-volume")?;
                 if cfg.ref_volume_m3 <= 0.0 {
                     return Err("--ref-volume must be > 0".into());
                 }
             }
-            "--alpha-void" => cfg.alpha_void = parse_f32(next_arg(args, &mut i, "--alpha-void")?, "--alpha-void")?,
+            "--alpha-void" => {
+                cfg.alpha_void = parse_f32(next_arg(args, &mut i, "--alpha-void")?, "--alpha-void")?
+            }
             "--gap-threshold" => {
-                cfg.gap_threshold_m3 =
-                    parse_f32(next_arg(args, &mut i, "--gap-threshold")?, "--gap-threshold")?;
+                cfg.gap_threshold_m3 = parse_f32(
+                    next_arg(args, &mut i, "--gap-threshold")?,
+                    "--gap-threshold",
+                )?;
             }
             "--csv" => as_csv = true,
             "--json" => as_json = true,
@@ -1031,7 +1070,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut last_ev = 0.0f32;
     let mut tree_grid = SparseBrickGrid::from_points(&tree_pts, 0.05).map_err(|e| e.to_string())?;
     for _ in 0..ev_warmup {
-        let g = SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
+        let g =
+            SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
         let m = compute_canopy_metrics(&g, &tree_pts);
         last_ev = black_box(m.voxel_volume_m3);
         tree_grid = g;
@@ -1039,7 +1079,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut ev_times_ms = Vec::with_capacity(ev_iters);
     for _ in 0..ev_iters {
         let t0 = Instant::now();
-        let g = SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
+        let g =
+            SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
         let m = compute_canopy_metrics(&g, &tree_pts);
         black_box(m.voxel_volume_m3);
         ev_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1051,7 +1092,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut voxelize_times_ms = Vec::with_capacity(ev_iters);
     for _ in 0..ev_iters {
         let t0 = Instant::now();
-        let g = SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
+        let g =
+            SparseBrickGrid::from_points(black_box(&tree_pts), 0.05).map_err(|e| e.to_string())?;
         black_box(g.brick_count());
         voxelize_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1314,8 +1356,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 
     // 5. Large multi-scale orchard plot (200,000 pts / ~1,000+ bricks)
     let plot_pts = generate_large_plot_points();
-    let mut plot_grid =
-        SparseBrickGrid::from_points(&plot_pts, 0.05).map_err(|e| e.to_string())?;
+    let mut plot_grid = SparseBrickGrid::from_points(&plot_pts, 0.05).map_err(|e| e.to_string())?;
     for _ in 0..plot_warmup {
         let g =
             SparseBrickGrid::from_points(black_box(&plot_pts), 0.05).map_err(|e| e.to_string())?;
@@ -1447,13 +1488,21 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
     }
     for _ in 0..par_warmup {
-        let svfs = compute_svf_batch(black_box(&dda_grid), black_box(&par_svf_origins), PAR_SVF_RAYS);
+        let svfs = compute_svf_batch(
+            black_box(&dda_grid),
+            black_box(&par_svf_origins),
+            PAR_SVF_RAYS,
+        );
         black_box(svfs.len());
     }
     let mut par_svf_times_ms = Vec::with_capacity(par_iters);
     for _ in 0..par_iters {
         let t0 = Instant::now();
-        let svfs = compute_svf_batch(black_box(&dda_grid), black_box(&par_svf_origins), PAR_SVF_RAYS);
+        let svfs = compute_svf_batch(
+            black_box(&dda_grid),
+            black_box(&par_svf_origins),
+            PAR_SVF_RAYS,
+        );
         black_box(svfs.len());
         par_svf_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1653,7 +1702,10 @@ mod tests {
 
     #[test]
     fn parses_negative_vec3_values() {
-        assert_eq!(parse_vec3("-3,0,1.5", "--origin").unwrap(), [-3.0, 0.0, 1.5]);
+        assert_eq!(
+            parse_vec3("-3,0,1.5", "--origin").unwrap(),
+            [-3.0, 0.0, 1.5]
+        );
     }
 
     #[test]

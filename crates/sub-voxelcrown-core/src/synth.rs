@@ -153,9 +153,12 @@ pub fn generate_porous_crown(cfg: &SyntheticTreeConfig) -> SyntheticCrown {
                 // Slight bias toward outer crown twigs and central branches.
                 let radial_bias = if r2 > 0.72 { 0.35 } else { 0.0 };
                 let jitter = rng.next_signed_f32() * 0.15;
-                let is_outer_anchor =
-                    r2 > 0.88 && ((((ix >> 1) + (iy >> 1) + (iz >> 1)) & 1) == 0);
-                inside_cells.push(([cx + dx, cy + dy, cz + dz], field + radial_bias + jitter, is_outer_anchor));
+                let is_outer_anchor = r2 > 0.88 && ((((ix >> 1) + (iy >> 1) + (iz >> 1)) & 1) == 0);
+                inside_cells.push((
+                    [cx + dx, cy + dy, cz + dz],
+                    field + radial_bias + jitter,
+                    is_outer_anchor,
+                ));
             }
         }
     }
@@ -171,16 +174,12 @@ pub fn generate_porous_crown(cfg: &SyntheticTreeConfig) -> SyntheticCrown {
     }
 
     let target_porosity = cfg.target_porosity.clamp(0.0, 0.95);
-    let target_solid_cells =
-        libm::roundf((total_inside as f32) * (1.0 - target_porosity)).clamp(1.0, total_inside as f32)
-            as usize;
+    let target_solid_cells = libm::roundf((total_inside as f32) * (1.0 - target_porosity))
+        .clamp(1.0, total_inside as f32) as usize;
 
     // Prioritize sparse outer-shell anchors so the outer envelope stays faithful,
     // then select highest-density coherent internal foliage lobes up to target_solid_cells.
-    inside_cells.sort_unstable_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| b.1.total_cmp(&a.1))
-    });
+    inside_cells.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
     inside_cells.truncate(target_solid_cells);
 
     let ground_truth_hull_volume_m3 = (total_inside as f32) * cell_vol;

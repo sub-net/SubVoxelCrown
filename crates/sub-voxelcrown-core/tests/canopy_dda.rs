@@ -69,7 +69,11 @@ fn generate_analytical_porous_crown(
         let cos_t = rng.next_signed_f32();
         let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
         let phi = rng.next_f32() * core::f32::consts::TAU;
-        let c = [u * sin_t * phi.cos(), u * sin_t * phi.sin(), 2.0 + u * cos_t];
+        let c = [
+            u * sin_t * phi.cos(),
+            u * sin_t * phi.sin(),
+            2.0 + u * cos_t,
+        ];
 
         let mut overlaps = false;
         for &(oc, or) in &spheres {
@@ -252,12 +256,12 @@ fn spatial_orientation_asymmetric_landmarks_six_cardinal_dda_and_translation_inv
 
     // Test all 6 cardinal directions (±X, ±Y, ±Z) against every asymmetric voxel!
     let cardinal_dirs: &[([f32; 3], [i8; 3], usize, f32)] = &[
-        ([1.0, 0.0, 0.0], [-1, 0, 0], 0, 0.0),  // shooting +X hits -X face
-        ([-1.0, 0.0, 0.0], [1, 0, 0], 0, 1.0),  // shooting -X hits +X face
-        ([0.0, 1.0, 0.0], [0, -1, 0], 1, 0.0),  // shooting +Y hits -Y face
-        ([0.0, -1.0, 0.0], [0, 1, 0], 1, 1.0),  // shooting -Y hits +Y face
-        ([0.0, 0.0, 1.0], [0, 0, -1], 2, 0.0),  // shooting +Z hits -Z face
-        ([0.0, 0.0, -1.0], [0, 0, 1], 2, 1.0),  // shooting -Z hits +Z face
+        ([1.0, 0.0, 0.0], [-1, 0, 0], 0, 0.0), // shooting +X hits -X face
+        ([-1.0, 0.0, 0.0], [1, 0, 0], 0, 1.0), // shooting -X hits +X face
+        ([0.0, 1.0, 0.0], [0, -1, 0], 1, 0.0), // shooting +Y hits -Y face
+        ([0.0, -1.0, 0.0], [0, 1, 0], 1, 1.0), // shooting -Y hits +Y face
+        ([0.0, 0.0, 1.0], [0, 0, -1], 2, 0.0), // shooting +Z hits -Z face
+        ([0.0, 0.0, -1.0], [0, 0, 1], 2, 1.0), // shooting -Z hits +Z face
     ];
 
     for &target in &voxels {
@@ -277,7 +281,11 @@ fn spatial_orientation_asymmetric_landmarks_six_cardinal_dda_and_translation_inv
                 .unwrap_or_else(|| panic!("missed voxel {:?} along dir {:?}", target, dir));
 
             assert_eq!(hit.voxel, target, "wrong voxel for dir {:?}", dir);
-            assert_eq!(hit.normal, expected_normal, "wrong normal for dir {:?}", dir);
+            assert_eq!(
+                hit.normal, expected_normal,
+                "wrong normal for dir {:?}",
+                dir
+            );
             assert!(
                 (hit.distance_m - standoff).abs() < 1e-4,
                 "wrong distance for voxel {:?} dir {:?}: got {}, expected {}",
@@ -343,7 +351,10 @@ fn svf_empty_enclosed_and_half_wall() {
     // 1. Empty space -> SVF == 1.0
     let empty_grid = SparseBrickGrid::empty([0.0, 0.0, 0.0], 0.1).unwrap();
     let svf_empty = compute_svf(&empty_grid, [0.0, 0.0, 0.0], 256);
-    assert!((svf_empty - 1.0).abs() < 1e-6, "empty SVF must be 1.0, got {svf_empty}");
+    assert!(
+        (svf_empty - 1.0).abs() < 1e-6,
+        "empty SVF must be 1.0, got {svf_empty}"
+    );
 
     // 2. Enclosed hollow brick box -> SVF == 0.0
     let mut box_voxels = Vec::new();
@@ -358,7 +369,10 @@ fn svf_empty_enclosed_and_half_wall() {
     }
     let box_grid = SparseBrickGrid::from_voxels(&box_voxels, [0.0, 0.0, 0.0], 0.1).unwrap();
     let svf_box = compute_svf(&box_grid, [0.8, 0.8, 0.8], 256);
-    assert!((svf_box - 0.0).abs() < 1e-6, "enclosed box SVF must be 0.0, got {svf_box}");
+    assert!(
+        (svf_box - 0.0).abs() < 1e-6,
+        "enclosed box SVF must be 0.0, got {svf_box}"
+    );
 
     // 3. Large vertical half-wall immediately to +X of origin -> SVF in 0.48..=0.52.
     // Wall at x = 0 (spans [0.0, 1.0]), y in [-64, 64), z in [0, 64), voxel size = 1.0 m.
@@ -673,12 +687,7 @@ fn raycast_dda_packet4_bit_exact_parity_dense_cardinal_and_hash() {
     assert!(packet_hits > 40 && packet_hits < 240);
 
     // 2. Mixed edge-case packet: non-unit hit, AABB miss, zero-dir invalid, NaN origin.
-    let mixed_origins = [
-        origin,
-        [100.0, 100.0, 100.0],
-        origin,
-        [f32::NAN, 0.0, 0.0],
-    ];
+    let mixed_origins = [origin, [100.0, 100.0, 100.0], origin, [f32::NAN, 0.0, 0.0]];
     let mixed_dirs = [
         [0.0, 0.0, 3.5],
         [1.0, 0.0, 0.0],
@@ -1096,7 +1105,11 @@ fn dda_large_finite_coordinates_terminate_immediately() {
 
     let cases: &[([f32; 3], [f32; 3], f32)] = &[
         ([-33_554_436.0, 0.5, -25_165_830.0], [0.8, 0.0, 0.6], 1.0e8),
-        ([-33_554_436.0, 0.5, -25_165_830.0], [0.8, 0.0, 0.6], f32::MAX),
+        (
+            [-33_554_436.0, 0.5, -25_165_830.0],
+            [0.8, 0.0, 0.6],
+            f32::MAX,
+        ),
         ([0.5, -33_554_436.0, -25_165_830.0], [0.0, 0.8, 0.6], 1.0e8),
         ([33_554_436.0, 0.5, 25_165_830.0], [-0.8, 0.0, -0.6], 1.0e8),
     ];
@@ -1191,7 +1204,10 @@ fn dda_empty_z_slice_skip_preserves_exact_hit_and_tie_semantics() {
     let pen_skip = compute_spray_penetration(&g_skip, &nozzle_xz);
     let pen_noskip = compute_spray_penetration(&g_noskip, &nozzle_xz);
     assert_eq!(pen_skip.hit_fraction, pen_noskip.hit_fraction);
-    assert_eq!(pen_skip.mean_optical_depth_m, pen_noskip.mean_optical_depth_m);
+    assert_eq!(
+        pen_skip.mean_optical_depth_m,
+        pen_noskip.mean_optical_depth_m
+    );
 }
 
 #[test]
@@ -1211,7 +1227,10 @@ fn ray_validation_parity_svf_non_finite_and_spray_map_f64_guard() {
     // Non-positive or non-finite max_dist_m, non-finite origin/dir, zero dir -> None in both.
     for &bad_dist in &[0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert!(raycast_dda(&grid, origin, dir, bad_dist).is_none());
-        assert_eq!(raycast_dda_packet4(&grid, [origin; 4], [dir; 4], bad_dist), [None; 4]);
+        assert_eq!(
+            raycast_dda_packet4(&grid, [origin; 4], [dir; 4], bad_dist),
+            [None; 4]
+        );
     }
     let bad_rays: &[([f32; 3], [f32; 3])] = &[
         ([f32::NAN, 0.5, 0.5], dir),
@@ -1355,4 +1374,21 @@ fn alpha_shape_no_hull_inflation_when_all_tris_exceed_alpha() {
         m3.hull_volume_m3,
         m3.voxel_volume_m3
     );
+}
+
+#[test]
+fn dda_large_finite_ray_no_floor_underflow() {
+    // Regression test: `origin = (0.5, 0.5, 2e38)`, `dir = (-1e-10, 0, -1)`, `range = 3e38`
+    // computes `coord = -2e28_f32` in `initial_voxel`; `fast_floor_i32` must saturate to
+    // `i32::MIN` instead of panicking or wrapping `i32::MIN - 1` to `i32::MAX`.
+    let grid = SparseBrickGrid::from_voxels(&[[0, 0, 0], [7, 0, 0]], [0.0, 0.0, 0.0], 1.0).unwrap();
+    let origin = [0.5_f32, 0.5, 2.0e38];
+    let dir = [-1.0e-10_f32, 0.0, -1.0];
+    let max_dist = 3.0e38_f32;
+    let h_scalar = raycast_dda(&grid, origin, dir, max_dist);
+    let h_pkt = raycast_dda_packet4(&grid, [origin; 4], [dir; 4], max_dist);
+    assert_eq!(h_pkt[0], h_scalar);
+    if let Some(hit) = h_scalar {
+        assert_eq!(hit.voxel, [0, 0, 0]);
+    }
 }

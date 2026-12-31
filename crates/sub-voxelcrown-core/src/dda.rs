@@ -169,7 +169,7 @@ enum FineHitRaw {
 #[inline(always)]
 fn fast_floor_i32(x: f32) -> i32 {
     let i = x as i32;
-    i - i32::from(x < (i as f32))
+    i.saturating_sub(i32::from(x < (i as f32)))
 }
 
 /// Returns `true` iff every component of `v` is finite (avoids sum overflow false negatives).
@@ -247,7 +247,13 @@ fn slab_aabb_3d(
     } else {
         2
     };
-    (t_enter, t_exit, enter_axis, [inv_x, inv_y, inv_z], [sx, sy, sz])
+    (
+        t_enter,
+        t_exit,
+        enter_axis,
+        [inv_x, inv_y, inv_z],
+        [sx, sy, sz],
+    )
 }
 
 /// Compute initial global voxel coordinate on one axis at `t_enter`, clamping inside `[min_b*8, (max_b+1)*8-1]`
@@ -270,7 +276,7 @@ fn initial_voxel(
     let coord = ro + rd * t_enter;
     let mut v = fast_floor_i32(coord);
     if step < 0 && coord == (v as f32) {
-        v -= 1;
+        v = v.saturating_sub(1);
     }
     v.clamp(min_v, max_v)
 }
@@ -280,7 +286,7 @@ fn local_entry(ro: f32, rd: f32, t: f32, brick_base_v: i32, step: i32) -> i32 {
     let coord = ro + rd * t - (brick_base_v as f32);
     let mut l = fast_floor_i32(coord);
     if step < 0 && coord == (l as f32) {
-        l -= 1;
+        l = l.saturating_sub(1);
     }
     l.clamp(0, 7)
 }
@@ -349,17 +355,29 @@ fn traverse_brick_hit_core(
     let vz0 = bz * 8;
 
     let mut lx = if last_axis == 0 && t_brick_enter > 0.0 {
-        if sx > 0 { 0 } else { 7 }
+        if sx > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[0], rd[0], t_brick_enter, vx0, sx)
     };
     let mut ly = if last_axis == 1 && t_brick_enter > 0.0 {
-        if sy > 0 { 0 } else { 7 }
+        if sy > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[1], rd[1], t_brick_enter, vy0, sy)
     };
     let mut lz = if last_axis == 2 && t_brick_enter > 0.0 {
-        if sz > 0 { 0 } else { 7 }
+        if sz > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[2], rd[2], t_brick_enter, vz0, sz)
     };
@@ -518,13 +536,49 @@ fn raycast_dda_dense(
 ) -> Option<RayHit> {
     let [sx, sy, sz] = step;
 
-    let bx0 = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
-    let by0 = initial_voxel(ro[1], rd[1], t_enter, enter_axis == 1, sy, min_b[1], max_b[1]) >> 3;
-    let bz0 = initial_voxel(ro[2], rd[2], t_enter, enter_axis == 2, sz, min_b[2], max_b[2]) >> 3;
+    let bx0 = initial_voxel(
+        ro[0],
+        rd[0],
+        t_enter,
+        enter_axis == 0,
+        sx,
+        min_b[0],
+        max_b[0],
+    ) >> 3;
+    let by0 = initial_voxel(
+        ro[1],
+        rd[1],
+        t_enter,
+        enter_axis == 1,
+        sy,
+        min_b[1],
+        max_b[1],
+    ) >> 3;
+    let bz0 = initial_voxel(
+        ro[2],
+        rd[2],
+        t_enter,
+        enter_axis == 2,
+        sz,
+        min_b[2],
+        max_b[2],
+    ) >> 3;
 
-    let t_delta_vx = if sx != 0 { inv_d[0].abs() } else { f32::INFINITY };
-    let t_delta_vy = if sy != 0 { inv_d[1].abs() } else { f32::INFINITY };
-    let t_delta_vz = if sz != 0 { inv_d[2].abs() } else { f32::INFINITY };
+    let t_delta_vx = if sx != 0 {
+        inv_d[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vy = if sy != 0 {
+        inv_d[1].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vz = if sz != 0 {
+        inv_d[2].abs()
+    } else {
+        f32::INFINITY
+    };
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
     let t_delta_bz = 8.0 * t_delta_vz;
@@ -678,13 +732,49 @@ fn raycast_dda_hash(
 ) -> Option<RayHit> {
     let [sx, sy, sz] = step;
 
-    let mut bx = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
-    let mut by = initial_voxel(ro[1], rd[1], t_enter, enter_axis == 1, sy, min_b[1], max_b[1]) >> 3;
-    let mut bz = initial_voxel(ro[2], rd[2], t_enter, enter_axis == 2, sz, min_b[2], max_b[2]) >> 3;
+    let mut bx = initial_voxel(
+        ro[0],
+        rd[0],
+        t_enter,
+        enter_axis == 0,
+        sx,
+        min_b[0],
+        max_b[0],
+    ) >> 3;
+    let mut by = initial_voxel(
+        ro[1],
+        rd[1],
+        t_enter,
+        enter_axis == 1,
+        sy,
+        min_b[1],
+        max_b[1],
+    ) >> 3;
+    let mut bz = initial_voxel(
+        ro[2],
+        rd[2],
+        t_enter,
+        enter_axis == 2,
+        sz,
+        min_b[2],
+        max_b[2],
+    ) >> 3;
 
-    let t_delta_vx = if sx != 0 { inv_d[0].abs() } else { f32::INFINITY };
-    let t_delta_vy = if sy != 0 { inv_d[1].abs() } else { f32::INFINITY };
-    let t_delta_vz = if sz != 0 { inv_d[2].abs() } else { f32::INFINITY };
+    let t_delta_vx = if sx != 0 {
+        inv_d[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vy = if sy != 0 {
+        inv_d[1].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vz = if sz != 0 {
+        inv_d[2].abs()
+    } else {
+        f32::INFINITY
+    };
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
     let t_delta_bz = 8.0 * t_delta_vz;
@@ -820,7 +910,11 @@ pub fn raycast_dda(
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
     let max_b = [i32::from(bb[3]), i32::from(bb[4]), i32::from(bb[5])];
-    let bmin = [(min_b[0] * 8) as f32, (min_b[1] * 8) as f32, (min_b[2] * 8) as f32];
+    let bmin = [
+        (min_b[0] * 8) as f32,
+        (min_b[1] * 8) as f32,
+        (min_b[2] * 8) as f32,
+    ];
     let bmax = [
         ((max_b[0] + 1) * 8) as f32,
         ((max_b[1] + 1) * 8) as f32,
@@ -1184,12 +1278,20 @@ fn traverse_brick_any_hit_upward(
     let vz0 = bz * 8;
 
     let mut lx = if last_axis == 0 && t_brick_enter > 0.0 {
-        if sx > 0 { 0 } else { 7 }
+        if sx > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[0], rd[0], t_brick_enter, vx0, sx)
     };
     let mut ly = if last_axis == 1 && t_brick_enter > 0.0 {
-        if sy > 0 { 0 } else { 7 }
+        if sy > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[1], rd[1], t_brick_enter, vy0, sy)
     };
@@ -1327,12 +1429,44 @@ fn raycast_any_hit_dense_upward(
     min_b: [i32; 3],
     max_b: [i32; 3],
 ) -> bool {
-    let bx0 = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
-    let by0 = initial_voxel(ro[1], rd[1], t_enter, enter_axis == 1, sy, min_b[1], max_b[1]) >> 3;
-    let bz0 = initial_voxel(ro[2], rd[2], t_enter, enter_axis == 2, 1, min_b[2], max_b[2]) >> 3;
+    let bx0 = initial_voxel(
+        ro[0],
+        rd[0],
+        t_enter,
+        enter_axis == 0,
+        sx,
+        min_b[0],
+        max_b[0],
+    ) >> 3;
+    let by0 = initial_voxel(
+        ro[1],
+        rd[1],
+        t_enter,
+        enter_axis == 1,
+        sy,
+        min_b[1],
+        max_b[1],
+    ) >> 3;
+    let bz0 = initial_voxel(
+        ro[2],
+        rd[2],
+        t_enter,
+        enter_axis == 2,
+        1,
+        min_b[2],
+        max_b[2],
+    ) >> 3;
 
-    let t_delta_vx = if sx != 0 { inv_d[0].abs() } else { f32::INFINITY };
-    let t_delta_vy = if sy != 0 { inv_d[1].abs() } else { f32::INFINITY };
+    let t_delta_vx = if sx != 0 {
+        inv_d[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vy = if sy != 0 {
+        inv_d[1].abs()
+    } else {
+        f32::INFINITY
+    };
     let t_delta_vz = inv_d[2]; // rd[2] > 0 always
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
@@ -1603,12 +1737,44 @@ fn raycast_any_hit_hash_upward(
     min_b: [i32; 3],
     max_b: [i32; 3],
 ) -> bool {
-    let mut bx = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
-    let mut by = initial_voxel(ro[1], rd[1], t_enter, enter_axis == 1, sy, min_b[1], max_b[1]) >> 3;
-    let mut bz = initial_voxel(ro[2], rd[2], t_enter, enter_axis == 2, 1, min_b[2], max_b[2]) >> 3;
+    let mut bx = initial_voxel(
+        ro[0],
+        rd[0],
+        t_enter,
+        enter_axis == 0,
+        sx,
+        min_b[0],
+        max_b[0],
+    ) >> 3;
+    let mut by = initial_voxel(
+        ro[1],
+        rd[1],
+        t_enter,
+        enter_axis == 1,
+        sy,
+        min_b[1],
+        max_b[1],
+    ) >> 3;
+    let mut bz = initial_voxel(
+        ro[2],
+        rd[2],
+        t_enter,
+        enter_axis == 2,
+        1,
+        min_b[2],
+        max_b[2],
+    ) >> 3;
 
-    let t_delta_vx = if sx != 0 { inv_d[0].abs() } else { f32::INFINITY };
-    let t_delta_vy = if sy != 0 { inv_d[1].abs() } else { f32::INFINITY };
+    let t_delta_vx = if sx != 0 {
+        inv_d[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vy = if sy != 0 {
+        inv_d[1].abs()
+    } else {
+        f32::INFINITY
+    };
     let t_delta_vz = inv_d[2];
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
@@ -1703,17 +1869,29 @@ fn traverse_brick_optical(
     let vz0 = bz * 8;
 
     let mut lx = if last_axis == 0 && t_brick_enter > 0.0 {
-        if sx > 0 { 0 } else { 7 }
+        if sx > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[0], rd[0], t_brick_enter, vx0, sx)
     };
     let mut ly = if last_axis == 1 && t_brick_enter > 0.0 {
-        if sy > 0 { 0 } else { 7 }
+        if sy > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[1], rd[1], t_brick_enter, vy0, sy)
     };
     let mut lz = if last_axis == 2 && t_brick_enter > 0.0 {
-        if sz > 0 { 0 } else { 7 }
+        if sz > 0 {
+            0
+        } else {
+            7
+        }
     } else {
         local_entry(ro[2], rd[2], t_brick_enter, vz0, sz)
     };
@@ -1832,13 +2010,49 @@ fn trace_optical_depth_clipped(
 ) -> (Option<f32>, f32) {
     let [sx, sy, sz] = step;
 
-    let bx0 = initial_voxel(ro[0], rd[0], t_enter, enter_axis == 0, sx, min_b[0], max_b[0]) >> 3;
-    let by0 = initial_voxel(ro[1], rd[1], t_enter, enter_axis == 1, sy, min_b[1], max_b[1]) >> 3;
-    let bz0 = initial_voxel(ro[2], rd[2], t_enter, enter_axis == 2, sz, min_b[2], max_b[2]) >> 3;
+    let bx0 = initial_voxel(
+        ro[0],
+        rd[0],
+        t_enter,
+        enter_axis == 0,
+        sx,
+        min_b[0],
+        max_b[0],
+    ) >> 3;
+    let by0 = initial_voxel(
+        ro[1],
+        rd[1],
+        t_enter,
+        enter_axis == 1,
+        sy,
+        min_b[1],
+        max_b[1],
+    ) >> 3;
+    let bz0 = initial_voxel(
+        ro[2],
+        rd[2],
+        t_enter,
+        enter_axis == 2,
+        sz,
+        min_b[2],
+        max_b[2],
+    ) >> 3;
 
-    let t_delta_vx = if sx != 0 { inv_d[0].abs() } else { f32::INFINITY };
-    let t_delta_vy = if sy != 0 { inv_d[1].abs() } else { f32::INFINITY };
-    let t_delta_vz = if sz != 0 { inv_d[2].abs() } else { f32::INFINITY };
+    let t_delta_vx = if sx != 0 {
+        inv_d[0].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vy = if sy != 0 {
+        inv_d[1].abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_delta_vz = if sz != 0 {
+        inv_d[2].abs()
+    } else {
+        f32::INFINITY
+    };
     let t_delta_bx = 8.0 * t_delta_vx;
     let t_delta_by = 8.0 * t_delta_vy;
     let t_delta_bz = 8.0 * t_delta_vz;
@@ -2002,7 +2216,10 @@ fn trace_optical_depth_clipped(
         }
     }
 
-    (first_hit_vox.map(|t| t * voxel_size_m), occupied_vox_len * voxel_size_m)
+    (
+        first_hit_vox.map(|t| t * voxel_size_m),
+        occupied_vox_len * voxel_size_m,
+    )
 }
 
 /// Compute local hemispherical Sky-View Factor (`0.0..=1.0`) from `origin` using
@@ -2054,7 +2271,11 @@ pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
     let max_b = [i32::from(bb[3]), i32::from(bb[4]), i32::from(bb[5])];
-    let bmin = [(min_b[0] * 8) as f32, (min_b[1] * 8) as f32, (min_b[2] * 8) as f32];
+    let bmin = [
+        (min_b[0] * 8) as f32,
+        (min_b[1] * 8) as f32,
+        (min_b[2] * 8) as f32,
+    ];
     let bmax = [
         ((max_b[0] + 1) * 8) as f32,
         ((max_b[1] + 1) * 8) as f32,
@@ -2129,11 +2350,7 @@ pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f
         let cos_theta = ((i as f64) + 0.5) * inv_n;
         let ct_f32 = cos_theta as f32;
         let st_f32 = sqrt_f32((1.0 - ct_f32 * ct_f32).max(0.0));
-        let rd = [
-            st_f32 * (cos_phi as f32),
-            st_f32 * (sin_phi as f32),
-            ct_f32,
-        ];
+        let rd = [st_f32 * (cos_phi as f32), st_f32 * (sin_phi as f32), ct_f32];
         total_weight += cos_theta;
 
         let (tx_near, tx_far, inv_x, sx) = slab_axis(ro[0], rd[0], bmin[0], bmax[0]);
@@ -2195,10 +2412,7 @@ pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f
 
 /// Cast a side-row sprayer nozzle ray fan through the sparse canopy grid,
 /// recording Beer-Lambert optical interception depth, first-hit depth, and exit transmission.
-pub fn compute_spray_penetration(
-    grid: &SparseBrickGrid,
-    cfg: &NozzleConfig,
-) -> SprayPenetration {
+pub fn compute_spray_penetration(grid: &SparseBrickGrid, cfg: &NozzleConfig) -> SprayPenetration {
     let n_rays = cfg.n_rays;
     if n_rays == 0
         || !cfg.max_dist_m.is_finite()
@@ -2248,7 +2462,10 @@ pub fn compute_spray_penetration(
     let inv_u = 1.0 / sqrt_f32((ux * ux + uy * uy + uz * uz).max(1e-24));
     let up_fan = [ux * inv_u, uy * inv_u, uz * inv_u];
 
-    let half_angle = cfg.fan_half_angle_rad.abs().min(core::f32::consts::FRAC_PI_2);
+    let half_angle = cfg
+        .fan_half_angle_rad
+        .abs()
+        .min(core::f32::consts::FRAC_PI_2);
     let k_ext = cfg.extinction_coeff.max(0.0);
 
     // Hoist grid metadata once across the entire fan.
@@ -2267,7 +2484,11 @@ pub fn compute_spray_penetration(
     let bb = grid.bbox_bricks();
     let min_b = [i32::from(bb[0]), i32::from(bb[1]), i32::from(bb[2])];
     let max_b = [i32::from(bb[3]), i32::from(bb[4]), i32::from(bb[5])];
-    let bmin = [(min_b[0] * 8) as f32, (min_b[1] * 8) as f32, (min_b[2] * 8) as f32];
+    let bmin = [
+        (min_b[0] * 8) as f32,
+        (min_b[1] * 8) as f32,
+        (min_b[2] * 8) as f32,
+    ];
     let bmax = [
         ((max_b[0] + 1) * 8) as f32,
         ((max_b[1] + 1) * 8) as f32,

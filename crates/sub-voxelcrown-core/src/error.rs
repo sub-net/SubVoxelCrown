@@ -75,7 +75,9 @@ impl fmt::Display for Error {
             Self::OccupiedCountMismatch => {
                 f.write_str("SVC1 header occupied_voxels does not match decoded bricks")
             }
-            Self::InvalidBbox => f.write_str("SVC1 header bbox_bricks does not match decoded coords"),
+            Self::InvalidBbox => {
+                f.write_str("SVC1 header bbox_bricks does not match decoded coords")
+            }
             Self::CorruptCompressedStream(msg) => {
                 write!(f, "corrupt compressed SVC1 stream: {msg}")
             }

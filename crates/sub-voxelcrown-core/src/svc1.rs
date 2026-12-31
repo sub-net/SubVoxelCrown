@@ -42,9 +42,6 @@ pub const SVC1_MAX_BRICKS: u32 = 2_000_000;
 /// Maximum total decoded grid memory (`coords + bricks + index + lookup`) permitted during decode.
 const SVC1_MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
-/// Maximum decoded-to-compressed amplification ratio permitted above 1,024 bricks.
-const SVC1_MAX_AMPLIFICATION: usize = 1_024;
-
 /// Mathematical upper bound on binary rANS decisions per 16-bit renormalization word.
 /// Every `SVC1` v1 context probability is clamped to `[8, 4088]`, so each 16-bit renorm
 /// step carries at most `log2(65408) / log2(4096 / 4088) ~= 5672` decisions.
@@ -315,9 +312,7 @@ pub fn read_svc1_header(bytes: &[u8]) -> Result<Svc1Header, Error> {
         f32::from_le_bytes(bytes[16..20].try_into().unwrap()),
         f32::from_le_bytes(bytes[20..24].try_into().unwrap()),
     ];
-    if !origin_xyz_m[0].is_finite()
-        || !origin_xyz_m[1].is_finite()
-        || !origin_xyz_m[2].is_finite()
+    if !origin_xyz_m[0].is_finite() || !origin_xyz_m[1].is_finite() || !origin_xyz_m[2].is_finite()
     {
         return Err(Error::InvalidOrigin);
     }
@@ -757,18 +752,15 @@ fn process_brick_range<const EMIT: bool>(
 
     for (bi, brick) in bricks[start..end].iter().enumerate() {
         let c = coords[start + bi];
-        let left_brick = c
-            .x
-            .checked_sub(1)
-            .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z));
-        let back_brick = c
-            .y
-            .checked_sub(1)
-            .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z));
-        let below_brick = c
-            .z
-            .checked_sub(1)
-            .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz));
+        let left_brick =
+            c.x.checked_sub(1)
+                .and_then(|nx| grid.get_brick_xyz(nx, c.y, c.z));
+        let back_brick =
+            c.y.checked_sub(1)
+                .and_then(|ny| grid.get_brick_xyz(c.x, ny, c.z));
+        let below_brick =
+            c.z.checked_sub(1)
+                .and_then(|nz| grid.get_brick_xyz(c.x, c.y, nz));
 
         let mut prev_slice = below_brick.map_or(0u64, |b| b.slices[7]);
         let mut prev_z_ne = usize::from(prev_slice != 0);
@@ -1074,9 +1066,11 @@ fn decode_compressed_payload(
     // Information-theoretic lower bound on binary rANS mask stream length:
     // every brick emits >= 8 Z-slice decisions and every non-empty Z-slice emits 64 voxel decisions.
     let renorm_words = ((mask_stream.len() - 4) / 2) as u64;
-    let min_decisions = (brick_count as u64)
-        .saturating_mul(8)
-        .saturating_add(u64::from(expected_occupied_voxels).div_ceil(64).saturating_mul(64));
+    let min_decisions = (brick_count as u64).saturating_mul(8).saturating_add(
+        u64::from(expected_occupied_voxels)
+            .div_ceil(64)
+            .saturating_mul(64),
+    );
     let max_decisions = renorm_words
         .saturating_add(1)
         .saturating_mul(MAX_DECISIONS_PER_RENORM_WORD);
@@ -1086,14 +1080,11 @@ fn decode_compressed_payload(
         ));
     }
 
-    // Hard decoded memory budget and compressed-to-decoded amplification guard.
+    // Hard decoded memory budget (entropy lower bound `min_decisions <= max_decisions`
+    // and fallible reservations bound compressed payload amplification without rejecting
+    // valid highly compressible sparse brick grids).
     let decoded_bytes = estimate_decoded_bytes(brick_count)?;
     if decoded_bytes > SVC1_MAX_DECODED_BYTES {
-        return Err(Error::AllocationLimitExceeded);
-    }
-    if brick_count > 1_024
-        && decoded_bytes > payload.len().saturating_mul(SVC1_MAX_AMPLIFICATION)
-    {
         return Err(Error::AllocationLimitExceeded);
     }
 
@@ -1153,7 +1144,9 @@ fn decode_compressed_payload(
         coords.push(c);
     }
     if cpos != coord_bytes.len() {
-        return Err(Error::CorruptCompressedStream("coord stream trailing bytes"));
+        return Err(Error::CorruptCompressedStream(
+            "coord stream trailing bytes",
+        ));
     }
 
     let bbox_bricks = [min_x, min_y, min_z, max_x, max_y, max_z];
@@ -1187,21 +1180,18 @@ fn decode_compressed_payload(
             }
         };
 
-        let left_slices = c
-            .x
-            .checked_sub(1)
-            .and_then(|nx| lookup_prior(nx, c.y, c.z))
-            .map(|b| b.slices);
-        let back_slices = c
-            .y
-            .checked_sub(1)
-            .and_then(|ny| lookup_prior(c.x, ny, c.z))
-            .map(|b| b.slices);
-        let below_top = c
-            .z
-            .checked_sub(1)
-            .and_then(|nz| lookup_prior(c.x, c.y, nz))
-            .map_or(0u64, |b| b.slices[7]);
+        let left_slices =
+            c.x.checked_sub(1)
+                .and_then(|nx| lookup_prior(nx, c.y, c.z))
+                .map(|b| b.slices);
+        let back_slices =
+            c.y.checked_sub(1)
+                .and_then(|ny| lookup_prior(c.x, ny, c.z))
+                .map(|b| b.slices);
+        let below_top =
+            c.z.checked_sub(1)
+                .and_then(|nz| lookup_prior(c.x, c.y, nz))
+                .map_or(0u64, |b| b.slices[7]);
 
         let mut brick = Brick64::EMPTY;
         let mut prev_slice = below_top;
@@ -1298,11 +1288,7 @@ fn decode_compressed_payload(
                             let mut left_bit = 1usize;
                             for x in (hit_x + 1)..8u32 {
                                 let b = decode_voxel_bit_fast(
-                                    &mut state,
-                                    &mut pos,
-                                    fast,
-                                    &mut ctx_v,
-                                    left_bit,
+                                    &mut state, &mut pos, fast, &mut ctx_v, left_bit,
                                 );
                                 left_bit = b;
                                 cur_row |= (b as u8) << x;

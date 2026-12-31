@@ -776,14 +776,14 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelcrown-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-voxelcrown-core",
 ]
 
 [[package]]
 name = "sub-voxelcrown-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
  "rayon",
@@ -791,14 +791,14 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelcrown-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-voxelcrown-core",
 ]
 
 [[package]]
 name = "sub-voxelcrown-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "js-sys",
  "sub-voxelcrown-core",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "sub-voxelcrown-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "naga",

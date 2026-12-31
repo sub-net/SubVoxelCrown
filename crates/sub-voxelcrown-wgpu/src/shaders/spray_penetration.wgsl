@@ -260,8 +260,6 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (occ_bit != 0u) {
             let slot = dense_lut[lut_idx];
             if (slot != EMPTY_BRICK_SLOT) {
-                let t_brick_exit = min(min(t_max_bx, t_max_by), min(t_max_bz, t_exit));
-
                 var lx: i32;
                 if (last_axis == 0 && t_brick_enter > 0.0) {
                     lx = select(7, 0, sx > 0);
@@ -297,7 +295,7 @@ fn spray_penetration(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
 
                     if ((w_lo | w_hi) == 0u) {
-                        if (t_max_vz > t_brick_exit || sz == 0) {
+                        if (t_max_vz > t_exit || sz == 0) {
                             break;
                         }
                         if (sx != 0) {

@@ -222,7 +222,7 @@ pub(crate) fn quantize_chunk8_f32_scalar(
 pub(crate) fn quantize_chunk8_f64_nonneg_scalar(
     pts: &[[f32; 3]; 8],
     origin: [f64; 3],
-    inv_voxel: f64,
+    voxel_size: f64,
 ) -> ([u32; 8], [u32; 8], [u32; 8]) {
     let mut vx = [0u32; 8];
     let mut vy = [0u32; 8];
@@ -230,9 +230,9 @@ pub(crate) fn quantize_chunk8_f64_nonneg_scalar(
     let [ox, oy, oz] = origin;
     for i in 0..8 {
         let [px, py, pz] = pts[i];
-        vx[i] = ((f64::from(px) - ox) * inv_voxel) as i32 as u32;
-        vy[i] = ((f64::from(py) - oy) * inv_voxel) as i32 as u32;
-        vz[i] = ((f64::from(pz) - oz) * inv_voxel) as i32 as u32;
+        vx[i] = ((f64::from(px) - ox) / voxel_size) as i32 as u32;
+        vy[i] = ((f64::from(py) - oy) / voxel_size) as i32 as u32;
+        vz[i] = ((f64::from(pz) - oz) / voxel_size) as i32 as u32;
     }
     (vx, vy, vz)
 }
@@ -362,30 +362,30 @@ pub(crate) fn quantize_chunk8_f32(
 
 /// Bit-exact `f64` non-negative voxel quantization for 8 points (`pts[i] >= origin`).
 ///
-/// Matches `((f64::from(p) - origin) * inv_voxel) as i32 as u32` bit-for-bit across all backends.
+/// Matches `((f64::from(p) - origin) / voxel_size) as i32 as u32` bit-for-bit across all backends.
 #[inline]
 pub(crate) fn quantize_chunk8_f64_nonneg(
     pts: &[[f32; 3]; 8],
     origin: [f64; 3],
-    inv_voxel: f64,
+    voxel_size: f64,
 ) -> ([u32; 8], [u32; 8], [u32; 8]) {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx2() {
             // SAFETY: `has_avx2()` verified AVX2 support.
-            return unsafe { x86::quantize_chunk8_f64_nonneg_avx2(pts, origin, inv_voxel) };
+            return unsafe { x86::quantize_chunk8_f64_nonneg_avx2(pts, origin, voxel_size) };
         }
         // SAFETY: `target_feature = "sse2"` is enabled at compile time.
-        unsafe { x86::quantize_chunk8_f64_nonneg_sse2(pts, origin, inv_voxel) }
+        unsafe { x86::quantize_chunk8_f64_nonneg_sse2(pts, origin, voxel_size) }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: `target_feature = "neon"` is enabled at compile time.
-        unsafe { neon::quantize_chunk8_f64_nonneg_neon(pts, origin, inv_voxel) }
+        unsafe { neon::quantize_chunk8_f64_nonneg_neon(pts, origin, voxel_size) }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        wasm::quantize_chunk8_f64_nonneg_wasm(pts, origin, inv_voxel)
+        wasm::quantize_chunk8_f64_nonneg_wasm(pts, origin, voxel_size)
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
@@ -393,7 +393,7 @@ pub(crate) fn quantize_chunk8_f64_nonneg(
         all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
-        quantize_chunk8_f64_nonneg_scalar(pts, origin, inv_voxel)
+        quantize_chunk8_f64_nonneg_scalar(pts, origin, voxel_size)
     }
 }
 
@@ -471,7 +471,14 @@ pub(crate) fn min_dist_sq_soa_excluding(
     if skip_idx >= n {
         return min_dist_sq_soa(qx, qy, qz, &xs[..n], &ys[..n], &zs[..n]);
     }
-    let (d_lo, i_lo) = min_dist_sq_soa(qx, qy, qz, &xs[..skip_idx], &ys[..skip_idx], &zs[..skip_idx]);
+    let (d_lo, i_lo) = min_dist_sq_soa(
+        qx,
+        qy,
+        qz,
+        &xs[..skip_idx],
+        &ys[..skip_idx],
+        &zs[..skip_idx],
+    );
     let hi = skip_idx + 1;
     let (d_hi, i_hi_rel) = min_dist_sq_soa(qx, qy, qz, &xs[hi..n], &ys[hi..n], &zs[hi..n]);
     if d_hi < d_lo {
@@ -549,7 +556,7 @@ pub(crate) fn dist_sq_soa(
 pub(crate) fn scatter_small_dense_f64(
     points: &[[f32; 3]],
     origin: [f64; 3],
-    inv: f64,
+    voxel_size: f64,
     shift_y: u32,
     shift_z: u32,
     dense: &mut [Brick64],
@@ -560,14 +567,18 @@ pub(crate) fn scatter_small_dense_f64(
         if points.len() >= 8 && has_avx2() {
             // SAFETY: `has_avx2()` verified AVX2 support.
             unsafe {
-                x86::scatter_small_dense_f64_avx2(points, origin, inv, shift_y, shift_z, dense);
+                x86::scatter_small_dense_f64_avx2(
+                    points, origin, voxel_size, shift_y, shift_z, dense,
+                );
             }
             return;
         }
         if points.len() >= 8 {
             // SAFETY: `target_feature = "sse2"` is enabled at compile time.
             unsafe {
-                x86::scatter_small_dense_f64_sse2(points, origin, inv, shift_y, shift_z, dense);
+                x86::scatter_small_dense_f64_sse2(
+                    points, origin, voxel_size, shift_y, shift_z, dense,
+                );
             }
             return;
         }
@@ -577,7 +588,9 @@ pub(crate) fn scatter_small_dense_f64(
         if points.len() >= 8 {
             // SAFETY: `target_feature = "neon"` is enabled at compile time.
             unsafe {
-                neon::scatter_small_dense_f64_neon(points, origin, inv, shift_y, shift_z, dense);
+                neon::scatter_small_dense_f64_neon(
+                    points, origin, voxel_size, shift_y, shift_z, dense,
+                );
             }
             return;
         }
@@ -585,18 +598,18 @@ pub(crate) fn scatter_small_dense_f64(
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
         if points.len() >= 8 {
-            wasm::scatter_small_dense_f64_wasm(points, origin, inv, shift_y, shift_z, dense);
+            wasm::scatter_small_dense_f64_wasm(points, origin, voxel_size, shift_y, shift_z, dense);
             return;
         }
     }
-    scatter_small_dense_f64_scalar(points, origin, inv, shift_y, shift_z, dense);
+    scatter_small_dense_f64_scalar(points, origin, voxel_size, shift_y, shift_z, dense);
 }
 
 #[inline]
 pub(crate) fn scatter_small_dense_f64_scalar(
     points: &[[f32; 3]],
     origin: [f64; 3],
-    inv: f64,
+    voxel_size: f64,
     shift_y: u32,
     shift_z: u32,
     dense: &mut [Brick64],
@@ -604,9 +617,9 @@ pub(crate) fn scatter_small_dense_f64_scalar(
     let cap_mask = dense.len() - 1;
     let [ox, oy, oz] = origin;
     for &[px, py, pz] in points {
-        let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
-        let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
-        let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
+        let vx = ((f64::from(px) - ox) / voxel_size) as i32 as u32;
+        let vy = ((f64::from(py) - oy) / voxel_size) as i32 as u32;
+        let vz = ((f64::from(pz) - oz) / voxel_size) as i32 as u32;
         let slot =
             (((vz >> 3) << shift_z) | ((vy >> 3) << shift_y) | (vx >> 3)) as usize & cap_mask;
         dense[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
@@ -618,7 +631,7 @@ pub(crate) fn scatter_small_dense_f64_scalar(
 pub(crate) fn scatter_medium_dense_f64(
     points: &[[f32; 3]],
     origin: [f64; 3],
-    inv: f64,
+    voxel_size: f64,
     nbx: usize,
     stride_z: usize,
     dense: &mut [Brick64],
@@ -628,14 +641,18 @@ pub(crate) fn scatter_medium_dense_f64(
         if points.len() >= 8 && has_avx2() {
             // SAFETY: `has_avx2()` verified AVX2 support.
             unsafe {
-                x86::scatter_medium_dense_f64_avx2(points, origin, inv, nbx, stride_z, dense);
+                x86::scatter_medium_dense_f64_avx2(
+                    points, origin, voxel_size, nbx, stride_z, dense,
+                );
             }
             return;
         }
         if points.len() >= 8 {
             // SAFETY: `target_feature = "sse2"` is enabled at compile time.
             unsafe {
-                x86::scatter_medium_dense_f64_sse2(points, origin, inv, nbx, stride_z, dense);
+                x86::scatter_medium_dense_f64_sse2(
+                    points, origin, voxel_size, nbx, stride_z, dense,
+                );
             }
             return;
         }
@@ -645,7 +662,9 @@ pub(crate) fn scatter_medium_dense_f64(
         if points.len() >= 8 {
             // SAFETY: `target_feature = "neon"` is enabled at compile time.
             unsafe {
-                neon::scatter_medium_dense_f64_neon(points, origin, inv, nbx, stride_z, dense);
+                neon::scatter_medium_dense_f64_neon(
+                    points, origin, voxel_size, nbx, stride_z, dense,
+                );
             }
             return;
         }
@@ -653,27 +672,27 @@ pub(crate) fn scatter_medium_dense_f64(
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
         if points.len() >= 8 {
-            wasm::scatter_medium_dense_f64_wasm(points, origin, inv, nbx, stride_z, dense);
+            wasm::scatter_medium_dense_f64_wasm(points, origin, voxel_size, nbx, stride_z, dense);
             return;
         }
     }
-    scatter_medium_dense_f64_scalar(points, origin, inv, nbx, stride_z, dense);
+    scatter_medium_dense_f64_scalar(points, origin, voxel_size, nbx, stride_z, dense);
 }
 
 #[inline]
 pub(crate) fn scatter_medium_dense_f64_scalar(
     points: &[[f32; 3]],
     origin: [f64; 3],
-    inv: f64,
+    voxel_size: f64,
     nbx: usize,
     stride_z: usize,
     dense: &mut [Brick64],
 ) {
     let [ox, oy, oz] = origin;
     for &[px, py, pz] in points {
-        let vx = ((f64::from(px) - ox) * inv) as i32 as u32;
-        let vy = ((f64::from(py) - oy) * inv) as i32 as u32;
-        let vz = ((f64::from(pz) - oz) * inv) as i32 as u32;
+        let vx = ((f64::from(px) - ox) / voxel_size) as i32 as u32;
+        let vy = ((f64::from(py) - oy) / voxel_size) as i32 as u32;
+        let vz = ((f64::from(pz) - oz) / voxel_size) as i32 as u32;
         let slot =
             ((vz >> 3) as usize) * stride_z + ((vy >> 3) as usize) * nbx + ((vx >> 3) as usize);
         dense[slot].slices[(vz & 7) as usize] |= 1u64 << (((vy & 7) << 3) | (vx & 7));
@@ -685,7 +704,7 @@ pub(crate) fn scatter_medium_dense_f64_scalar(
 pub(crate) fn quantize_batch_f64_nonneg(
     points: &[[f32; 3]],
     origin: [f64; 3],
-    inv: f64,
+    voxel_size: f64,
     out_x: &mut [u32],
     out_y: &mut [u32],
     out_z: &mut [u32],
@@ -703,7 +722,7 @@ pub(crate) fn quantize_batch_f64_nonneg(
                 x86::quantize_batch_f64_nonneg_avx2(
                     &points[..n],
                     origin,
-                    inv,
+                    voxel_size,
                     &mut out_x[..n],
                     &mut out_y[..n],
                     &mut out_z[..n],
@@ -716,7 +735,7 @@ pub(crate) fn quantize_batch_f64_nonneg(
     for c in 0..chunks8 {
         let off = c * 8;
         let chunk: &[[f32; 3]; 8] = points[off..off + 8].try_into().unwrap();
-        let (vx, vy, vz) = quantize_chunk8_f64_nonneg(chunk, origin, inv);
+        let (vx, vy, vz) = quantize_chunk8_f64_nonneg(chunk, origin, voxel_size);
         out_x[off..off + 8].copy_from_slice(&vx);
         out_y[off..off + 8].copy_from_slice(&vy);
         out_z[off..off + 8].copy_from_slice(&vz);
@@ -724,9 +743,9 @@ pub(crate) fn quantize_batch_f64_nonneg(
     let [ox, oy, oz] = origin;
     for i in chunks8 * 8..n {
         let [px, py, pz] = points[i];
-        out_x[i] = ((f64::from(px) - ox) * inv) as i32 as u32;
-        out_y[i] = ((f64::from(py) - oy) * inv) as i32 as u32;
-        out_z[i] = ((f64::from(pz) - oz) * inv) as i32 as u32;
+        out_x[i] = ((f64::from(px) - ox) / voxel_size) as i32 as u32;
+        out_y[i] = ((f64::from(py) - oy) / voxel_size) as i32 as u32;
+        out_z[i] = ((f64::from(pz) - oz) / voxel_size) as i32 as u32;
     }
 }
 
@@ -866,9 +885,8 @@ mod x86 {
 
         let mut tail_bad = 0u32;
         for &[x, y, z] in &points[chunks8 * 8..] {
-            tail_bad |= super::non_finite_flag(x)
-                | super::non_finite_flag(y)
-                | super::non_finite_flag(z);
+            tail_bad |=
+                super::non_finite_flag(x) | super::non_finite_flag(y) | super::non_finite_flag(z);
             if x < min_x {
                 min_x = x;
             }
@@ -990,9 +1008,8 @@ mod x86 {
 
         let mut tail_bad = 0u32;
         for &[x, y, z] in &points[chunks4 * 4..] {
-            tail_bad |= super::non_finite_flag(x)
-                | super::non_finite_flag(y)
-                | super::non_finite_flag(z);
+            tail_bad |=
+                super::non_finite_flag(x) | super::non_finite_flag(y) | super::non_finite_flag(z);
             if x < min_x {
                 min_x = x;
             }
@@ -1140,23 +1157,23 @@ mod x86 {
     pub(super) unsafe fn quantize_chunk8_f64_nonneg_avx2(
         pts: &[[f32; 3]; 8],
         origin: [f64; 3],
-        inv_voxel: f64,
+        voxel_size: f64,
     ) -> ([u32; 8], [u32; 8], [u32; 8]) {
         let base = pts.as_ptr().cast::<f32>();
         let (x0, y0, z0) = unsafe { load_deinterleave4_sse(base) };
         let (x1, y1, z1) = unsafe { load_deinterleave4_sse(base.add(12)) };
 
-        let inv = _mm256_set1_pd(inv_voxel);
+        let vs = _mm256_set1_pd(voxel_size);
         let ox = _mm256_set1_pd(origin[0]);
         let oy = _mm256_set1_pd(origin[1]);
         let oz = _mm256_set1_pd(origin[2]);
 
-        let qx0 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(x0), ox), inv));
-        let qx1 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(x1), ox), inv));
-        let qy0 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(y0), oy), inv));
-        let qy1 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(y1), oy), inv));
-        let qz0 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(z0), oz), inv));
-        let qz1 = _mm256_cvttpd_epi32(_mm256_mul_pd(_mm256_sub_pd(_mm256_cvtps_pd(z1), oz), inv));
+        let qx0 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(x0), ox), vs));
+        let qx1 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(x1), ox), vs));
+        let qy0 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(y0), oy), vs));
+        let qy1 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(y1), oy), vs));
+        let qz0 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(z0), oz), vs));
+        let qz1 = _mm256_cvttpd_epi32(_mm256_div_pd(_mm256_sub_pd(_mm256_cvtps_pd(z1), oz), vs));
 
         let mut out_x = [0u32; 8];
         let mut out_y = [0u32; 8];
@@ -1176,23 +1193,23 @@ mod x86 {
     pub(super) unsafe fn quantize_chunk8_f64_nonneg_sse2(
         pts: &[[f32; 3]; 8],
         origin: [f64; 3],
-        inv_voxel: f64,
+        voxel_size: f64,
     ) -> ([u32; 8], [u32; 8], [u32; 8]) {
         let base = pts.as_ptr().cast::<f32>();
         let (x0, y0, z0) = unsafe { load_deinterleave4_sse(base) };
         let (x1, y1, z1) = unsafe { load_deinterleave4_sse(base.add(12)) };
 
-        let inv = _mm_set1_pd(inv_voxel);
+        let vs = _mm_set1_pd(voxel_size);
         let ox = _mm_set1_pd(origin[0]);
         let oy = _mm_set1_pd(origin[1]);
         let oz = _mm_set1_pd(origin[2]);
 
         #[inline]
         #[target_feature(enable = "sse2")]
-        unsafe fn cvt4_sse2(v: __m128, o: __m128d, inv: __m128d) -> __m128i {
-            let lo = _mm_cvttpd_epi32(_mm_mul_pd(_mm_sub_pd(_mm_cvtps_pd(v), o), inv));
+        unsafe fn cvt4_sse2(v: __m128, o: __m128d, vs: __m128d) -> __m128i {
+            let lo = _mm_cvttpd_epi32(_mm_div_pd(_mm_sub_pd(_mm_cvtps_pd(v), o), vs));
             let hi_f = _mm_movehl_ps(v, v);
-            let hi = _mm_cvttpd_epi32(_mm_mul_pd(_mm_sub_pd(_mm_cvtps_pd(hi_f), o), inv));
+            let hi = _mm_cvttpd_epi32(_mm_div_pd(_mm_sub_pd(_mm_cvtps_pd(hi_f), o), vs));
             _mm_unpacklo_epi64(lo, hi)
         }
 
@@ -1200,12 +1217,12 @@ mod x86 {
         let mut out_y = [0u32; 8];
         let mut out_z = [0u32; 8];
         unsafe {
-            _mm_storeu_si128(out_x.as_mut_ptr().cast(), cvt4_sse2(x0, ox, inv));
-            _mm_storeu_si128(out_x.as_mut_ptr().add(4).cast(), cvt4_sse2(x1, ox, inv));
-            _mm_storeu_si128(out_y.as_mut_ptr().cast(), cvt4_sse2(y0, oy, inv));
-            _mm_storeu_si128(out_y.as_mut_ptr().add(4).cast(), cvt4_sse2(y1, oy, inv));
-            _mm_storeu_si128(out_z.as_mut_ptr().cast(), cvt4_sse2(z0, oz, inv));
-            _mm_storeu_si128(out_z.as_mut_ptr().add(4).cast(), cvt4_sse2(z1, oz, inv));
+            _mm_storeu_si128(out_x.as_mut_ptr().cast(), cvt4_sse2(x0, ox, vs));
+            _mm_storeu_si128(out_x.as_mut_ptr().add(4).cast(), cvt4_sse2(x1, ox, vs));
+            _mm_storeu_si128(out_y.as_mut_ptr().cast(), cvt4_sse2(y0, oy, vs));
+            _mm_storeu_si128(out_y.as_mut_ptr().add(4).cast(), cvt4_sse2(y1, oy, vs));
+            _mm_storeu_si128(out_z.as_mut_ptr().cast(), cvt4_sse2(z0, oz, vs));
+            _mm_storeu_si128(out_z.as_mut_ptr().add(4).cast(), cvt4_sse2(z1, oz, vs));
         }
         (out_x, out_y, out_z)
     }
@@ -1497,13 +1514,13 @@ mod x86 {
     pub(super) unsafe fn scatter_small_dense_f64_avx2(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         shift_y: u32,
         shift_z: u32,
         dense: &mut [super::Brick64],
     ) {
         let cap_mask = dense.len() - 1;
-        let v_inv = _mm256_set1_pd(inv);
+        let v_vs = _mm256_set1_pd(voxel_size);
         let v_ox = _mm256_set1_pd(origin[0]);
         let v_oy = _mm256_set1_pd(origin[1]);
         let v_oz = _mm256_set1_pd(origin[2]);
@@ -1524,29 +1541,29 @@ mod x86 {
             let (x0, y0, z0) = unsafe { load_deinterleave4_sse(p) };
             let (x1, y1, z1) = unsafe { load_deinterleave4_sse(p.add(12)) };
 
-            let qx0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x0), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qx1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x1), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qy0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y0), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qy1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y1), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qz0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z0), v_oz),
-                v_inv,
+                v_vs,
             ));
-            let qz1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z1), v_oz),
-                v_inv,
+                v_vs,
             ));
 
             let vx = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(qx0), qx1);
@@ -1584,7 +1601,7 @@ mod x86 {
         super::scatter_small_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             shift_y,
             shift_z,
             dense,
@@ -1595,7 +1612,7 @@ mod x86 {
     pub(super) unsafe fn scatter_small_dense_f64_sse2(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         shift_y: u32,
         shift_z: u32,
         dense: &mut [super::Brick64],
@@ -1604,7 +1621,8 @@ mod x86 {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = unsafe { quantize_chunk8_f64_nonneg_sse2(chunk, origin, inv) };
+            let (vxs, vys, vzs) =
+                unsafe { quantize_chunk8_f64_nonneg_sse2(chunk, origin, voxel_size) };
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -1617,7 +1635,7 @@ mod x86 {
         super::scatter_small_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             shift_y,
             shift_z,
             dense,
@@ -1628,12 +1646,12 @@ mod x86 {
     pub(super) unsafe fn scatter_medium_dense_f64_avx2(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         nbx: usize,
         stride_z: usize,
         dense: &mut [super::Brick64],
     ) {
-        let v_inv = _mm256_set1_pd(inv);
+        let v_vs = _mm256_set1_pd(voxel_size);
         let v_ox = _mm256_set1_pd(origin[0]);
         let v_oy = _mm256_set1_pd(origin[1]);
         let v_oz = _mm256_set1_pd(origin[2]);
@@ -1653,29 +1671,29 @@ mod x86 {
             let (x0, y0, z0) = unsafe { load_deinterleave4_sse(p) };
             let (x1, y1, z1) = unsafe { load_deinterleave4_sse(p.add(12)) };
 
-            let qx0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x0), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qx1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x1), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qy0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y0), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qy1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y1), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qz0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z0), v_oz),
-                v_inv,
+                v_vs,
             ));
-            let qz1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z1), v_oz),
-                v_inv,
+                v_vs,
             ));
 
             let vx = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(qx0), qx1);
@@ -1686,10 +1704,7 @@ mod x86 {
             let by = _mm256_srli_epi32::<3>(vy);
             let bz = _mm256_srli_epi32::<3>(vz);
             let v_slot = _mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_mullo_epi32(bz, v_sz),
-                    _mm256_mullo_epi32(by, v_nbx),
-                ),
+                _mm256_add_epi32(_mm256_mullo_epi32(bz, v_sz), _mm256_mullo_epi32(by, v_nbx)),
                 bx,
             );
             let lx = _mm256_and_si256(vx, v_seven);
@@ -1713,7 +1728,7 @@ mod x86 {
         super::scatter_medium_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             nbx,
             stride_z,
             dense,
@@ -1724,7 +1739,7 @@ mod x86 {
     pub(super) unsafe fn scatter_medium_dense_f64_sse2(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         nbx: usize,
         stride_z: usize,
         dense: &mut [super::Brick64],
@@ -1732,7 +1747,8 @@ mod x86 {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = unsafe { quantize_chunk8_f64_nonneg_sse2(chunk, origin, inv) };
+            let (vxs, vys, vzs) =
+                unsafe { quantize_chunk8_f64_nonneg_sse2(chunk, origin, voxel_size) };
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -1746,7 +1762,7 @@ mod x86 {
         super::scatter_medium_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             nbx,
             stride_z,
             dense,
@@ -1757,13 +1773,13 @@ mod x86 {
     pub(super) unsafe fn quantize_batch_f64_nonneg_avx2(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         out_x: &mut [u32],
         out_y: &mut [u32],
         out_z: &mut [u32],
     ) {
         let n = points.len();
-        let v_inv = _mm256_set1_pd(inv);
+        let v_vs = _mm256_set1_pd(voxel_size);
         let v_ox = _mm256_set1_pd(origin[0]);
         let v_oy = _mm256_set1_pd(origin[1]);
         let v_oz = _mm256_set1_pd(origin[2]);
@@ -1780,29 +1796,29 @@ mod x86 {
             let (x0, y0, z0) = unsafe { load_deinterleave4_sse(p) };
             let (x1, y1, z1) = unsafe { load_deinterleave4_sse(p.add(12)) };
 
-            let qx0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x0), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qx1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qx1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(x1), v_ox),
-                v_inv,
+                v_vs,
             ));
-            let qy0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y0), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qy1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qy1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(y1), v_oy),
-                v_inv,
+                v_vs,
             ));
-            let qz0 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz0 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z0), v_oz),
-                v_inv,
+                v_vs,
             ));
-            let qz1 = _mm256_cvttpd_epi32(_mm256_mul_pd(
+            let qz1 = _mm256_cvttpd_epi32(_mm256_div_pd(
                 _mm256_sub_pd(_mm256_cvtps_pd(z1), v_oz),
-                v_inv,
+                v_vs,
             ));
 
             let off = c * 8;
@@ -1820,9 +1836,9 @@ mod x86 {
         let [ox, oy, oz] = origin;
         for i in chunks8 * 8..n {
             let [px, py, pz] = points[i];
-            out_x[i] = ((f64::from(px) - ox) * inv) as i32 as u32;
-            out_y[i] = ((f64::from(py) - oy) * inv) as i32 as u32;
-            out_z[i] = ((f64::from(pz) - oz) * inv) as i32 as u32;
+            out_x[i] = ((f64::from(px) - ox) / voxel_size) as i32 as u32;
+            out_y[i] = ((f64::from(py) - oy) / voxel_size) as i32 as u32;
+            out_z[i] = ((f64::from(pz) - oz) / voxel_size) as i32 as u32;
         }
     }
 }
@@ -1923,9 +1939,8 @@ mod neon {
 
         let mut tail_bad = 0u32;
         for &[x, y, z] in &points[chunks4 * 4..] {
-            tail_bad |= super::non_finite_flag(x)
-                | super::non_finite_flag(y)
-                | super::non_finite_flag(z);
+            tail_bad |=
+                super::non_finite_flag(x) | super::non_finite_flag(y) | super::non_finite_flag(z);
             if x < min_x {
                 min_x = x;
             }
@@ -1994,22 +2009,22 @@ mod neon {
     pub(super) unsafe fn quantize_chunk8_f64_nonneg_neon(
         pts: &[[f32; 3]; 8],
         origin: [f64; 3],
-        inv_voxel: f64,
+        voxel_size: f64,
     ) -> ([u32; 8], [u32; 8], [u32; 8]) {
         let base = pts.as_ptr().cast::<f32>();
         let d0 = unsafe { vld3q_f32(base) };
         let d1 = unsafe { vld3q_f32(base.add(12)) };
 
-        let inv = vdupq_n_f64(inv_voxel);
+        let vs = vdupq_n_f64(voxel_size);
         let ox = vdupq_n_f64(origin[0]);
         let oy = vdupq_n_f64(origin[1]);
         let oz = vdupq_n_f64(origin[2]);
 
         #[inline]
         #[target_feature(enable = "neon")]
-        unsafe fn cvt4_neon(v: float32x4_t, o: float64x2_t, inv: float64x2_t) -> uint32x4_t {
-            let lo_d = vmulq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v)), o), inv);
-            let hi_d = vmulq_f64(vsubq_f64(vcvt_high_f64_f32(v), o), inv);
+        unsafe fn cvt4_neon(v: float32x4_t, o: float64x2_t, vs: float64x2_t) -> uint32x4_t {
+            let lo_d = vdivq_f64(vsubq_f64(vcvt_f64_f32(vget_low_f32(v)), o), vs);
+            let hi_d = vdivq_f64(vsubq_f64(vcvt_high_f64_f32(v), o), vs);
             let lo_u = vmovn_u64(vreinterpretq_u64_s64(vcvtq_s64_f64(lo_d)));
             let hi_u = vmovn_u64(vreinterpretq_u64_s64(vcvtq_s64_f64(hi_d)));
             vcombine_u32(lo_u, hi_u)
@@ -2019,12 +2034,12 @@ mod neon {
         let mut out_y = [0u32; 8];
         let mut out_z = [0u32; 8];
         unsafe {
-            vst1q_u32(out_x.as_mut_ptr(), cvt4_neon(d0.0, ox, inv));
-            vst1q_u32(out_x.as_mut_ptr().add(4), cvt4_neon(d1.0, ox, inv));
-            vst1q_u32(out_y.as_mut_ptr(), cvt4_neon(d0.1, oy, inv));
-            vst1q_u32(out_y.as_mut_ptr().add(4), cvt4_neon(d1.1, oy, inv));
-            vst1q_u32(out_z.as_mut_ptr(), cvt4_neon(d0.2, oz, inv));
-            vst1q_u32(out_z.as_mut_ptr().add(4), cvt4_neon(d1.2, oz, inv));
+            vst1q_u32(out_x.as_mut_ptr(), cvt4_neon(d0.0, ox, vs));
+            vst1q_u32(out_x.as_mut_ptr().add(4), cvt4_neon(d1.0, ox, vs));
+            vst1q_u32(out_y.as_mut_ptr(), cvt4_neon(d0.1, oy, vs));
+            vst1q_u32(out_y.as_mut_ptr().add(4), cvt4_neon(d1.1, oy, vs));
+            vst1q_u32(out_z.as_mut_ptr(), cvt4_neon(d0.2, oz, vs));
+            vst1q_u32(out_z.as_mut_ptr().add(4), cvt4_neon(d1.2, oz, vs));
         }
         (out_x, out_y, out_z)
     }
@@ -2146,7 +2161,7 @@ mod neon {
     pub(super) unsafe fn scatter_small_dense_f64_neon(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         shift_y: u32,
         shift_z: u32,
         dense: &mut [super::Brick64],
@@ -2155,7 +2170,8 @@ mod neon {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = unsafe { quantize_chunk8_f64_nonneg_neon(chunk, origin, inv) };
+            let (vxs, vys, vzs) =
+                unsafe { quantize_chunk8_f64_nonneg_neon(chunk, origin, voxel_size) };
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -2168,7 +2184,7 @@ mod neon {
         super::scatter_small_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             shift_y,
             shift_z,
             dense,
@@ -2179,7 +2195,7 @@ mod neon {
     pub(super) unsafe fn scatter_medium_dense_f64_neon(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         nbx: usize,
         stride_z: usize,
         dense: &mut [super::Brick64],
@@ -2187,7 +2203,8 @@ mod neon {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = unsafe { quantize_chunk8_f64_nonneg_neon(chunk, origin, inv) };
+            let (vxs, vys, vzs) =
+                unsafe { quantize_chunk8_f64_nonneg_neon(chunk, origin, voxel_size) };
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -2201,7 +2218,7 @@ mod neon {
         super::scatter_medium_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             nbx,
             stride_z,
             dense,
@@ -2316,9 +2333,8 @@ mod wasm {
 
         let mut tail_bad = 0u32;
         for &[x, y, z] in &points[chunks4 * 4..] {
-            tail_bad |= super::non_finite_flag(x)
-                | super::non_finite_flag(y)
-                | super::non_finite_flag(z);
+            tail_bad |=
+                super::non_finite_flag(x) | super::non_finite_flag(y) | super::non_finite_flag(z);
             if x < min_x {
                 min_x = x;
             }
@@ -2385,27 +2401,25 @@ mod wasm {
     pub(super) fn quantize_chunk8_f64_nonneg_wasm(
         pts: &[[f32; 3]; 8],
         origin: [f64; 3],
-        inv_voxel: f64,
+        voxel_size: f64,
     ) -> ([u32; 8], [u32; 8], [u32; 8]) {
         let base = pts.as_ptr().cast::<f32>();
         let (x0, y0, z0) = unsafe { load_deinterleave4_wasm(base) };
         let (x1, y1, z1) = unsafe { load_deinterleave4_wasm(base.add(12)) };
 
-        let inv = f64x2_splat(inv_voxel);
+        let vs = f64x2_splat(voxel_size);
         let ox = f64x2_splat(origin[0]);
         let oy = f64x2_splat(origin[1]);
         let oz = f64x2_splat(origin[2]);
 
         #[inline(always)]
-        fn cvt4_wasm(v: v128, o: v128, inv: v128) -> v128 {
-            let lo = i32x4_trunc_sat_f64x2_zero(f64x2_mul(
-                f64x2_sub(f64x2_promote_low_f32x4(v), o),
-                inv,
-            ));
+        fn cvt4_wasm(v: v128, o: v128, vs: v128) -> v128 {
+            let lo =
+                i32x4_trunc_sat_f64x2_zero(f64x2_div(f64x2_sub(f64x2_promote_low_f32x4(v), o), vs));
             let hi_f = i32x4_shuffle::<2, 3, 2, 3>(v, v);
-            let hi = i32x4_trunc_sat_f64x2_zero(f64x2_mul(
+            let hi = i32x4_trunc_sat_f64x2_zero(f64x2_div(
                 f64x2_sub(f64x2_promote_low_f32x4(hi_f), o),
-                inv,
+                vs,
             ));
             i32x4_shuffle::<0, 1, 4, 5>(lo, hi)
         }
@@ -2414,12 +2428,12 @@ mod wasm {
         let mut out_y = [0u32; 8];
         let mut out_z = [0u32; 8];
         unsafe {
-            v128_store(out_x.as_mut_ptr().cast(), cvt4_wasm(x0, ox, inv));
-            v128_store(out_x.as_mut_ptr().add(4).cast(), cvt4_wasm(x1, ox, inv));
-            v128_store(out_y.as_mut_ptr().cast(), cvt4_wasm(y0, oy, inv));
-            v128_store(out_y.as_mut_ptr().add(4).cast(), cvt4_wasm(y1, oy, inv));
-            v128_store(out_z.as_mut_ptr().cast(), cvt4_wasm(z0, oz, inv));
-            v128_store(out_z.as_mut_ptr().add(4).cast(), cvt4_wasm(z1, oz, inv));
+            v128_store(out_x.as_mut_ptr().cast(), cvt4_wasm(x0, ox, vs));
+            v128_store(out_x.as_mut_ptr().add(4).cast(), cvt4_wasm(x1, ox, vs));
+            v128_store(out_y.as_mut_ptr().cast(), cvt4_wasm(y0, oy, vs));
+            v128_store(out_y.as_mut_ptr().add(4).cast(), cvt4_wasm(y1, oy, vs));
+            v128_store(out_z.as_mut_ptr().cast(), cvt4_wasm(z0, oz, vs));
+            v128_store(out_z.as_mut_ptr().add(4).cast(), cvt4_wasm(z1, oz, vs));
         }
         (out_x, out_y, out_z)
     }
@@ -2537,7 +2551,7 @@ mod wasm {
     pub(super) fn scatter_small_dense_f64_wasm(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         shift_y: u32,
         shift_z: u32,
         dense: &mut [super::Brick64],
@@ -2546,7 +2560,7 @@ mod wasm {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = quantize_chunk8_f64_nonneg_wasm(chunk, origin, inv);
+            let (vxs, vys, vzs) = quantize_chunk8_f64_nonneg_wasm(chunk, origin, voxel_size);
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -2559,7 +2573,7 @@ mod wasm {
         super::scatter_small_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             shift_y,
             shift_z,
             dense,
@@ -2569,7 +2583,7 @@ mod wasm {
     pub(super) fn scatter_medium_dense_f64_wasm(
         points: &[[f32; 3]],
         origin: [f64; 3],
-        inv: f64,
+        voxel_size: f64,
         nbx: usize,
         stride_z: usize,
         dense: &mut [super::Brick64],
@@ -2577,7 +2591,7 @@ mod wasm {
         let chunks8 = points.len() / 8;
         for c in 0..chunks8 {
             let chunk: &[[f32; 3]; 8] = points[c * 8..c * 8 + 8].try_into().unwrap();
-            let (vxs, vys, vzs) = quantize_chunk8_f64_nonneg_wasm(chunk, origin, inv);
+            let (vxs, vys, vzs) = quantize_chunk8_f64_nonneg_wasm(chunk, origin, voxel_size);
             for k in 0..8 {
                 let vx = vxs[k];
                 let vy = vys[k];
@@ -2591,7 +2605,7 @@ mod wasm {
         super::scatter_medium_dense_f64_scalar(
             &points[chunks8 * 8..],
             origin,
-            inv,
+            voxel_size,
             nbx,
             stride_z,
             dense,
@@ -2629,8 +2643,16 @@ mod tests {
             let pts = gen_points(0x1000 + n as u64, n);
             let got = minmax_bounds_f32(&pts).expect("finite bounds");
             let expected = minmax_bounds_f32_scalar(&pts).expect("scalar bounds");
-            assert_eq!(got.0.map(f32::to_bits), expected.0.map(f32::to_bits), "min mismatch at n={n}");
-            assert_eq!(got.1.map(f32::to_bits), expected.1.map(f32::to_bits), "max mismatch at n={n}");
+            assert_eq!(
+                got.0.map(f32::to_bits),
+                expected.0.map(f32::to_bits),
+                "min mismatch at n={n}"
+            );
+            assert_eq!(
+                got.1.map(f32::to_bits),
+                expected.1.map(f32::to_bits),
+                "max mismatch at n={n}"
+            );
 
             #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
             {
@@ -2728,7 +2750,7 @@ mod tests {
 
         // Non-negative f64 quantization parity including boundary-aligned 0.05 m multiples.
         let origin_f64 = [0.0_f64, -1.25_f64, 0.5_f64];
-        let inv_f64 = 1.0_f64 / f64::from(0.05_f32);
+        let vs_f64 = f64::from(0.05_f32);
         let pts_pos: [[f32; 3]; 8] = [
             [0.0, -1.25, 0.5],
             [0.05, -1.20, 0.55],
@@ -2739,14 +2761,14 @@ mod tests {
             [1.35, 0.10, 1.85],
             [2.9999, 1.7499, 3.4999],
         ];
-        let got64 = quantize_chunk8_f64_nonneg(&pts_pos, origin_f64, inv_f64);
-        let ref64 = quantize_chunk8_f64_nonneg_scalar(&pts_pos, origin_f64, inv_f64);
+        let got64 = quantize_chunk8_f64_nonneg(&pts_pos, origin_f64, vs_f64);
+        let ref64 = quantize_chunk8_f64_nonneg_scalar(&pts_pos, origin_f64, vs_f64);
         assert_eq!(got64, ref64);
 
         #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
         {
             assert_eq!(
-                unsafe { x86::quantize_chunk8_f64_nonneg_sse2(&pts_pos, origin_f64, inv_f64) },
+                unsafe { x86::quantize_chunk8_f64_nonneg_sse2(&pts_pos, origin_f64, vs_f64) },
                 ref64
             );
         }
@@ -2754,7 +2776,10 @@ mod tests {
 
     #[test]
     fn min_dist_sq_and_dist_sq_soa_bit_exact_parity_with_ties() {
-        assert_eq!(min_dist_sq_soa(0.0, 0.0, 0.0, &[], &[], &[]), (f32::INFINITY, usize::MAX));
+        assert_eq!(
+            min_dist_sq_soa(0.0, 0.0, 0.0, &[], &[], &[]),
+            (f32::INFINITY, usize::MAX)
+        );
 
         for n in [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 32, 65] {
             let pts = gen_points(0x2000 + n as u64, n);
@@ -2765,7 +2790,11 @@ mod tests {
 
             let got_min = min_dist_sq_soa(qx, qy, qz, &xs, &ys, &zs);
             let ref_min = min_dist_sq_soa_scalar(qx, qy, qz, &xs, &ys, &zs);
-            assert_eq!(got_min.0.to_bits(), ref_min.0.to_bits(), "min d2 mismatch n={n}");
+            assert_eq!(
+                got_min.0.to_bits(),
+                ref_min.0.to_bits(),
+                "min d2 mismatch n={n}"
+            );
             assert_eq!(got_min.1, ref_min.1, "min idx mismatch n={n}");
 
             let mut got_d2 = vec![0.0_f32; n];
@@ -2773,7 +2802,11 @@ mod tests {
             dist_sq_soa(qx, qy, qz, &xs, &ys, &zs, &mut got_d2);
             dist_sq_soa_scalar(qx, qy, qz, &xs, &ys, &zs, &mut ref_d2);
             for i in 0..n {
-                assert_eq!(got_d2[i].to_bits(), ref_d2[i].to_bits(), "d2 mismatch n={n} i={i}");
+                assert_eq!(
+                    got_d2[i].to_bits(),
+                    ref_d2[i].to_bits(),
+                    "d2 mismatch n={n} i={i}"
+                );
             }
 
             // Self-exclusion helper check.
@@ -2811,7 +2844,10 @@ mod tests {
         let ys = [0.0; 12];
         let zs = [0.0; 12];
         assert_eq!(min_dist_sq_soa(0.0, 0.0, 0.0, &xs, &ys, &zs), (1.0, 1));
-        assert_eq!(min_dist_sq_soa_scalar(0.0, 0.0, 0.0, &xs, &ys, &zs), (1.0, 1));
+        assert_eq!(
+            min_dist_sq_soa_scalar(0.0, 0.0, 0.0, &xs, &ys, &zs),
+            (1.0, 1)
+        );
     }
 
     #[test]
@@ -2825,18 +2861,18 @@ mod tests {
             p[2] = (p[2] - min_p[2]) * 0.14;
         }
         let origin = [0.0_f64, 0.0_f64, 0.0_f64];
-        let inv = 1.0_f64 / f64::from(0.05_f32);
+        let vs = f64::from(0.05_f32);
 
         let mut simd_small = vec![Brick64::EMPTY; 512];
         let mut scalar_small = vec![Brick64::EMPTY; 512];
-        scatter_small_dense_f64(&pts, origin, inv, 3, 6, &mut simd_small);
-        scatter_small_dense_f64_scalar(&pts, origin, inv, 3, 6, &mut scalar_small);
+        scatter_small_dense_f64(&pts, origin, vs, 3, 6, &mut simd_small);
+        scatter_small_dense_f64_scalar(&pts, origin, vs, 3, 6, &mut scalar_small);
         assert_eq!(simd_small, scalar_small);
 
         let mut simd_med = vec![Brick64::EMPTY; 512];
         let mut scalar_med = vec![Brick64::EMPTY; 512];
-        scatter_medium_dense_f64(&pts, origin, inv, 8, 64, &mut simd_med);
-        scatter_medium_dense_f64_scalar(&pts, origin, inv, 8, 64, &mut scalar_med);
+        scatter_medium_dense_f64(&pts, origin, vs, 8, 64, &mut simd_med);
+        scatter_medium_dense_f64_scalar(&pts, origin, vs, 8, 64, &mut scalar_med);
         assert_eq!(simd_med, scalar_med);
     }
 }

@@ -1,7 +1,7 @@
 /*
  * SubVoxelCrown C99 FFI header
  * Copyright (c) 2026 Sub-Net e.U. and SubVoxelCrown contributors
- * License: MIT-NC (see LICENSE)
+ * License: MITNC-1.1 (see LICENSE)
  *
  * Right-handed metric Z-up coordinate system (+X East, +Y North, +Z Up).
  * Sparse 8x8x8 bitmask bricks use 64 bytes per brick (uint64_t slices[8]):
@@ -22,9 +22,9 @@ extern "C" {
 #endif
 
 #define SUB_VOXELCROWN_VERSION_MAJOR 0
-#define SUB_VOXELCROWN_VERSION_MINOR 2
+#define SUB_VOXELCROWN_VERSION_MINOR 3
 #define SUB_VOXELCROWN_VERSION_PATCH 0
-#define SUB_VOXELCROWN_VERSION_STRING "0.2.0"
+#define SUB_VOXELCROWN_VERSION_STRING "0.3.0"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_VOXELCROWN_OK 0
@@ -131,7 +131,7 @@ typedef struct SubSprayCell {
     bool shutoff;            /* True if empty canopy gap triggered shutoff */
 } SubSprayCell;
 
-/* Return the static NUL-terminated crate version string (e.g. "0.2.0"). */
+/* Return the static NUL-terminated crate version string (e.g. "0.3.0"). */
 const char *sub_voxelcrown_version(void);
 
 /*

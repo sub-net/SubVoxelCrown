@@ -153,13 +153,13 @@ fn generate_stem_with_collar_and_fork(
 #[test]
 fn trunk_band_extraction_filters_z_radius_and_non_finite() {
     let pts = vec![
-        [0.0, 0.0, 0.10],         // below z_min
-        [0.02, 0.01, 0.20],       // inside
-        [0.04, -0.03, 0.55],      // inside
-        [0.50, 0.0, 0.50],        // outside max_radius
-        [0.01, 0.01, 0.95],       // above z_max
-        [f32::NAN, 0.0, 0.40],    // non-finite
-        [0.0, f32::INFINITY, 0.5],// non-finite
+        [0.0, 0.0, 0.10],          // below z_min
+        [0.02, 0.01, 0.20],        // inside
+        [0.04, -0.03, 0.55],       // inside
+        [0.50, 0.0, 0.50],         // outside max_radius
+        [0.01, 0.01, 0.95],        // above z_max
+        [f32::NAN, 0.0, 0.40],     // non-finite
+        [0.0, f32::INFINITY, 0.5], // non-finite
     ];
     let band = extract_trunk_band(
         &pts,
@@ -213,9 +213,30 @@ fn fast_gicp_aligns_misaligned_half_scans_within_3mm() {
     // Dual-sided overlapping half-scans (220 deg each) with ±3 mm range noise
     // and full 6-DOF misalignment up to ±0.15 m translation and ±5 deg rotation.
     let cases = [
-        (0.06f32, 4.5f32, -3.5f32, 5.0f32, [0.14f32, -0.12, 0.13], 101u64),
-        (0.12f32, -5.0f32, 4.0f32, -4.5f32, [-0.15f32, 0.11, -0.14], 202u64),
-        (0.18f32, 3.0f32, 5.0f32, 4.0f32, [0.10f32, 0.15, -0.11], 303u64),
+        (
+            0.06f32,
+            4.5f32,
+            -3.5f32,
+            5.0f32,
+            [0.14f32, -0.12, 0.13],
+            101u64,
+        ),
+        (
+            0.12f32,
+            -5.0f32,
+            4.0f32,
+            -4.5f32,
+            [-0.15f32, 0.11, -0.14],
+            202u64,
+        ),
+        (
+            0.18f32,
+            3.0f32,
+            5.0f32,
+            4.0f32,
+            [0.10f32, 0.15, -0.11],
+            303u64,
+        ),
     ];
 
     let cfg = GicpConfig::default();
@@ -314,8 +335,12 @@ fn trunk_caliper_accuracy_across_diameter_range_with_outliers() {
         });
         pts.extend_from_slice(&pass2);
 
-        let est = fit_trunk_caliper(&pts, DEFAULT_TRUNK_Z_MIN_OFFSET_M, DEFAULT_TRUNK_Z_MAX_OFFSET_M)
-            .expect("caliper fit should succeed");
+        let est = fit_trunk_caliper(
+            &pts,
+            DEFAULT_TRUNK_Z_MIN_OFFSET_M,
+            DEFAULT_TRUNK_Z_MAX_OFFSET_M,
+        )
+        .expect("caliper fit should succeed");
 
         assert!(
             est.valid_slices >= 10,
@@ -423,7 +448,10 @@ fn gicp_then_caliper_end_to_end_fusion() {
 #[test]
 fn handles_sparse_and_degenerate_inputs_cleanly() {
     let cfg = GicpConfig::default();
-    assert_eq!(align_gicp(&[], &[[0.0, 0.0, 0.0]; 3], &cfg), Err(Error::EmptyPointCloud));
+    assert_eq!(
+        align_gicp(&[], &[[0.0, 0.0, 0.0]; 3], &cfg),
+        Err(Error::EmptyPointCloud)
+    );
     assert_eq!(
         align_gicp(&[[0.0, 0.0, 0.0]; 2], &[[0.0, 0.0, 0.0]; 3], &cfg),
         Err(Error::InsufficientPoints)
@@ -437,7 +465,10 @@ fn handles_sparse_and_degenerate_inputs_cleanly() {
         Err(Error::NonFinitePoint)
     );
 
-    assert_eq!(fit_trunk_caliper(&[], 0.15, 0.90), Err(Error::EmptyPointCloud));
+    assert_eq!(
+        fit_trunk_caliper(&[], 0.15, 0.90),
+        Err(Error::EmptyPointCloud)
+    );
     assert_eq!(
         fit_trunk_caliper(&[[0.0, 0.0, 0.5]; 4], 0.15, 0.90),
         Err(Error::InsufficientPoints)
@@ -461,7 +492,14 @@ fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
     // 1. Partial-overlap dual-arc pair (1.4*PI each, shifted by 0.7*PI -> ~43% non-overlapping arc).
     //    Verifies accurate convergence without needing centroid-shift fallback to misfire.
     let diam = 0.12f32;
-    let dst = generate_stem_with_collar_and_fork(0x4749_4350_0001, diam, [0.0, 0.0], 0.0, PI * 1.4, 0.0025);
+    let dst = generate_stem_with_collar_and_fork(
+        0x4749_4350_0001,
+        diam,
+        [0.0, 0.0],
+        0.0,
+        PI * 1.4,
+        0.0025,
+    );
     let src_aligned = generate_stem_with_collar_and_fork(
         0x4749_4350_0002,
         diam,
@@ -472,9 +510,13 @@ fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
     );
     let shift = [0.08f32, -0.06, 0.03];
     let misalign = se3_from_euler_deg(0.0, 0.0, 4.0, shift);
-    let src: Vec<[f32; 3]> = src_aligned.iter().map(|&p| misalign.transform_point(p)).collect();
+    let src: Vec<[f32; 3]> = src_aligned
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
 
-    let tf = align_gicp(&src, &dst, &GicpConfig::default()).expect("partial-overlap GICP should converge");
+    let tf = align_gicp(&src, &dst, &GicpConfig::default())
+        .expect("partial-overlap GICP should converge");
     assert_valid_so3(&tf.rotation);
     let origin_aligned = tf.transform_point(shift);
     let err_m = (origin_aligned[0] * origin_aligned[0]
@@ -521,7 +563,10 @@ fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
     );
     let anchor = [thin_center[0], thin_center[1], 0.50];
     let trap = se3_around_pivot_deg(anchor, 3.0, -4.0, 4.5, [0.16, -0.14, 0.10]);
-    let thin_src: Vec<[f32; 3]> = thin_src_base.iter().map(|&p| trap.transform_point(p)).collect();
+    let thin_src: Vec<[f32; 3]> = thin_src_base
+        .iter()
+        .map(|&p| trap.transform_point(p))
+        .collect();
 
     let tf_trap = align_gicp(&thin_src, &thin_dst, &GicpConfig::default())
         .expect("tangency-trap fallback should converge");
@@ -542,7 +587,14 @@ fn partial_overlap_benchmark_pair_and_large_k_and_tangency_trap() {
 fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
     // 1. Exact benchmark-shaped 1,260 vs 1,260 pair: verify < 1 mm accuracy and <= 15 iters.
     let diam = 0.12f32;
-    let dst = generate_stem_with_collar_and_fork(0x4749_4350_0001, diam, [0.0, 0.0], 0.0, PI * 1.4, 0.0025);
+    let dst = generate_stem_with_collar_and_fork(
+        0x4749_4350_0001,
+        diam,
+        [0.0, 0.0],
+        0.0,
+        PI * 1.4,
+        0.0025,
+    );
     let src_aligned = generate_stem_with_collar_and_fork(
         0x4749_4350_0002,
         diam,
@@ -553,7 +605,10 @@ fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
     );
     let shift = [0.08f32, -0.06, 0.03];
     let misalign = se3_from_euler_deg(0.0, 0.0, 4.0, shift);
-    let src: Vec<[f32; 3]> = src_aligned.iter().map(|&p| misalign.transform_point(p)).collect();
+    let src: Vec<[f32; 3]> = src_aligned
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
 
     let tf_std = align_gicp(&src, &dst, &GicpConfig::default()).expect("default GICP");
     assert_valid_so3(&tf_std.rotation);
@@ -603,7 +658,10 @@ fn gicp_edge_paths_small_epsilon_large_k_outliers_and_tiny_cloud() {
     };
     let b_dst = gen_bench_stem(0x4749_4350_0000_0001, 0.0, PI * 1.4);
     let b_src_a = gen_bench_stem(0x4749_4350_0000_0002, PI * 0.7, PI * 1.4);
-    let b_src: Vec<[f32; 3]> = b_src_a.iter().map(|&p| misalign.transform_point(p)).collect();
+    let b_src: Vec<[f32; 3]> = b_src_a
+        .iter()
+        .map(|&p| misalign.transform_point(p))
+        .collect();
     let tf_bench = align_gicp(&b_src, &b_dst, &GicpConfig::default()).expect("bench pair GICP");
     assert_valid_so3(&tf_bench.rotation);
     let p_bench = tf_bench.transform_point(shift);
@@ -769,7 +827,10 @@ fn gicp_rejects_subnormal_epsilon_verifies_convergence_and_exact_final_rmse() {
             ..GicpConfig::default()
         };
         assert!(
-            matches!(align_gicp(&src, &dst, &bad_cfg), Err(Error::InvalidParameter(_))),
+            matches!(
+                align_gicp(&src, &dst, &bad_cfg),
+                Err(Error::InvalidParameter(_))
+            ),
             "expected InvalidParameter for epsilon={bad_eps:e}"
         );
     }
@@ -852,5 +913,30 @@ fn gicp_outlier_skewed_cloud_uses_bvh_fallback_and_stays_accurate() {
         tf.rmse_m,
         tf.translation,
         rec
+    );
+}
+
+#[test]
+fn gicp_identical_clouds_converge_and_unimproved_nonconvergent_does_not_claim_converged() {
+    // Already-aligned identical stem clouds must converge on step 1 with exact zero residual.
+    let cloud = generate_stem_with_collar_and_fork(0xA11A, 0.12, [0.0, 0.0], 0.0, TAU, 0.002);
+    let tf_same = align_gicp(&cloud, &cloud, &GicpConfig::default()).expect("identical GICP");
+    assert!(tf_same.converged);
+    assert!(tf_same.rmse_m < 1e-6);
+
+    // Strictly bounded 1-iteration run on a visibly misaligned pair must not falsely report
+    // `converged = true`.
+    let misalign = se3_from_euler_deg(4.0, -3.0, 5.0, [0.08, -0.06, 0.04]);
+    let src: Vec<[f32; 3]> = cloud.iter().map(|&p| misalign.transform_point(p)).collect();
+    let cfg_one = GicpConfig {
+        max_iterations: 1,
+        convergence_tol: 1e-6,
+        ..GicpConfig::default()
+    };
+    let tf_one = align_gicp_with_init(&src, &cloud, &Se3Transform::identity(), &cfg_one)
+        .expect("1-iter GICP");
+    assert!(
+        !tf_one.converged,
+        "1-iter misaligned run must not claim converged"
     );
 }
