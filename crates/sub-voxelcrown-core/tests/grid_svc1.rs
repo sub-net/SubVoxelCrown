@@ -17,6 +17,14 @@ fn recompute_header_crc(buf: &mut [u8]) {
 fn crc32c_known_check_vector() {
     // Standard iSCSI Castagnoli check value for ASCII "123456789".
     assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    let mut long = vec![0u8; 1024];
+    for (i, b) in long.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    let crc_a = crc32c(&long);
+    let crc_b = crc32c(&long[..44]);
+    assert_ne!(crc_a, crc_b);
+    assert_eq!(crc32c(&long), crc_a);
 }
 
 #[test]

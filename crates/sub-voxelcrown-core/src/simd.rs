@@ -611,6 +611,45 @@ pub(crate) fn scan_range_nearest_pair(
             return;
         }
     }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if n >= 4 {
+            // SAFETY: `target_feature = "neon"` is enabled at compile time.
+            unsafe {
+                neon::scan_range_nearest_pair_neon(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    best_pos,
+                    best_d2,
+                    second_d2,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 4 {
+            wasm::scan_range_nearest_pair_wasm(
+                qx,
+                qy,
+                qz,
+                &xs[..n],
+                &ys[..n],
+                &zs[..n],
+                start,
+                best_pos,
+                best_d2,
+                second_d2,
+            );
+            return;
+        }
+    }
     scan_range_nearest_pair_scalar(
         qx,
         qy,
@@ -749,6 +788,47 @@ pub(crate) fn scan_cell_top12_full(
                     dists,
                 );
             }
+            return;
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
+    {
+        if n >= 4 {
+            // SAFETY: `target_feature = "neon"` is enabled at compile time.
+            unsafe {
+                neon::scan_cell_top12_full_neon(
+                    qx,
+                    qy,
+                    qz,
+                    &xs[..n],
+                    &ys[..n],
+                    &zs[..n],
+                    start,
+                    worst_d2,
+                    worst_slot,
+                    idxs,
+                    dists,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 4 {
+            wasm::scan_cell_top12_full_wasm(
+                qx,
+                qy,
+                qz,
+                &xs[..n],
+                &ys[..n],
+                &zs[..n],
+                start,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
             return;
         }
     }
@@ -2838,6 +2918,147 @@ mod neon {
             dense,
         );
     }
+
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_range_nearest_pair_neon(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        best_pos: &mut u32,
+        best_d2: &mut f32,
+        second_d2: &mut f32,
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let vqx = vdupq_n_f32(qx);
+        let vqy = vdupq_n_f32(qy);
+        let vqz = vdupq_n_f32(qz);
+        let mut bd2 = *best_d2;
+        let mut sd2 = *second_d2;
+        let mut bp = *best_pos;
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let dx = vsubq_f32(unsafe { vld1q_f32(xp.add(off)) }, vqx);
+            let dy = vsubq_f32(unsafe { vld1q_f32(yp.add(off)) }, vqy);
+            let dz = vsubq_f32(unsafe { vld1q_f32(zp.add(off)) }, vqz);
+            let d2 = vaddq_f32(
+                vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
+                vmulq_f32(dz, dz),
+            );
+            // SAFETY: `lanes` holds 4 `f32`s.
+            unsafe { vst1q_f32(lanes.as_mut_ptr(), d2) };
+            for (lane, &d) in lanes.iter().enumerate() {
+                if d < sd2 {
+                    let idx = s_u32 + ((off + lane) as u32);
+                    if d < bd2 {
+                        if bp != idx {
+                            sd2 = bd2;
+                            bp = idx;
+                        }
+                        bd2 = d;
+                    } else if idx != bp {
+                        sd2 = d;
+                    }
+                }
+            }
+            off += 4;
+        }
+        *best_d2 = bd2;
+        *second_d2 = sd2;
+        *best_pos = bp;
+        if off < n {
+            super::scan_range_nearest_pair_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                best_pos,
+                best_d2,
+                second_d2,
+            );
+        }
+    }
+
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn scan_cell_top12_full_neon(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        worst_d2: &mut f32,
+        worst_slot: &mut usize,
+        idxs: &mut [u32; 12],
+        dists: &mut [f32; 12],
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let vqx = vdupq_n_f32(qx);
+        let vqy = vdupq_n_f32(qy);
+        let vqz = vdupq_n_f32(qz);
+        let mut w = *worst_d2;
+        let mut ws = *worst_slot;
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let dx = vsubq_f32(unsafe { vld1q_f32(xp.add(off)) }, vqx);
+            let dy = vsubq_f32(unsafe { vld1q_f32(yp.add(off)) }, vqy);
+            let dz = vsubq_f32(unsafe { vld1q_f32(zp.add(off)) }, vqz);
+            let d2 = vaddq_f32(
+                vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
+                vmulq_f32(dz, dz),
+            );
+            // SAFETY: `lanes` holds 4 `f32`s.
+            unsafe { vst1q_f32(lanes.as_mut_ptr(), d2) };
+            for (lane, &d) in lanes.iter().enumerate() {
+                if d < w {
+                    dists[ws] = d;
+                    idxs[ws] = s_u32 + ((off + lane) as u32);
+                    let (nw, nws) = crate::gicp::find_max_slot_12(dists);
+                    w = nw;
+                    ws = nws;
+                }
+            }
+            off += 4;
+        }
+        *worst_d2 = w;
+        *worst_slot = ws;
+        if off < n {
+            super::scan_cell_top12_full_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -3224,6 +3445,145 @@ mod wasm {
             stride_z,
             dense,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_range_nearest_pair_wasm(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        best_pos: &mut u32,
+        best_d2: &mut f32,
+        second_d2: &mut f32,
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let vqx = f32x4_splat(qx);
+        let vqy = f32x4_splat(qy);
+        let vqz = f32x4_splat(qz);
+        let mut bd2 = *best_d2;
+        let mut sd2 = *second_d2;
+        let mut bp = *best_pos;
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let dx = f32x4_sub(unsafe { v128_load(xp.add(off).cast()) }, vqx);
+            let dy = f32x4_sub(unsafe { v128_load(yp.add(off).cast()) }, vqy);
+            let dz = f32x4_sub(unsafe { v128_load(zp.add(off).cast()) }, vqz);
+            let d2 = f32x4_add(
+                f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
+                f32x4_mul(dz, dz),
+            );
+            // SAFETY: `lanes` holds 4 `f32`s.
+            unsafe { v128_store(lanes.as_mut_ptr().cast(), d2) };
+            for (lane, &d) in lanes.iter().enumerate() {
+                if d < sd2 {
+                    let idx = s_u32 + ((off + lane) as u32);
+                    if d < bd2 {
+                        if bp != idx {
+                            sd2 = bd2;
+                            bp = idx;
+                        }
+                        bd2 = d;
+                    } else if idx != bp {
+                        sd2 = d;
+                    }
+                }
+            }
+            off += 4;
+        }
+        *best_d2 = bd2;
+        *second_d2 = sd2;
+        *best_pos = bp;
+        if off < n {
+            super::scan_range_nearest_pair_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                best_pos,
+                best_d2,
+                second_d2,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn scan_cell_top12_full_wasm(
+        qx: f32,
+        qy: f32,
+        qz: f32,
+        xs: &[f32],
+        ys: &[f32],
+        zs: &[f32],
+        start: usize,
+        worst_d2: &mut f32,
+        worst_slot: &mut usize,
+        idxs: &mut [u32; 12],
+        dists: &mut [f32; 12],
+    ) {
+        let n = xs.len().min(ys.len()).min(zs.len());
+        let vqx = f32x4_splat(qx);
+        let vqy = f32x4_splat(qy);
+        let vqz = f32x4_splat(qz);
+        let mut w = *worst_d2;
+        let mut ws = *worst_slot;
+        let mut lanes = [0.0f32; 4];
+        let s_u32 = start as u32;
+        let xp = xs.as_ptr();
+        let yp = ys.as_ptr();
+        let zp = zs.as_ptr();
+        let mut off = 0usize;
+        while off + 4 <= n {
+            // SAFETY: `off + 4 <= n <= xs/ys/zs.len()`.
+            let dx = f32x4_sub(unsafe { v128_load(xp.add(off).cast()) }, vqx);
+            let dy = f32x4_sub(unsafe { v128_load(yp.add(off).cast()) }, vqy);
+            let dz = f32x4_sub(unsafe { v128_load(zp.add(off).cast()) }, vqz);
+            let d2 = f32x4_add(
+                f32x4_add(f32x4_mul(dx, dx), f32x4_mul(dy, dy)),
+                f32x4_mul(dz, dz),
+            );
+            // SAFETY: `lanes` holds 4 `f32`s.
+            unsafe { v128_store(lanes.as_mut_ptr().cast(), d2) };
+            for (lane, &d) in lanes.iter().enumerate() {
+                if d < w {
+                    dists[ws] = d;
+                    idxs[ws] = s_u32 + ((off + lane) as u32);
+                    let (nw, nws) = crate::gicp::find_max_slot_12(dists);
+                    w = nw;
+                    ws = nws;
+                }
+            }
+            off += 4;
+        }
+        *worst_d2 = w;
+        *worst_slot = ws;
+        if off < n {
+            super::scan_cell_top12_full_scalar(
+                qx,
+                qy,
+                qz,
+                &xs[off..n],
+                &ys[off..n],
+                &zs[off..n],
+                start + off,
+                worst_d2,
+                worst_slot,
+                idxs,
+                dists,
+            );
+        }
     }
 }
 

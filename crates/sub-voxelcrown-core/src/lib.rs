@@ -9,6 +9,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub(crate) mod crc;
 pub(crate) mod math;
 pub(crate) mod simd;
 

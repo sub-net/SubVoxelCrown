@@ -17,6 +17,45 @@ use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
 use crate::math::{exp_f64, sin_cos_f32, sqrt_f32};
 
+/// Load the brick slot at `lut_idx` when the occupancy bit is set.
+///
+/// With `simd`, the caller must guarantee `lut_idx < lut.slots.len()` and
+/// `lut.occ_bits.len() == lut.slots.len().div_ceil(64)`. Without `simd`, the
+/// crate forbids `unsafe`, so this path uses checked indexing.
+#[inline(always)]
+fn dense_occupied_slot(lut: &DenseLutRef<'_>, lut_idx: usize) -> Option<u32> {
+    #[cfg(feature = "simd")]
+    {
+        debug_assert!(lut_idx < lut.slots.len());
+        debug_assert!(lut_idx >> 6 < lut.occ_bits.len());
+        // SAFETY: caller guarantees `lut_idx` is in range for `slots` and `occ_bits`.
+        let occ_word = unsafe { *lut.occ_bits.get_unchecked(lut_idx >> 6) };
+        if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
+            return None;
+        }
+        // SAFETY: caller guarantees `lut_idx < lut.slots.len()`.
+        let slot = unsafe { *lut.slots.get_unchecked(lut_idx) };
+        if slot == DenseLutRef::EMPTY {
+            None
+        } else {
+            Some(slot)
+        }
+    }
+    #[cfg(not(feature = "simd"))]
+    {
+        let occ_word = *lut.occ_bits.get(lut_idx >> 6)?;
+        if ((occ_word >> (lut_idx & 63)) & 1) == 0 {
+            return None;
+        }
+        let slot = *lut.slots.get(lut_idx)?;
+        if slot == DenseLutRef::EMPTY {
+            None
+        } else {
+            Some(slot)
+        }
+    }
+}
+
 /// `cos(pi * (3 - sqrt(5)))` for trig-free Fibonacci hemisphere stepping.
 const COS_GOLDEN_ANGLE: f64 = -0.737_368_878_078_319_7;
 /// `sin(pi * (3 - sqrt(5)))` for trig-free Fibonacci hemisphere stepping.
@@ -617,7 +656,6 @@ fn raycast_dda_dense(
     }
 
     let slots = lut.slots;
-    let occ_bits = lut.occ_bits;
     let usx = sx as u32;
     let usy = sy as u32;
     let usz = sz as u32;
@@ -625,49 +663,52 @@ fn raycast_dda_dense(
     let stride_y = ((sy as isize) * (nx as isize)) as usize;
     let stride_z = ((sz as isize) * ((nx * ny) as isize)) as usize;
     let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
+    debug_assert_eq!(slots.len(), nx.saturating_mul(ny).saturating_mul(nz));
+    debug_assert_eq!(lut.occ_bits.len(), slots.len().div_ceil(64));
 
     let mut t_brick_enter = t_enter;
     let mut last_axis = enter_axis;
 
-    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
-        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
-            if let Some(&slot) = slots.get(lut_idx) {
-                if let Some(brick) = bricks.get(slot as usize) {
-                    let bx = min_bx + rx as i32;
-                    let by = min_by + ry as i32;
-                    let bz = min_bz + rz as i32;
-                    if let FineHitRaw::Hit {
+    loop {
+        // SAFETY: `rx < nx`, `ry < ny`, `rz < nz`, so
+        // `lut_idx = ((rz * ny) + ry) * nx + rx` is `< nx * ny * nz == slots.len()`.
+        // `occ_bits` holds `slots.len().div_ceil(64)` words.
+        if let Some(slot) = dense_occupied_slot(lut, lut_idx) {
+            if let Some(brick) = bricks.get(slot as usize) {
+                let bx = min_bx + rx as i32;
+                let by = min_by + ry as i32;
+                let bz = min_bz + rz as i32;
+                if let FineHitRaw::Hit {
+                    t_cur,
+                    lx,
+                    ly,
+                    lz,
+                    axis,
+                } = traverse_brick_hit_core(
+                    brick,
+                    ro,
+                    rd,
+                    inv_d,
+                    step,
+                    bx,
+                    by,
+                    bz,
+                    t_brick_enter,
+                    t_exit,
+                    last_axis,
+                    t_delta_v,
+                ) {
+                    return finish_ray_hit(
                         t_cur,
-                        lx,
-                        ly,
-                        lz,
-                        axis,
-                    } = traverse_brick_hit_core(
-                        brick,
-                        ro,
-                        rd,
-                        inv_d,
-                        step,
-                        bx,
-                        by,
-                        bz,
-                        t_brick_enter,
                         t_exit,
-                        last_axis,
-                        t_delta_v,
-                    ) {
-                        return finish_ray_hit(
-                            t_cur,
-                            t_exit,
-                            origin,
-                            rd,
-                            step,
-                            voxel_size_m,
-                            max_dist_m,
-                            [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
-                            axis,
-                        );
-                    }
+                        origin,
+                        rd,
+                        step,
+                        voxel_size_m,
+                        max_dist_m,
+                        [bx * 8 + lx, by * 8 + ly, bz * 8 + lz],
+                        axis,
+                    );
                 }
             }
         }
@@ -1625,33 +1666,32 @@ fn raycast_any_hit_dense_upward(
     let stride_y = ((sy as isize) * (nx as isize)) as usize;
     let stride_z = nx * ny;
     let mut lut_idx = ((rz as usize) * ny + (ry as usize)) * nx + (rx as usize);
-    let slots = lut.slots;
-    let occ_bits = lut.occ_bits;
+    debug_assert_eq!(lut.slots.len(), nx.saturating_mul(ny).saturating_mul(nz));
+    debug_assert_eq!(lut.occ_bits.len(), lut.slots.len().div_ceil(64));
 
     let mut t_brick_enter = t_enter;
     let mut last_axis = enter_axis;
 
-    while let Some(&occ_word) = occ_bits.get(lut_idx >> 6) {
-        if ((occ_word >> (lut_idx & 63)) & 1) != 0 {
-            if let Some(&slot) = slots.get(lut_idx) {
-                if let Some(brick) = bricks.get(slot as usize) {
-                    if traverse_brick_any_hit_upward(
-                        brick,
-                        ro,
-                        rd,
-                        inv_d,
-                        sx,
-                        sy,
-                        min_bx + rx as i32,
-                        min_by + ry as i32,
-                        min_bz + rz as i32,
-                        t_brick_enter,
-                        t_exit,
-                        last_axis,
-                        t_delta_v,
-                    ) {
-                        return true;
-                    }
+    loop {
+        // SAFETY: `rx < nx`, `ry < ny`, `rz < nz`, so `lut_idx` is in range for the dense LUT.
+        if let Some(slot) = dense_occupied_slot(lut, lut_idx) {
+            if let Some(brick) = bricks.get(slot as usize) {
+                if traverse_brick_any_hit_upward(
+                    brick,
+                    ro,
+                    rd,
+                    inv_d,
+                    sx,
+                    sy,
+                    min_bx + rx as i32,
+                    min_by + ry as i32,
+                    min_bz + rz as i32,
+                    t_brick_enter,
+                    t_exit,
+                    last_axis,
+                    t_delta_v,
+                ) {
+                    return true;
                 }
             }
         }
