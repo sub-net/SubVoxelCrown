@@ -13,7 +13,7 @@ categories = ["algorithms", "graphics", "science"]
 
 [dependencies]
 bytemuck = { version = "1.24", features = ["derive"] }
-sub-voxelcrown-core = { version = "0.5.0", path = "../sub-voxelcrown-core", default-features = false }
+sub-voxelcrown-core = { version = "0.5.1", path = "../sub-voxelcrown-core", default-features = false }
 wgpu = "24"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -21,4 +21,4 @@ pollster = "0.4"
 
 [dev-dependencies]
 naga = { version = "24", features = ["wgsl-in"] }
-sub-voxelcrown-core = { version = "0.5.0", path = "../sub-voxelcrown-core", features = ["std"] }
+sub-voxelcrown-core = { version = "0.5.1", path = "../sub-voxelcrown-core", features = ["std"] }
