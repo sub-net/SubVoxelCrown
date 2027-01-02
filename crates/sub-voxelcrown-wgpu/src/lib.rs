@@ -352,7 +352,11 @@ pub fn aggregate_spray_ray_results(
     if n_rays == 0 {
         return SprayPenetration::default();
     }
-    let k_ext = f64::from(extinction_coeff.max(0.0));
+    let k_ext = if extinction_coeff.is_finite() {
+        f64::from(extinction_coeff.max(0.0))
+    } else {
+        0.0
+    };
     let mut hits = 0u32;
     let mut sum_first_hit = 0.0f64;
     let mut sum_optical_depth = 0.0f64;

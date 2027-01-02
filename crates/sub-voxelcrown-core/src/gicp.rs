@@ -315,6 +315,9 @@ fn align_gicp_internal(
         let fx = ((p[0] as f64) - dst_mean[0]) as f32;
         let fy = ((p[1] as f64) - dst_mean[1]) as f32;
         let fz = ((p[2] as f64) - dst_mean[2]) as f32;
+        if !fx.is_finite() || !fy.is_finite() || !fz.is_finite() {
+            return Err(Error::CoordinateOutOfRange);
+        }
         if fx < src_bmin[0] {
             src_bmin[0] = fx;
         }
@@ -344,6 +347,9 @@ fn align_gicp_internal(
         let fx = ((p[0] as f64) - dst_mean[0]) as f32;
         let fy = ((p[1] as f64) - dst_mean[1]) as f32;
         let fz = ((p[2] as f64) - dst_mean[2]) as f32;
+        if !fx.is_finite() || !fy.is_finite() || !fz.is_finite() {
+            return Err(Error::CoordinateOutOfRange);
+        }
         if fx < dst_bmin[0] {
             dst_bmin[0] = fx;
         }

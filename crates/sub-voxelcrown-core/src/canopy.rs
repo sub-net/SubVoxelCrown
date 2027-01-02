@@ -1286,7 +1286,11 @@ pub fn compute_canopy_metrics_with_config(
 
     // 1. Branchless SWAR 6-neighbor classification across all 8x8x8 bitmask bricks.
     let (interior_voxels, boundary_voxels) = count_interior_and_boundary_voxels(grid);
-    let bw = f64::from(cfg.boundary_weight.clamp(0.0, 1.0));
+    let bw = if cfg.boundary_weight.is_finite() {
+        f64::from(cfg.boundary_weight.clamp(0.0, 1.0))
+    } else {
+        0.5
+    };
     let v_f64 = f64::from(voxel_size_m);
     let voxel_vol_f64 = v_f64 * v_f64 * v_f64;
     let weighted_voxels = f64::from(interior_voxels) + bw * f64::from(boundary_voxels);
@@ -1340,7 +1344,11 @@ pub fn slice_convex_hull_volume(points: &[[f32; 3]], slice_thickness_m: f32) -> 
         return 0.0;
     }
 
-    let height = (max_z - min_z).max(0.0);
+    let height_f64 = (f64::from(max_z) - f64::from(min_z)).max(0.0);
+    if !height_f64.is_finite() || height_f64 > f64::from(f32::MAX) {
+        return 0.0;
+    }
+    let height = height_f64 as f32;
     let n_slices = if height > 1e-6 {
         (ceil_f32(height / slice_thickness_m) as usize).clamp(1, 2_048)
     } else {
@@ -2289,6 +2297,8 @@ impl DelaunayScratch {
     fn legalize(&mut self, start_a: usize) {
         self.edge_stack.clear();
         let mut a = start_a;
+        let max_flips = self.triangles.len().saturating_mul(4).saturating_add(64);
+        let mut flips = 0usize;
 
         loop {
             let b = self.halfedges[a];
@@ -2315,6 +2325,10 @@ impl DelaunayScratch {
             let pl = self.triangles[bl];
 
             if in_circle_ccw(self.pts[v0], self.pts[v2], self.pts[pl], self.pts[p]) {
+                if flips >= max_flips {
+                    break;
+                }
+                flips += 1;
                 self.triangles[al] = pl;
                 self.triangles[br] = p;
 
@@ -2451,9 +2465,21 @@ fn alpha_shape_area_2d(
         .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     let mut unique_len = 1usize;
     for i in 1..scratch.pts.len() {
-        let prev = scratch.pts[unique_len - 1];
         let cur = scratch.pts[i];
-        if (cur.0 - prev.0).abs() > 1e-12 || (cur.1 - prev.1).abs() > 1e-12 {
+        let mut is_dup = false;
+        let mut j = unique_len;
+        while j > 0 {
+            j -= 1;
+            let prev = scratch.pts[j];
+            if cur.0 - prev.0 > 1e-12 {
+                break;
+            }
+            if (cur.1 - prev.1).abs() <= 1e-12 {
+                is_dup = true;
+                break;
+            }
+        }
+        if !is_dup {
             scratch.pts[unique_len] = cur;
             unique_len += 1;
         }

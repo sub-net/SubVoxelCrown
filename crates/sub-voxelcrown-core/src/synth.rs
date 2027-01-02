@@ -105,9 +105,30 @@ pub fn generate_porous_crown(cfg: &SyntheticTreeConfig) -> SyntheticCrown {
     let cell_m = 0.05_f32;
     let cell_vol = cell_m * cell_m * cell_m;
 
-    let nx = (libm::ceilf(rx / cell_m) as i32).max(1);
-    let ny = (libm::ceilf(ry / cell_m) as i32).max(1);
-    let nz = (libm::ceilf(rz / cell_m) as i32).max(1);
+    if !cx.is_finite()
+        || !cy.is_finite()
+        || !cz.is_finite()
+        || !rx.is_finite()
+        || !ry.is_finite()
+        || !rz.is_finite()
+        || rx < 0.0
+        || ry < 0.0
+        || rz < 0.0
+        || (rx / cell_m) > 256.0
+        || (ry / cell_m) > 256.0
+        || (rz / cell_m) > 256.0
+    {
+        return SyntheticCrown {
+            points: Vec::new(),
+            ground_truth_solid_volume_m3: 0.0,
+            ground_truth_hull_volume_m3: 0.0,
+            ground_truth_porosity: 1.0,
+        };
+    }
+
+    let nx = (libm::ceilf(rx / cell_m) as i32).clamp(1, 256);
+    let ny = (libm::ceilf(ry / cell_m) as i32).clamp(1, 256);
+    let nz = (libm::ceilf(rz / cell_m) as i32).clamp(1, 256);
 
     let inv_rx = 1.0 / rx.max(1e-4);
     let inv_ry = 1.0 / ry.max(1e-4);
@@ -173,14 +194,27 @@ pub fn generate_porous_crown(cfg: &SyntheticTreeConfig) -> SyntheticCrown {
         };
     }
 
-    let target_porosity = cfg.target_porosity.clamp(0.0, 0.95);
-    let target_solid_cells = libm::roundf((total_inside as f32) * (1.0 - target_porosity))
-        .clamp(1.0, total_inside as f32) as usize;
+    let target_porosity = if cfg.target_porosity.is_finite() {
+        cfg.target_porosity.clamp(0.0, 0.95)
+    } else {
+        0.55
+    };
+    let target_solid_cells = (libm::roundf((total_inside as f32) * (1.0 - target_porosity))
+        .clamp(1.0, total_inside as f32) as usize)
+        .max(1);
 
     // Prioritize sparse outer-shell anchors so the outer envelope stays faithful,
     // then select highest-density coherent internal foliage lobes up to target_solid_cells.
     inside_cells.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.total_cmp(&a.1)));
     inside_cells.truncate(target_solid_cells);
+    if inside_cells.is_empty() {
+        return SyntheticCrown {
+            points: Vec::new(),
+            ground_truth_solid_volume_m3: 0.0,
+            ground_truth_hull_volume_m3: 0.0,
+            ground_truth_porosity: 1.0,
+        };
+    }
 
     let ground_truth_hull_volume_m3 = (total_inside as f32) * cell_vol;
     let ground_truth_solid_volume_m3 = (inside_cells.len() as f32) * cell_vol;

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use crate::brick::Brick64;
 use crate::grid::{DenseLutRef, SparseBrickGrid};
-use crate::math::{exp_f64, sin_cos_f32, sqrt_f32};
+use crate::math::{exp_f64, sin_cos_f32, sqrt_f32, sqrt_f64};
 
 /// Load the brick slot at `lut_idx` when the occupancy bit is set.
 ///
@@ -2408,9 +2408,7 @@ pub fn compute_svf(grid: &SparseBrickGrid, origin: [f32; 3], n_rays: usize) -> f
         .max((f64::from(bmax_w[2]) - f64::from(origin[2])).abs());
     let span_sq = dx * dx + dy * dy + dz * dz;
     let max_dist_m = if span_sq.is_finite() {
-        f64::from(sqrt_f32(span_sq.min(f64::from(f32::MAX)) as f32))
-            + f64::from(grid.voxel_size_m()) * 4.0
-            + 1.0
+        sqrt_f64(span_sq).min(f64::from(f32::MAX)) + f64::from(grid.voxel_size_m()) * 4.0 + 1.0
     } else {
         f64::from(f32::MAX)
     };

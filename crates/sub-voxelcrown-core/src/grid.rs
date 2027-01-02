@@ -1184,23 +1184,35 @@ impl SparseBrickGrid {
     #[inline]
     pub fn occupied_neighbor_count_6(&self, vx: i32, vy: i32, vz: i32) -> u8 {
         let mut count = 0u8;
-        if self.is_occupied(vx - 1, vy, vz) {
-            count += 1;
+        if let Some(x) = vx.checked_sub(1) {
+            if self.is_occupied(x, vy, vz) {
+                count += 1;
+            }
         }
-        if self.is_occupied(vx + 1, vy, vz) {
-            count += 1;
+        if let Some(x) = vx.checked_add(1) {
+            if self.is_occupied(x, vy, vz) {
+                count += 1;
+            }
         }
-        if self.is_occupied(vx, vy - 1, vz) {
-            count += 1;
+        if let Some(y) = vy.checked_sub(1) {
+            if self.is_occupied(vx, y, vz) {
+                count += 1;
+            }
         }
-        if self.is_occupied(vx, vy + 1, vz) {
-            count += 1;
+        if let Some(y) = vy.checked_add(1) {
+            if self.is_occupied(vx, y, vz) {
+                count += 1;
+            }
         }
-        if self.is_occupied(vx, vy, vz - 1) {
-            count += 1;
+        if let Some(z) = vz.checked_sub(1) {
+            if self.is_occupied(vx, vy, z) {
+                count += 1;
+            }
         }
-        if self.is_occupied(vx, vy, vz + 1) {
-            count += 1;
+        if let Some(z) = vz.checked_add(1) {
+            if self.is_occupied(vx, vy, z) {
+                count += 1;
+            }
         }
         count
     }

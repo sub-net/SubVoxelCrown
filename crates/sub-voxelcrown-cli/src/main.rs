@@ -5,8 +5,41 @@ use std::f32::consts::{PI, TAU};
 use std::fs;
 use std::hint::black_box;
 use std::io::{self, Write};
+use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_SYNTH_TREES: usize = 100_000;
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| "out".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{name}.{}.tmp.{seq}", process::id()));
+    let res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res.map_err(|e| format!("write '{}': {e}", path.display()))
+}
 
 use sub_voxelcrown_core::dda::raycast_dda_packet4;
 use sub_voxelcrown_core::parallel::{compute_metrics_batch, compute_svf_batch};
@@ -114,6 +147,7 @@ fn load_points_file(path: &str) -> Result<Vec<[f32; 3]>, String> {
 
 fn parse_points_text(text: &str) -> Result<Vec<[f32; 3]>, String> {
     let mut pts = Vec::new();
+    let mut saw_header = false;
     for (line_no, raw_line) in text.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -141,7 +175,8 @@ fn parse_points_text(text: &str) -> Result<Vec<[f32; 3]>, String> {
             }
             _ => {
                 // Allow a single non-numeric header row before data begins.
-                if pts.is_empty() && line_no == 0 {
+                if pts.is_empty() && !saw_header {
+                    saw_header = true;
                     continue;
                 }
                 return Err(format!(
@@ -200,7 +235,7 @@ fn cmd_voxelize(args: &[String]) -> Result<(), String> {
     let svc = encode_svc1(&grid, compressed).map_err(|e| e.to_string())?;
 
     if let Some(ref out_path) = output {
-        fs::write(out_path, &svc).map_err(|e| format!("write '{out_path}': {e}"))?;
+        write_file_atomic(Path::new(out_path), &svc)?;
     }
 
     let bricks = grid.brick_count();
@@ -586,8 +621,8 @@ fn cmd_raycast(args: &[String]) -> Result<(), String> {
         let ray_origin = origin.unwrap_or([bmin[0] - 2.0, cy, cz]);
         let ray_dir = dir.unwrap_or([1.0, 0.0, 0.0]);
         let len_sq = ray_dir[0] * ray_dir[0] + ray_dir[1] * ray_dir[1] + ray_dir[2] * ray_dir[2];
-        if len_sq <= 1e-12 {
-            return Err("--dir must be non-zero".into());
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return Err("--dir must be finite and non-zero".into());
         }
         let hit = raycast_dda(&grid, ray_origin, ray_dir, max_dist);
         if json {
@@ -637,30 +672,40 @@ fn cmd_raycast(args: &[String]) -> Result<(), String> {
 fn load_spray_inputs_file(path: &str) -> Result<Vec<TreeSprayInput>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read '{path}': {e}"))?;
     let mut rows = Vec::new();
-    for (line_no, raw) in text.lines().enumerate() {
+    let mut saw_header = false;
+    for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let cols: Vec<&str> = line.split(',').map(str::trim).collect();
         if cols.len() >= 5 {
-            if let (Ok(id), Ok(x), Ok(y), Ok(ev), Ok(por)) = (
+            match (
                 cols[0].parse::<u32>(),
                 cols[1].parse::<f32>(),
                 cols[2].parse::<f32>(),
                 cols[3].parse::<f32>(),
                 cols[4].parse::<f32>(),
             ) {
-                rows.push(TreeSprayInput {
-                    tree_id: id,
-                    x_m: x,
-                    y_m: y,
-                    effective_volume_m3: ev,
-                    porosity_ratio: por,
-                });
-                continue;
+                (Ok(id), Ok(x), Ok(y), Ok(ev), Ok(por))
+                    if x.is_finite() && y.is_finite() && ev.is_finite() && por.is_finite() =>
+                {
+                    rows.push(TreeSprayInput {
+                        tree_id: id,
+                        x_m: x,
+                        y_m: y,
+                        effective_volume_m3: ev,
+                        porosity_ratio: por,
+                    });
+                    continue;
+                }
+                (Ok(_), Ok(_), Ok(_), Ok(_), Ok(_)) => {
+                    return Err(format!("non-finite float in spray-map row '{line}'"));
+                }
+                _ => {}
             }
-            if rows.is_empty() && line_no == 0 {
+            if rows.is_empty() && !saw_header {
+                saw_header = true;
                 continue;
             }
         }
@@ -684,8 +729,11 @@ fn load_spray_inputs_file(path: &str) -> Result<Vec<TreeSprayInput>, String> {
     Ok(rows)
 }
 
-fn generate_synthetic_spray_row(tree_count: usize) -> Vec<TreeSprayInput> {
-    let mut inputs = Vec::with_capacity(tree_count);
+fn generate_synthetic_spray_row(tree_count: usize) -> Result<Vec<TreeSprayInput>, String> {
+    let mut inputs = Vec::new();
+    inputs
+        .try_reserve_exact(tree_count)
+        .map_err(|_| format!("cannot allocate {tree_count} synthetic trees"))?;
     let gap_slot = if tree_count >= 3 {
         Some(tree_count / 2)
     } else {
@@ -728,7 +776,7 @@ fn generate_synthetic_spray_row(tree_count: usize) -> Vec<TreeSprayInput> {
             porosity_ratio: m.porosity_ratio,
         });
     }
-    inputs
+    Ok(inputs)
 }
 
 fn cmd_spray_map(args: &[String]) -> Result<(), String> {
@@ -746,8 +794,8 @@ fn cmd_spray_map(args: &[String]) -> Result<(), String> {
             "--synthetic" => synthetic = true,
             "--trees" => {
                 trees = parse_usize(next_arg(args, &mut i, "--trees")?, "--trees")?;
-                if trees == 0 {
-                    return Err("--trees must be > 0".into());
+                if trees == 0 || trees > MAX_SYNTH_TREES {
+                    return Err(format!("--trees must be in 1..={MAX_SYNTH_TREES}"));
                 }
             }
             "--base-l-ha" => {
@@ -786,9 +834,19 @@ fn cmd_spray_map(args: &[String]) -> Result<(), String> {
         return Err("pass either --csv or --json, not both".into());
     }
 
+    if cfg.base_l_ha < 0.0 || cfg.min_l_ha < 0.0 || cfg.max_l_ha < 0.0 {
+        return Err("spray rates must be >= 0".into());
+    }
+    if cfg.max_l_ha < cfg.min_l_ha {
+        return Err("--max-l-ha must be >= --min-l-ha".into());
+    }
+    if cfg.gap_threshold_m3 < 0.0 {
+        return Err("--gap-threshold must be >= 0".into());
+    }
+
     let inputs = match (input.as_deref(), synthetic) {
         (Some(path), false) => load_spray_inputs_file(path)?,
-        (None, true) => generate_synthetic_spray_row(trees),
+        (None, true) => generate_synthetic_spray_row(trees)?,
         (Some(_), true) => return Err("pass either --input or --synthetic, not both".into()),
         (None, false) => return Err("specify --input <path> or --synthetic".into()),
     };
@@ -2235,7 +2293,7 @@ mod tests {
 
     #[test]
     fn synthetic_spray_row_includes_gap_shutoff() {
-        let inputs = generate_synthetic_spray_row(4);
+        let inputs = generate_synthetic_spray_row(4).expect("synthetic spray row");
         assert_eq!(inputs.len(), 4);
         let cells = compute_spray_map(&inputs, &SprayMapConfig::default());
         assert!(cells.iter().any(|c| c.shutoff && c.dose_l_ha == 0.0));
